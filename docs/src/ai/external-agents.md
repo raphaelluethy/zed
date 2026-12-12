@@ -21,7 +21,7 @@ Agents decide which tools to use and which results to show. If an adapter hides 
 
 ## Language servers and debugging {#project-tools}
 
-In trusted projects, Zed offers [`lsp_query`](./tools.md#lsp_query) and, for local projects, [`debugger`](./tools.md#debugger) through the built-in `zed-project` MCP server. Try “Use the language server to find implementations of this interface.” Zed asks for one-time approval for each operation before sharing the result with the external agent.
+In trusted projects, Zed offers [`lsp_query`](./tools.md#lsp_query) and, for local projects, [`debugger`](./tools.md#debugger) through the built-in `zed-project` MCP server. Try “Use the language server to find implementations of this interface.” The external agent decides when to ask for approval. Zed adds no confirmation prompt. Depending on the agent’s policy, it can read variable values, control execution and change breakpoints without asking you. Variable values can contain secrets.
 
 The agent must support MCP over ACP, forward the current `sessionId` with each tool call, and call from an active top-level turn. These tools use the live workspace and have no stdio fallback. A configured server named `zed-project` takes precedence over the built-in server.
 

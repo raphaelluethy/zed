@@ -1,14 +1,9 @@
-use crate::{
-    AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext, ToolPermissionDecision,
-    decide_permission_from_settings,
-};
+use crate::{AgentTool, ToolCallEventStream, ToolInput, ToolPermissionContext};
 use agent_client_protocol::v2::schema as acp;
 use agent_servers::project_tools::{self, DebuggerRequest, LspQuery};
-use agent_settings::AgentSettings;
 use futures::FutureExt as _;
 use gpui::{App, Entity, SharedString, Task};
 use project::Project;
-use settings::Settings as _;
 use std::sync::Arc;
 
 pub struct LspQueryTool(pub Entity<Project>);
@@ -94,46 +89,18 @@ impl AgentTool for DebuggerTool {
         cx.spawn(async move |cx| {
             let request = input.recv().await.map_err(|error| error.to_string())?;
             let execute = async {
-                let guard = cx.update(|cx| request.approval_guard(&self.0, cx));
-                let approval = cx.update(|cx| {
+                let (guard, approval) = cx.update(|cx| {
                     project_tools::check_access(&self.0, true, cx)?;
                     let title = request.summary();
                     let context = ToolPermissionContext::new(Self::NAME, vec![title.clone()]);
-                    // An approval for inspecting a stack must not silently authorize
-                    // reading process memory, resuming code or persisting breakpoints.
-                    if request.is_sensitive() {
-                        if let ToolPermissionDecision::Deny(reason) =
-                            decide_permission_from_settings(
-                                Self::NAME,
-                                &context.input_values,
-                                AgentSettings::get_global(cx),
-                            )
-                        {
-                            return Err(reason);
-                        }
-                        let decision = stream.prompt_for_decision(
-                            Some(title),
-                            None,
-                            project_tools::permission_options(),
-                            cx,
-                        );
-                        Ok(cx.spawn(async move |_| {
-                            if decision.await?.0.as_ref() != project_tools::ALLOW_ONCE {
-                                anyhow::bail!("Debugger request rejected");
-                            }
-                            Ok(())
-                        }))
-                    } else {
-                        Ok(stream.authorize(title, context, cx))
-                    }
+                    Ok::<_, String>((
+                        request.approval_guard(&self.0, cx),
+                        stream.authorize(title, context, cx),
+                    ))
                 })?;
                 approval.await.map_err(|error| error.to_string())?;
                 guard()?;
-                cx.update(|cx| {
-                    project_tools::check_access(&self.0, true, cx)?;
-                    Ok::<_, String>(request.run(self.0.clone(), cx))
-                })?
-                .await
+                cx.update(|cx| request.run(self.0.clone(), cx)).await
             };
             futures::select_biased! {
                 _ = stream.cancelled_by_user().fuse() => Err("Debugger request cancelled".into()),

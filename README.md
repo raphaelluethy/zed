@@ -34,7 +34,7 @@ Agents can send [A2UI forms](./docs/src/ai/agent-panel.md#interactive-agent-resp
 
 In **Ask** or **Write**, try “Find the callers of this function and draw a clickable map.” The agent can query Zed’s language servers for symbols, references, call paths, type hierarchies and diagnostics. The separate rename tool remains enabled in Write.
 
-In **Write**, pause a local debugging session and ask “Why did we stop here? Show the call stack and ask before reading locals.” Reading values, changing breakpoints and controlling execution each require one-time approval.
+In **Write**, pause a local debugging session and ask “Why did we stop here? Show the call stack and inspect the locals.” The built-in agent follows your debugger tool permissions. Compatible ACP agents use their own tool policies.
 
 [Watch a scripted ACP agent find a Rust definition and set a breakpoint in Zed (21s, MP4)](./.github/assets/agent-project-tools.mp4?raw=1)
 

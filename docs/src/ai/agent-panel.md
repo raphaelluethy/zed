@@ -77,7 +77,7 @@ You can also still interrupt the agent immediately if you want by either clickin
 
 In a trusted project, select a function and ask “Which paths lead here? Use the language server and draw a clickable call graph.” The **Ask** and **Write** profiles include [`lsp_query`](./tools.md#lsp_query). Results depend on the capabilities of the language server for that file.
 
-For runtime questions, start a local debugging session, pause at a breakpoint and choose **Write**. Try “Show the stack and explain how we reached this line. Leave the program paused.” The [`debugger` tool](./tools.md#debugger) asks for one-time approval before sharing variable values, changing breakpoints or controlling execution. [Compatible external agents](./external-agents.md#project-tools) ask for approval on every call.
+For runtime questions, start a local debugging session, pause at a breakpoint and choose **Write**. Try “Show the stack and explain how we reached this line. Leave the program paused.” The built-in agent uses your [tool permissions](./tool-permissions.md#supported-tools) for the [`debugger` tool](./tools.md#debugger). [Compatible external agents](./external-agents.md#project-tools) manage their own approvals.
 
 ### Interactive code graphs {#code-graphs}
 

@@ -186,40 +186,7 @@ fn run<T: JsonRpcResponse, P: Protocol>(
     let cancellation = responder.cancellation();
     let response = call.response;
     cx.spawn(async move |cx| {
-        // An external agent's own MCP policy cannot grant access to Zed's live project.
-        let mut pending = None;
         let execute = async {
-            let project = cx.update(|cx| active_project(&thread, &call.project, cx))?;
-            let (title, guard) = match &call.operation {
-                Operation::Query(query) => (query.summary(), None),
-                Operation::Debug(request) => {
-                    let guard = cx.update(|cx| request.approval_guard(&project, cx));
-                    (request.summary(), Some(guard))
-                }
-            };
-            let request = acp::RequestPermissionRequest::new(
-                call.session,
-                title,
-                project_tools::permission_options(),
-            )
-            .description("Share the result of this operation with the external agent.".to_owned());
-            let (id, approval) = thread
-                .update(cx, |thread, cx| thread.request_permission(request, cx))
-                .and_then(|result| result)
-                .map_err(|error| error.to_string())?;
-            pending = Some(id);
-            let outcome = approval.await;
-            pending = None;
-            if !matches!(
-                outcome,
-                acp::RequestPermissionOutcome::Selected(selection)
-                    if selection.option_id.0.as_ref() == project_tools::ALLOW_ONCE
-            ) {
-                return Err("Project tool request not approved".to_string());
-            }
-            if let Some(guard) = guard {
-                guard()?;
-            }
             let task = cx.update(|cx| {
                 let project = active_project(&thread, &call.project, cx)?;
                 Ok::<_, String>(match call.operation {
@@ -244,14 +211,7 @@ fn run<T: JsonRpcResponse, P: Protocol>(
                 });
                 responder.respond(response(Ok(output))).log_err();
             }
-            Err(error) => {
-                if let Some(id) = pending {
-                    thread
-                        .update(cx, |thread, cx| thread.cancel_permission_request(id, cx))
-                        .log_err();
-                }
-                respond_err(responder, error);
-            }
+            Err(error) => respond_err(responder, error),
         }
     })
     .detach();

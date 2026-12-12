@@ -64,7 +64,7 @@ enum Operation {
 }
 
 impl DebuggerRequest {
-    pub fn is_read_only(&self) -> bool {
+    fn is_read_only(&self) -> bool {
         matches!(
             self.operation,
             Operation::Sessions
@@ -74,10 +74,6 @@ impl DebuggerRequest {
                 | Operation::Variables
                 | Operation::ListBreakpoints
         )
-    }
-
-    pub fn is_sensitive(&self) -> bool {
-        !self.is_read_only() || self.operation == Operation::Variables
     }
 
     pub fn summary(&self) -> String {
@@ -516,22 +512,21 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn debugger_tool_bounds_output_and_marks_sensitive_requests() -> Result<()> {
+    fn debugger_tool_bounds_output_and_classifies_operations() -> Result<()> {
         let records = rows((0..200).map(|_| json!({"name":"🦀".repeat(200)})));
         assert!(records.len() <= MAX_BYTES);
         assert!(records.contains("omitted"));
-        for (operation, read_only, sensitive) in [
-            ("stack", true, false),
-            ("variables", true, true),
-            ("continue", false, true),
-            ("list_breakpoints", true, false),
-            ("set_breakpoint", false, true),
+        for (operation, read_only) in [
+            ("stack", true),
+            ("variables", true),
+            ("continue", false),
+            ("list_breakpoints", true),
+            ("set_breakpoint", false),
         ] {
             let request: DebuggerRequest = serde_json::from_value(json!({
                 "operation":operation, "path":"main.rs\nextra", "line":3
             }))?;
             assert_eq!(request.is_read_only(), read_only);
-            assert_eq!(request.is_sensitive(), sensitive);
             assert!(!request.summary().contains('\n'));
         }
         assert!(

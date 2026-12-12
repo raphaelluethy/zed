@@ -7583,7 +7583,9 @@ done
     }
 
     #[gpui::test]
-    async fn v2_project_tools_require_a_live_turn_and_explicit_permission(cx: &mut TestAppContext) {
+    async fn v2_project_tools_run_in_a_live_turn_without_a_second_permission_prompt(
+        cx: &mut TestAppContext,
+    ) {
         let mcp = acp::McpCapabilities::new().acp(acp::McpAcpCapabilities::new());
         let harness = SessionHarness::new(
             acp::AgentCapabilities::new().session(acp::SessionCapabilities::new().mcp(mcp)),
@@ -7658,41 +7660,19 @@ done
             .expect("start turn");
         harness.drain_updates(cx).await;
 
-        for (id, name, operation, choice) in [
-            ("deny", "debugger", "sessions", "reject_once"),
-            ("debug", "debugger", "sessions", "allow_once"),
-            ("query", "lsp_query", "diagnostics", "allow_once"),
-            ("cancel", "debugger", "sessions", "cancel"),
+        for (id, name, operation) in [
+            ("debug", "debugger", "sessions"),
+            ("query", "lsp_query", "diagnostics"),
         ] {
             let request = harness
                 .agent
                 .send_request(call(id, name, operation).session_id(session.clone()));
-            let cancel = request.cancellation_handle();
-            let reply = cx.background_spawn(request.block_task());
-            harness.drain_updates(cx).await;
-            cx.run_until_parked();
-            let permission = thread.read_with(cx, |thread, _| {
-                thread
-                    .pending_permission_requests()
-                    .next()
-                    .expect("approval required")
-                    .id
-            });
-            if choice == "cancel" {
-                cancel.cancel().expect("cancel");
-                assert!(bounded(reply, cx).await.is_err());
-            } else {
-                thread.update(cx, |thread, cx| {
-                    thread.select_permission_option(permission, choice.into(), cx)
-                });
-                let acp::MessageMcpResponse::Result { result, .. } =
-                    bounded(reply, cx).await.expect("reply")
-                else {
-                    panic!("expected a tool result");
-                };
-                assert_eq!(result["isError"], choice == "reject_once", "{result}");
-            }
-            cx.run_until_parked();
+            let acp::MessageMcpResponse::Result { result, .. } =
+                bounded(request.block_task(), cx).await.expect("reply")
+            else {
+                panic!("expected a tool result");
+            };
+            assert_eq!(result["isError"], false, "{result}");
             assert_eq!(
                 thread.read_with(cx, |thread, _| thread.pending_permission_requests().count()),
                 0

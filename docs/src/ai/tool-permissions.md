@@ -57,7 +57,7 @@ The `tool_permissions` setting lets you customize tool permissions by specifying
 | `search_web`       | The search query                                 |
 | `skill`            | The absolute path to the skill's `SKILL.md` file |
 
-For the built-in [debugger tool](./tools.md#debugger), an allow rule can skip prompts for inspection such as listing sessions or reading the stack. Sharing variable values, controlling execution and changing breakpoints each require one-time approval. Deny rules can block these operations. [External agents using Zed’s project tools](./external-agents.md#project-tools) require one-time approval for every request.
+The built-in [debugger tool](./tools.md#debugger) follows the same allow, confirm and deny rules as other tools. An allow rule can grant access to variable values, execution controls and breakpoint changes. [External agents using Zed’s project tools](./external-agents.md#project-tools) use their own permission policies.
 
 For [MCP tools](./mcp.md), use the format `mcp:<server>:<tool_name>`.
 For example, a tool called `create_issue` on a server called `github` would be `mcp:github:create_issue`.

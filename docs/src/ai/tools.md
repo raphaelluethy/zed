@@ -124,7 +124,7 @@ The **Write** profile can inspect existing debug sessions in trusted local proje
 - `pause`, `continue`, `step_over`, `step_in` and `step_out` control the selected thread. After execution resumes, check the thread state and get fresh frame and scope IDs.
 - `list_breakpoints`, `set_breakpoint` and `remove_breakpoint` manage simple line breakpoints by project-relative path and one-based line. Changes persist across sessions. Manage conditional breakpoints and logpoints in the editor.
 
-Inspection follows your debugger tool permissions. Reading values, controlling execution and changing breakpoints always require one-time approval, even with an allow rule. Deny rules still apply. The tool cannot launch a program, attach to a process or evaluate expressions.
+The built-in agent follows your [debugger tool permissions](./tool-permissions.md#supported-tools) for all operations, including variable reads, execution controls and breakpoint changes. The tool cannot launch a program, attach to a process or evaluate expressions.
 
 ### `skill`
 

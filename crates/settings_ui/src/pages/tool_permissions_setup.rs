@@ -65,8 +65,8 @@ const TOOLS: &[ToolInfo] = &[
     ToolInfo {
         id: "debugger",
         name: "Debugger",
-        description: "Inspect existing local debug sessions",
-        regex_explanation: "Patterns match the operation title with its target. Reading variable values, controlling execution and changing breakpoints always require approval unless denied.",
+        description: "Inspect and control local debug sessions and manage breakpoints",
+        regex_explanation: "Patterns match the operation title with its target.",
     },
     ToolInfo {
         id: "fetch",
