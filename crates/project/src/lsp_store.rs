@@ -23,6 +23,7 @@ mod inline_values;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
+pub mod notebook;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
 mod virtual_documents;
@@ -672,6 +673,9 @@ impl LocalLspStore {
                 .semantic_tokens
                 .use_tree_sitter();
             cx.spawn(async move |cx| {
+                // A server can register as soon as it receives initialized, before its
+                // static notebook selectors have been installed on the foreground thread.
+                let (ready, server_ready) = oneshot::channel();
                 let result = async {
                     let mut language_server = pending_server.await?;
 
@@ -700,7 +704,7 @@ impl LocalLspStore {
                     }
 
                     let mut initialization_params = cx.update(|cx| {
-                        if cx.has_global::<NotebookEditorRegistered>() {
+                        if !is_remote_project && cx.has_global::<NotebookEditorRegistered>() {
                             language_server.enable_notebook_sync();
                         }
                         let mut params = language_server.default_initialize_params(
@@ -727,6 +731,7 @@ impl LocalLspStore {
                     Self::setup_lsp_messages(
                         lsp_store.clone(),
                         &language_server,
+                        server_ready.shared(),
                         delegate.clone(),
                         adapter.clone(),
                     );
@@ -780,6 +785,9 @@ impl LocalLspStore {
                                 );
                             })
                             .ok();
+                        if ready.send(()).is_err() {
+                            log::debug!("Server {server_id} dropped its registration handlers during initialization");
+                        }
                         stderr_capture.lock().take();
                         Some(server)
                     }
@@ -1004,6 +1012,7 @@ impl LocalLspStore {
     fn setup_lsp_messages(
         lsp_store: WeakEntity<LspStore>,
         language_server: &LanguageServer,
+        server_ready: Shared<oneshot::Receiver<()>>,
         delegate: Arc<dyn LspAdapterDelegate>,
         adapter: Arc<CachedLspAdapter>,
     ) {
@@ -1156,10 +1165,19 @@ impl LocalLspStore {
         language_server
             .on_request::<lsp::request::RegisterCapability, _, _>({
                 let lsp_store = lsp_store.clone();
+                let server_ready = server_ready.clone();
                 move |params, cx| {
                     let lsp_store = lsp_store.clone();
                     let mut cx = cx.clone();
+                    let server_ready = server_ready.clone();
                     async move {
+                        if params
+                            .registrations
+                            .iter()
+                            .any(|registration| registration.method == notebook::SYNC_METHOD)
+                        {
+                            server_ready.await?;
+                        }
                         lsp_store.update(&mut cx, |lsp_store, cx| {
                             if lsp_store.as_local().is_some() {
                                 lsp_store
@@ -1177,10 +1195,19 @@ impl LocalLspStore {
         language_server
             .on_request::<lsp::request::UnregisterCapability, _, _>({
                 let lsp_store = lsp_store.clone();
+                let server_ready = server_ready.clone();
                 move |params, cx| {
                     let lsp_store = lsp_store.clone();
                     let mut cx = cx.clone();
+                    let server_ready = server_ready.clone();
                     async move {
+                        if params
+                            .unregisterations
+                            .iter()
+                            .any(|registration| registration.method == notebook::SYNC_METHOD)
+                        {
+                            server_ready.await?;
+                        }
                         lsp_store
                             .update(&mut cx, |lsp_store, cx| {
                                 if lsp_store.as_local().is_some() {
@@ -14404,6 +14431,16 @@ impl LspStore {
         local
             .initial_server_capabilities
             .insert(server_id, server_capabilities.clone());
+
+        if let Some(options) = language_server.notebook_document_sync() {
+            local
+                .language_server_dynamic_registrations
+                .entry(server_id)
+                .or_default()
+                .notebooks
+                .register(None, options.clone())
+                .log_err();
+        }
 
         let workspace_diagnostics_refresh_tasks = server_capabilities
             .diagnostic_provider
