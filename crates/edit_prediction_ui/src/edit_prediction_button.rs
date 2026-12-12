@@ -262,25 +262,31 @@ impl Render for EditPredictionButton {
                         .with_handle(self.popover_menu_handle.clone()),
                 )
             }
-            EditPredictionProvider::OpenAiCompatibleApi => {
+            provider @ (EditPredictionProvider::Lsp
+            | EditPredictionProvider::OpenAiCompatibleApi) => {
+                let (id, icon_id, icon) = if provider == EditPredictionProvider::Lsp {
+                    ("lsp", "lsp-icon", IconName::BoltOutlined)
+                } else {
+                    (
+                        "openai-compatible-api",
+                        "openai-compatible-api-icon",
+                        IconName::AiOpenAiCompat,
+                    )
+                };
                 let enabled = self.editor_enabled.unwrap_or(true);
                 let this = cx.weak_entity();
 
                 div().child(
-                    PopoverMenu::new("openai-compatible-api")
+                    PopoverMenu::new(id)
                         .menu(move |window, cx| {
                             this.update(cx, |this, cx| {
-                                this.build_edit_prediction_context_menu(
-                                    EditPredictionProvider::OpenAiCompatibleApi,
-                                    window,
-                                    cx,
-                                )
+                                this.build_edit_prediction_context_menu(provider, window, cx)
                             })
                             .ok()
                         })
                         .anchor(Anchor::BottomRight)
                         .trigger(
-                            IconButton::new("openai-compatible-api-icon", IconName::AiOpenAiCompat)
+                            IconButton::new(icon_id, icon)
                                 .shape(IconButtonShape::Square)
                                 .tab_index(0isize)
                                 .aria_label("Edit Prediction")
@@ -1584,6 +1590,7 @@ pub fn get_available_providers(cx: &mut App) -> Vec<EditPredictionProvider> {
     let mut providers = Vec::new();
 
     providers.push(EditPredictionProvider::Zed);
+    providers.push(EditPredictionProvider::Lsp);
 
     let app_state = workspace::AppState::global(cx);
     if copilot::GlobalCopilotAuth::try_get_or_init(app_state, cx)

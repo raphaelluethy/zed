@@ -3,7 +3,8 @@ use std::{path::Path, sync::Arc};
 
 use dap::{Scope, StackFrame, Variable, requests::Variables};
 use editor::{Editor, EditorMode, MultiBuffer};
-use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
+use futures::StreamExt as _;
+use gpui::{BackgroundExecutor, Entity, TestAppContext, VisualTestContext};
 use language::{
     Language, LanguageConfig, LanguageMatcher, rust_lang, tree_sitter_python,
     tree_sitter_typescript,
@@ -1883,6 +1884,36 @@ async fn test_inline_values_util(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,
 ) {
+    let (editor, mut cx, _) = setup_inline_values(
+        local_variables,
+        global_variables,
+        before,
+        active_debug_line,
+        language,
+        None,
+        executor,
+        cx,
+    )
+    .await;
+    editor.update_in(&mut cx, |editor, window, cx| {
+        pretty_assertions::assert_eq!(after, editor.snapshot(window, cx).text());
+    });
+}
+
+async fn setup_inline_values(
+    local_variables: &[(&str, &str)],
+    global_variables: &[(&str, &str)],
+    before: &str,
+    active_debug_line: Option<usize>,
+    language: Arc<Language>,
+    adapter: Option<language::FakeLspAdapter>,
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Editor>,
+    VisualTestContext,
+    Option<lsp::FakeLanguageServer>,
+) {
     init_test(cx);
 
     let lines_count = before.lines().count();
@@ -1894,6 +1925,11 @@ async fn test_inline_values_util(
         .await;
 
     let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let servers = adapter.map(|adapter| {
+        let registry = project.read_with(cx, |project, _| project.languages().clone());
+        registry.add(language.clone());
+        registry.register_fake_lsp(language.name(), adapter)
+    });
     let workspace = init_test_workspace(&project, cx).await;
     workspace
         .update(cx, |workspace, window, cx| {
@@ -2101,9 +2137,143 @@ async fn test_inline_values_util(
 
     cx.run_until_parked();
 
-    editor.update_in(cx, |editor, window, cx| {
-        pretty_assertions::assert_eq!(after, editor.snapshot(window, cx).text());
+    let server = match servers {
+        Some(mut servers) => servers.next().await,
+        None => None,
+    };
+    (editor, cx.clone(), server)
+}
+
+#[gpui::test]
+async fn test_lsp_inline_values_and_refresh(executor: BackgroundExecutor, cx: &mut TestAppContext) {
+    let before = "fn main() {
+    let x = 10;
+    // 🦀 X y z
+}
+";
+    let (editor, mut cx, server) = setup_inline_values(
+        &[("x", "10")],
+        &[("GLOBAL", "99")],
+        before,
+        Some(3),
+        rust_lang(),
+        Some(language::FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                inline_value_provider: Some(lsp::OneOf::Left(false)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        executor,
+        cx,
+    )
+    .await;
+    let server = server.expect("fake server should start");
+    let fallback = "fn main() {
+    let x: 10 = 10;
+    // 🦀 X y z
+}
+";
+    let text = |cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| editor.snapshot(window, cx).text())
+    };
+    assert_eq!(text(&mut cx), fallback);
+
+    server.set_request_handler::<lsp::request::InlineValueRequest, _, _>(|params, _| async move {
+        let range =
+            |start, end| lsp::Range::new(lsp::Position::new(2, start), lsp::Position::new(2, end));
+        assert_eq!(
+            params.text_document.uri,
+            lsp::Uri::from_file_path(path!("/project/main.rs")).expect("file URI")
+        );
+        assert_eq!(params.context.frame_id, 1);
+        assert_eq!(params.context.stopped_location, range(0, 15));
+        assert_eq!(params.range.start, lsp::Position::new(0, 0));
+        assert_eq!(params.range.end, lsp::Position::new(3, 0));
+        Ok(Some(vec![
+            lsp::InlineValueText {
+                range: range(7, 9),
+                text: " (crab)".into(),
+            }
+            .into(),
+            lsp::InlineValueText {
+                range: range(7, 8),
+                text: "bad surrogate boundary".into(),
+            }
+            .into(),
+            lsp::InlineValueVariableLookup {
+                range: range(10, 11),
+                variable_name: None,
+                case_sensitive_lookup: false,
+            }
+            .into(),
+            lsp::InlineValueVariableLookup {
+                range: range(10, 11),
+                variable_name: None,
+                case_sensitive_lookup: true,
+            }
+            .into(),
+            lsp::InlineValueEvaluatableExpression {
+                range: range(12, 13),
+                expression: Some("GLOBAL".into()),
+            }
+            .into(),
+            lsp::InlineValueVariableLookup {
+                range: range(14, 15),
+                variable_name: Some("x".into()),
+                case_sensitive_lookup: true,
+            }
+            .into(),
+        ]))
     });
+    server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "values".into(),
+                    method: "textDocument/inlineValue".into(),
+                    register_options: Some(json!({"documentSelector": [{"scheme": "file"}]})),
+                }],
+            },
+            lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register inline values");
+    cx.run_until_parked();
+    assert_eq!(
+        text(&mut cx),
+        "fn main() {
+    let x = 10;
+    // 🦀 (crab) X: 10 y: 99 z: 10
+}
+"
+    );
+
+    server.set_request_handler::<lsp::request::InlineValueRequest, _, _>(|_, _| async { Ok(None) });
+    server
+        .request::<lsp::request::InlineValueRefreshRequest>((), lsp::DEFAULT_LSP_REQUEST_TIMEOUT)
+        .await
+        .into_response()
+        .expect("refresh inline values");
+    cx.run_until_parked();
+    assert_eq!(text(&mut cx), before);
+
+    server
+        .request::<lsp::request::UnregisterCapability>(
+            lsp::UnregistrationParams {
+                unregisterations: vec![lsp::Unregistration {
+                    id: "values".into(),
+                    method: "textDocument/inlineValue".into(),
+                }],
+            },
+            lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("unregister inline values");
+    cx.run_until_parked();
+    assert_eq!(text(&mut cx), fallback);
 }
 
 #[gpui::test]

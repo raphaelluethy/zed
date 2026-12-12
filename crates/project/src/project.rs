@@ -32,7 +32,7 @@ use git_store::{Repository, RepositoryId};
 pub mod search_history;
 pub mod yarn;
 
-use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
+use dap::inline_value::{InlineValue, InlineValueLocation, VariableScope};
 use itertools::{Either, Itertools};
 
 use crate::{
@@ -403,6 +403,7 @@ pub enum Event {
     HostReshared,
     Reshared,
     Rejoined,
+    RefreshInlineValues,
     RefreshInlayHints {
         server_id: LanguageServerId,
     },
@@ -3830,6 +3831,7 @@ impl Project {
                     return;
                 };
             }
+            LspStoreEvent::RefreshInlineValues => cx.emit(Event::RefreshInlineValues),
             LspStoreEvent::RefreshInlayHints { server_id } => cx.emit(Event::RefreshInlayHints {
                 server_id: *server_id,
             }),
@@ -4983,29 +4985,52 @@ impl Project {
     ) -> Task<anyhow::Result<Vec<InlayHint>>> {
         let snapshot = buffer_handle.read(cx).snapshot();
 
-        let captures =
-            snapshot.debug_variables_query(Anchor::min_for_buffer(snapshot.remote_id())..range.end);
+        if active_stack_frame.position.buffer_id != snapshot.remote_id() {
+            return Task::ready(Ok(Vec::new()));
+        }
 
-        let row = snapshot
-            .summary_for_anchor::<text::PointUtf16>(&range.end)
-            .row as usize;
+        let request = self.lsp_store.update(cx, |store, cx| {
+            store.inline_values(
+                &buffer_handle,
+                &snapshot,
+                &active_stack_frame,
+                range.clone(),
+                cx,
+            )
+        });
 
-        let inline_value_locations = provide_inline_values(captures, &snapshot, row);
-
-        let stack_frame_id = active_stack_frame.stack_frame_id;
         cx.spawn(async move |this, cx| {
-            this.update(cx, |project, cx| {
+            let locations = match request {
+                Some(request) => request
+                    .await
+                    .context("requesting LSP inline values")
+                    .log_err(),
+                None => None,
+            };
+            let locations = locations.unwrap_or_else(|| {
+                let captures = snapshot
+                    .debug_variables_query(Anchor::min_for_buffer(snapshot.remote_id())..range.end);
+                let row = range.end.to_point_utf16(&snapshot).row;
+                provide_inline_values(captures, &snapshot, row as usize)
+            });
+
+            let resolve = this.update(cx, |project, cx| {
+                if project.breakpoint_store.read(cx).active_position() != Some(&active_stack_frame)
+                    || &buffer_handle.read(cx).version() != snapshot.version()
+                {
+                    return Task::ready(Ok(Vec::new()));
+                }
                 project.dap_store().update(cx, |dap_store, cx| {
                     dap_store.resolve_inline_value_locations(
                         session,
-                        stack_frame_id,
+                        active_stack_frame.stack_frame_id,
                         buffer_handle,
-                        inline_value_locations,
+                        locations,
                         cx,
                     )
                 })
-            })?
-            .await
+            })?;
+            resolve.await
         })
     }
 
@@ -7508,11 +7533,13 @@ fn provide_inline_values(
 
                 if variable_position.insert(capture_range.end) {
                     variables.push(InlineValueLocation {
-                        variable_name,
-                        scope,
-                        lookup: VariableLookupKind::Variable,
-                        row: point.row as usize,
-                        column: point.column as usize,
+                        value: InlineValue::Variable {
+                            name: variable_name,
+                            scope,
+                            case_sensitive: true,
+                        },
+                        row: point.row,
+                        column: point.column,
                     });
                 }
             }

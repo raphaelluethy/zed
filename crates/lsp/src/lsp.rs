@@ -986,6 +986,7 @@ impl LanguageServer {
             root_uri: Some(self.root_uri.clone()),
             initialization_options: None,
             capabilities: ClientCapabilities {
+                offset_encoding: None,
                 general: Some(GeneralClientCapabilities {
                     position_encodings: Some(vec![PositionEncodingKind::UTF16]),
                     ..GeneralClientCapabilities::default()
@@ -1004,6 +1005,9 @@ impl LanguageServer {
                         resolve_support: None,
                         dynamic_registration: Some(true),
                         ..WorkspaceSymbolClientCapabilities::default()
+                    }),
+                    inline_value: Some(InlineValueWorkspaceClientCapabilities {
+                        refresh_support: Some(true),
                     }),
                     inlay_hint: Some(InlayHintWorkspaceClientCapabilities {
                         refresh_support: Some(true),
@@ -1042,6 +1046,9 @@ impl LanguageServer {
                     ..WorkspaceClientCapabilities::default()
                 }),
                 text_document: Some(TextDocumentClientCapabilities {
+                    inline_completion: Some(InlineCompletionClientCapabilities {
+                        dynamic_registration: Some(true),
+                    }),
                     definition: Some(GotoCapability {
                         link_support: Some(true),
                         dynamic_registration: Some(true),
@@ -1130,6 +1137,9 @@ impl LanguageServer {
                     }),
                     hover: Some(HoverClientCapabilities {
                         content_format: Some(vec![MarkupKind::Markdown]),
+                        dynamic_registration: Some(true),
+                    }),
+                    inline_value: Some(InlineValueClientCapabilities {
                         dynamic_registration: Some(true),
                     }),
                     inlay_hint: Some(InlayHintClientCapabilities {
@@ -2200,6 +2210,7 @@ impl FakeLanguageServer {
                 let name = name.clone();
                 async move {
                     Ok(InitializeResult {
+                        offset_encoding: None,
                         capabilities,
                         server_info: Some(ServerInfo {
                             name,
@@ -2986,6 +2997,19 @@ mod tests {
         server.set_workspace_folders(BTreeSet::from_iter([project_uri.clone()]));
 
         let params = cx.update(|cx| server.default_initialize_params(false, false, cx));
+        let capabilities = serde_json::to_value(&params.capabilities).expect("client capabilities");
+        assert_eq!(
+            capabilities["textDocument"]["inlineCompletion"]["dynamicRegistration"],
+            true
+        );
+        assert_eq!(
+            capabilities["textDocument"]["inlineValue"]["dynamicRegistration"],
+            true
+        );
+        assert_eq!(
+            capabilities["workspace"]["inlineValue"]["refreshSupport"],
+            true
+        );
 
         assert_eq!(
             params

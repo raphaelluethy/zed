@@ -2042,6 +2042,7 @@ async fn test_managing_language_servers(cx: &mut gpui::TestAppContext) {
                 server.set_request_handler::<lsp::request::Initialize, _, _>(move |params, _| {
                     initialize_sender.try_send(params).unwrap();
                     future::ready(Ok(lsp::InitializeResult {
+                        offset_encoding: None,
                         capabilities: lsp::LanguageServer::full_capabilities(),
                         server_info: None,
                     }))

@@ -21,7 +21,7 @@ use dap::{
         DapDelegate, DebugAdapterBinary, DebugAdapterName, DebugTaskDefinition, TcpArguments,
     },
     client::SessionId,
-    inline_value::VariableLookupKind,
+    inline_value::InlineValue,
     messages::Message,
 };
 use fs::{Fs, RemoveOptions};
@@ -615,15 +615,6 @@ impl DapStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<InlayHint>>> {
         let snapshot = buffer_handle.read(cx).snapshot();
-        let local_variables =
-            session
-                .read(cx)
-                .variables_by_stack_frame_id(stack_frame_id, false, true);
-        let global_variables =
-            session
-                .read(cx)
-                .variables_by_stack_frame_id(stack_frame_id, true, false);
-
         fn format_value(mut value: String) -> String {
             const LIMIT: usize = 100;
 
@@ -647,67 +638,59 @@ impl DapStore {
 
         cx.spawn(async move |_, cx| {
             let mut inlay_hints = Vec::with_capacity(inline_value_locations.len());
-            for inline_value_location in inline_value_locations.iter() {
-                let point = snapshot.point_to_point_utf16(language::Point::new(
-                    inline_value_location.row as u32,
-                    inline_value_location.column as u32,
-                ));
-                let position = snapshot.anchor_after(point);
-
-                match inline_value_location.lookup {
-                    VariableLookupKind::Variable => {
-                        let variable_search =
-                            if inline_value_location.scope
-                                == dap::inline_value::VariableScope::Local
-                            {
-                                local_variables.iter().chain(global_variables.iter()).find(
-                                    |variable| variable.name == inline_value_location.variable_name,
-                                )
-                            } else {
-                                global_variables.iter().find(|variable| {
-                                    variable.name == inline_value_location.variable_name
-                                })
-                            };
-
-                        let Some(variable) = variable_search else {
+            for location in inline_value_locations {
+                let position =
+                    snapshot.anchor_after(language::Point::new(location.row, location.column));
+                let label = match location.value {
+                    InlineValue::Text(text) => text,
+                    InlineValue::Variable {
+                        name,
+                        scope,
+                        case_sensitive,
+                    } => {
+                        let Some(value) = session.read_with(cx, |session, _| {
+                            session
+                                .inline_variable(stack_frame_id, scope, &name, case_sensitive)
+                                .map(|variable| variable.value.clone())
+                        }) else {
                             continue;
                         };
-
-                        inlay_hints.push(InlayHint {
-                            position,
-                            label: InlayHintLabel::String(format_value(variable.value.clone())),
-                            kind: Some(InlayHintKind::Type),
-                            padding_left: false,
-                            padding_right: false,
-                            tooltip: None,
-                            text_edits: None,
-                            resolve_state: ResolveState::Resolved,
-                        });
+                        format_value(value)
                     }
-                    VariableLookupKind::Expression => {
-                        let eval_task = session.read_with(cx, |session, _| {
-                            session.state.request_dap(EvaluateCommand {
-                                expression: inline_value_location.variable_name.clone(),
+                    InlineValue::Expression(expression) => {
+                        let Some(evaluate) = session.read_with(cx, |session, _| {
+                            // Historical frames cannot be evaluated against the live debuggee.
+                            if session.active_snapshot_index().is_some()
+                                || !session.any_stopped_thread()
+                            {
+                                return None;
+                            }
+                            Some(session.state.request_dap(EvaluateCommand {
+                                expression,
                                 frame_id: Some(stack_frame_id),
                                 source: None,
                                 context: Some(EvaluateArgumentsContext::Variables),
-                            })
-                        });
-
-                        if let Some(response) = eval_task.await.log_err() {
-                            inlay_hints.push(InlayHint {
-                                position,
-                                label: InlayHintLabel::String(format_value(response.result)),
-                                kind: Some(InlayHintKind::Type),
-                                padding_left: false,
-                                padding_right: false,
-                                tooltip: None,
-                                text_edits: None,
-                                resolve_state: ResolveState::Resolved,
-                            });
+                            }))
+                        }) else {
+                            continue;
                         };
+                        let Some(response) = evaluate.await.log_err() else {
+                            continue;
+                        };
+                        format_value(response.result)
                     }
                 };
+
+                inlay_hints.push(InlayHint {
+                    position,
+                    label: InlayHintLabel::String(label),
+                    kind: Some(InlayHintKind::Type),
+                    padding_left: false,
+                    padding_right: false,
+                    tooltip: None,
+                    text_edits: None,
+                    resolve_state: ResolveState::Resolved,
+                });
             }
 
             Ok(inlay_hints)
