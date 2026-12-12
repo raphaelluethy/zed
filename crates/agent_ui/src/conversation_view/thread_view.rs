@@ -779,6 +779,7 @@ pub struct ThreadView {
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
     pub resumed_without_history: bool,
+    pub(super) a2ui: std::cell::OnceCell<Box<a2ui::Transcript>>,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
@@ -1051,6 +1052,7 @@ impl ThreadView {
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
+            this.sync_a2ui(event, cx);
             if matches!(
                 event,
                 AcpThreadEvent::ToolAuthorizationRequested(_)
@@ -1327,6 +1329,7 @@ impl ThreadView {
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
             new_server_version_available: None,
+            a2ui: Default::default(),
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
@@ -7815,7 +7818,7 @@ impl ThreadView {
             AgentThreadEntry::AssistantMessage(AssistantMessage {
                 chunks,
                 indented: _,
-                is_subagent_output: _,
+                is_subagent_output,
             }) => {
                 let mut is_blank = true;
 
@@ -7831,7 +7834,12 @@ impl ThreadView {
                                     div()
                                         .id(("assistant-message-chunk", chunk_ix))
                                         .child(self.render_message_content(
-                                            entry_ix, chunk_ix, block, window, cx,
+                                            entry_ix,
+                                            chunk_ix,
+                                            block,
+                                            !*is_subagent_output && !self.is_subagent(),
+                                            window,
+                                            cx,
                                         ))
                                         .into_any_element()
                                 })
@@ -8964,6 +8972,7 @@ impl ThreadView {
         entry_ix: usize,
         chunk_ix: usize,
         content: &acp_thread::MessageContent,
+        allow_a2ui: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -8973,9 +8982,16 @@ impl ThreadView {
                 .enumerate()
                 .filter(|(_, block)| block.visible_content(cx))
                 .map(|(block_ix, block)| {
-                    let content = self.render_output_content_block(
-                        entry_ix, block_ix, block, None, false, window, cx,
-                    );
+                    let default_content = || {
+                        self.render_output_content_block(
+                            entry_ix, block_ix, block, None, false, window, cx,
+                        )
+                    };
+                    let content = if allow_a2ui && a2ui::payload(block, cx).is_some() {
+                        self.render_a2ui((entry_ix, chunk_ix, block_ix), default_content, cx)
+                    } else {
+                        default_content()
+                    };
                     div()
                         .id(("message-content-block", block_ix))
                         .debug_selector(move || {
@@ -9079,11 +9095,9 @@ impl ThreadView {
                                     this.track_scroll(&scroll_handle)
                                 })
                                 .overflow_hidden()
-                                .child(
-                                    self.render_message_content(
-                                        entry_ix, chunk_ix, chunk, window, cx,
-                                    ),
-                                ),
+                                .child(self.render_message_content(
+                                    entry_ix, chunk_ix, chunk, false, window, cx,
+                                )),
                         )
                         .when(is_constrained, |this| {
                             this.child(div().absolute().inset_0().size_full().bg(linear_gradient(
@@ -9383,7 +9397,14 @@ impl ThreadView {
                     .pl_3()
                     .border_l_2()
                     .border_color(cx.theme().colors().border)
-                    .child(self.render_message_content(entry_ix, 0, &message.content, window, cx)),
+                    .child(self.render_message_content(
+                        entry_ix,
+                        0,
+                        &message.content,
+                        false,
+                        window,
+                        cx,
+                    )),
             )
     }
 

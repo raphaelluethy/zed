@@ -108,6 +108,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
+mod a2ui;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
