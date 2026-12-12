@@ -30,7 +30,15 @@ Agents can send [A2UI forms](./docs/src/ai/agent-panel.md#interactive-agent-resp
 
 ![A Go file beside a native A2UI form for choosing code review options](./.github/assets/agent-panel.png)
 
-The built-in agent can rename symbols across a project using the language server. The rename tool is enabled by default. Custom agents can [reuse an ACP Registry icon](./docs/src/ai/external-agents.md#reuse-an-acp-registry-icon-custom-agent-registry-icon).
+### Language server and debugger tools for agents
+
+In **Ask** or **Write**, try “Find the callers of this function and draw a clickable map.” The agent can query Zed’s language servers for symbols, references, call paths, type hierarchies and diagnostics. The separate rename tool remains enabled in Write.
+
+In **Write**, pause a local debugging session and ask “Why did we stop here? Show the call stack and ask before reading locals.” Reading values, changing breakpoints and controlling execution each require one-time approval.
+
+[Watch a scripted ACP agent find a Rust definition and set a breakpoint in Zed (21s, MP4)](./.github/assets/agent-project-tools.mp4?raw=1)
+
+[See the tool examples](./docs/src/ai/tools.md#lsp_query) · [Use these tools with ACP agents](./docs/src/ai/external-agents.md#language-servers-and-debugging-project-tools) · [Reuse an ACP Registry icon](./docs/src/ai/external-agents.md#reuse-an-acp-registry-icon-custom-agent-registry-icon)
 
 ### Language servers
 

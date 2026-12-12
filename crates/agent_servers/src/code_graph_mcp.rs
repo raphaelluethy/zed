@@ -10,7 +10,7 @@ use std::{
 
 pub(crate) const NAME: &str = "zed-code-graph";
 pub(crate) const STDIO_FLAG: &str = "--zed-code-graph-mcp";
-const ACP_MCP_VERSION: &str = "2026-07-28";
+pub(crate) const ACP_MCP_VERSION: &str = "2026-07-28";
 static STDIO_COMMAND: OnceLock<PathBuf> = OnceLock::new();
 
 /// Only the desktop executable handles this flag. Test runners and remote hosts
@@ -36,7 +36,7 @@ pub(crate) enum Transport {
     Stdio(PathBuf),
 }
 
-type Reply = Result<Value, (i32, &'static str)>;
+pub(crate) type Reply = Result<Value, (i32, &'static str)>;
 
 impl GraphServer {
     pub(crate) fn transport(
@@ -99,6 +99,13 @@ impl GraphServer {
 }
 
 fn acp_request(method: &str, params: Option<Map<String, Value>>) -> Reply {
+    dispatch(method, acp_params(method, params)?)
+}
+
+pub(crate) fn acp_params(
+    method: &str,
+    params: Option<Map<String, Value>>,
+) -> Result<Map<String, Value>, (i32, &'static str)> {
     // ACP transports stateless MCP requests, with version negotiation per request.
     if method == "initialize" {
         return Err((-32601, "Native MCP does not use initialize"));
@@ -114,7 +121,7 @@ fn acp_request(method: &str, params: Option<Map<String, Value>>) -> Reply {
     if !metadata["io.modelcontextprotocol/clientCapabilities"].is_object() {
         return Err((-32602, "Missing MCP client capabilities"));
     }
-    dispatch(method, params)
+    Ok(params)
 }
 
 fn dispatch(method: &str, mut params: Map<String, Value>) -> Reply {

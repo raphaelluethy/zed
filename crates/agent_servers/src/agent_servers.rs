@@ -1,6 +1,7 @@
 mod acp;
 pub mod code_graph_mcp;
 mod custom;
+pub mod project_tools;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod e2e_tests;

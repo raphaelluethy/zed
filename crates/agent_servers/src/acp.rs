@@ -1,4 +1,5 @@
 mod auth_status;
+mod builtin_servers;
 mod debug_log;
 mod runtime;
 mod session_updates;

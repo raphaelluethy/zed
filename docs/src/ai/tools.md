@@ -19,6 +19,23 @@ The terminal tool can also run with additional OS-level restrictions when [Zed A
 
 ## Read & Search Tools
 
+### `lsp_query`
+
+The **Ask** and **Write** profiles can query language servers in trusted projects. Ask “Which functions call `parse_config`? Link their definitions.” The agent can search with `workspace_symbols`, outline a file with `document_symbols`, or request `diagnostics` for a file or the full workspace.
+
+For a specific location, the tool supports `hover`, `definition`, `declaration`, `type_definition`, `implementation`, `references`, `incoming_calls`, `outgoing_calls`, `supertypes`, `subtypes` and `monikers`. Use a project-relative path and a one-based line. The agent can supply the exact text on that line or a one-based character column. Include the column if the same text appears twice.
+
+```json
+{
+  "operation": "incoming_calls",
+  "path": "src/config.rs",
+  "line": 42,
+  "symbol": "parse_config"
+}
+```
+
+Available queries depend on the language server. Results are bounded, so narrow the query if the output is truncated.
+
 ### `diagnostics`
 
 Gets errors and warnings for either a specific file or the entire project, useful after making edits to determine if further changes are needed.
@@ -98,6 +115,16 @@ Executes shell commands and returns the combined output, creating a new shell pr
 **Example:** After editing a Rust file, run `cargo test --package my_crate 2>&1 | tail -30` to confirm the changes don't break existing tests. Or run `git diff --stat` to review which files have been modified before wrapping up a task.
 
 ## Other Tools
+
+### `debugger`
+
+The **Write** profile can inspect existing debug sessions in trusted local projects. Start the program in Zed’s debugger, then ask “Where is the current thread stopped? Show me the stack and the local variables in the top frame.”
+
+- `sessions` and `threads` identify the target. While paused, `stack`, `scopes` and `variables` inspect the current stop. Variable reads are limited to direct values in non-expensive scopes and can reveal secrets.
+- `pause`, `continue`, `step_over`, `step_in` and `step_out` control the selected thread. After execution resumes, check the thread state and get fresh frame and scope IDs.
+- `list_breakpoints`, `set_breakpoint` and `remove_breakpoint` manage simple line breakpoints by project-relative path and one-based line. Changes persist across sessions. Manage conditional breakpoints and logpoints in the editor.
+
+Inspection follows your debugger tool permissions. Reading values, controlling execution and changing breakpoints always require one-time approval, even with an allow rule. Deny rules still apply. The tool cannot launch a program, attach to a process or evaluate expressions.
 
 ### `skill`
 

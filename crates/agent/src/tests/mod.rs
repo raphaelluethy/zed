@@ -1727,7 +1727,7 @@ async fn test_concurrent_tool_calls(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_render_code_graph_follows_tool_profiles(cx: &mut TestAppContext) {
+async fn test_render_code_graph_and_project_tools_follow_profiles(cx: &mut TestAppContext) {
     let ThreadTest {
         fake,
         model,
@@ -1772,9 +1772,80 @@ async fn test_render_code_graph_follows_tool_profiles(cx: &mut TestAppContext) {
             enabled,
             "{profile}"
         );
+        for (name, exposed) in [
+            (LspQueryTool::NAME, enabled),
+            (DebuggerTool::NAME, profile == "write"),
+        ] {
+            assert_eq!(
+                completion.tools.iter().any(|tool| tool.name == name),
+                exposed,
+                "{profile} {name}"
+            );
+            assert_eq!(prompt.contains(name), exposed, "{profile} {name}");
+        }
         fake.end_last(&model);
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+async fn test_debugger_requires_one_time_permission_for_sensitive_actions(cx: &mut TestAppContext) {
+    let ThreadTest { thread, .. } = setup(cx, TestModel::Fake).await;
+    let project = thread.read_with(cx, |thread, _| thread.project().clone());
+    let tool = Arc::new(DebuggerTool(project));
+    always_allow_tools(cx);
+    for input in [
+        json!({"operation":"variables","session_id":1,"thread_id":2,"frame_id":3,"variables_reference":4}),
+        json!({"operation":"step_over","session_id":1,"thread_id":2}),
+        json!({"operation":"set_breakpoint","path":"src/main.rs","line":3}),
+    ] {
+        let (stream, mut events) = ToolCallEventStream::test();
+        let task = cx.update(|cx| tool.clone().run(ToolInput::resolved(input), stream, cx));
+        let authorization = events.expect_authorization().await;
+        let PermissionOptions::Flat(options) = authorization.options else {
+            panic!("Expected once-only options");
+        };
+        assert_eq!(options, agent_servers::project_tools::permission_options());
+        assert!(
+            authorization
+                .response
+                .send(acp_thread::SelectedPermissionOutcome::new(
+                    "reject_once".into(),
+                    acp_v2::PermissionOptionKind::RejectOnce,
+                ))
+                .is_ok()
+        );
+        assert_eq!(task.await, Err("Debugger request rejected".into()));
+    }
+
+    let (stream, _events) = ToolCallEventStream::test();
+    let result = cx
+        .update(|cx| {
+            tool.clone().run(
+                ToolInput::resolved(json!({"operation":"sessions"})),
+                stream,
+                cx,
+            )
+        })
+        .await;
+    assert_eq!(result, Ok("No results.".into()));
+
+    cx.update(|cx| {
+        let mut settings = AgentSettings::get_global(cx).clone();
+        settings.tool_permissions.default = settings::ToolPermissionMode::Deny;
+        AgentSettings::override_global(settings, cx);
+    });
+    let (stream, _events) = ToolCallEventStream::test();
+    let result = cx
+        .update(|cx| {
+            tool.run(
+                ToolInput::resolved(json!({"operation":"step_over","session_id":1,"thread_id":2})),
+                stream,
+                cx,
+            )
+        })
+        .await;
+    assert!(result.is_err());
 }
 
 #[gpui::test]

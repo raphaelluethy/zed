@@ -1,4 +1,5 @@
 use super::auth_status::ConnectionAuthStatus;
+use super::builtin_servers::{self, BuiltinServers, PROJECT_SERVER};
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions,
     ContextServerConfiguration, ForegroundWork, PendingSessionUpdates, ReadOnlyConfigOptions,
@@ -7,7 +8,7 @@ use super::{
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
     runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
-use crate::code_graph_mcp::{GraphServer, NAME, STDIO_FLAG, Transport};
+use crate::code_graph_mcp::{NAME, STDIO_FLAG, Transport};
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
@@ -196,7 +197,7 @@ fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
 
 /// An ACP v2 backend with auth, initial sessions/config and receipt-driven prompts.
 pub struct AcpV2Connection {
-    graph_server: GraphServer,
+    builtin_servers: BuiltinServers,
     id: AgentId,
     connection: V2ConnectionTo<Agent>,
     initialize_request: acp::InitializeRequest,
@@ -356,21 +357,29 @@ impl AcpV2Connection {
         let dispatch_tx = client_runtime.sender();
         let (sender, received) = futures::channel::oneshot::channel();
         let cleanup = runtime::disconnect_cleanup(dispatch_tx.clone());
-        let graph_server = GraphServer::default();
-        let graph_handler = graph_server.clone();
+        let builtin_servers = BuiltinServers::default();
+        let handler = builtin_servers.clone();
+        let dispatch = dispatch_tx.clone();
         let connection_future =
             with_v2_client_ingress(Client.v2().name("zed-v2"), dispatch_tx.clone())
                 .on_receive_request(
-                    async move |request: acp::MessageMcpRequest, responder, _| match graph_handler
-                        .request(&request.server_id.0, &request.method, request.params)
-                    {
-                        Ok(Ok(result)) => {
-                            responder.respond(acp::MessageMcpResponse::success(result))
-                        }
-                        Ok(Err((code, message))) => responder.respond(
-                            acp::MessageMcpResponse::error(acp::McpError::new(code, message)),
-                        ),
-                        Err(error) => responder.respond_with_error(error),
+                    async move |request: acp::MessageMcpRequest, responder, _| {
+                        handler.respond(
+                            builtin_servers::Request {
+                                server: &request.server_id.0,
+                                session: request.session_id,
+                                method: &request.method,
+                                params: request.params,
+                            },
+                            responder,
+                            &dispatch,
+                            |reply| match reply {
+                                Ok(result) => acp::MessageMcpResponse::success(result),
+                                Err((code, message)) => acp::MessageMcpResponse::error(
+                                    acp::McpError::new(code, message),
+                                ),
+                            },
+                        )
                     },
                     agent_client_protocol::on_receive_request!(),
                 )
@@ -470,7 +479,7 @@ impl AcpV2Connection {
             .is_some_and(|auth| auth.status.is_some())
             .then_some(auth_status);
         let result = Self {
-            graph_server,
+            builtin_servers,
             id,
             connection,
             initialize_request,
@@ -662,16 +671,30 @@ impl AcpV2Connection {
             .session
             .as_ref()
             .and_then(|session| session.mcp.as_ref())
-            && let Some(transport) =
-                self.graph_server
-                    .transport(project, cx, mcp.acp.is_some(), mcp.stdio.is_some())
         {
-            context.mcp_servers.push(match transport {
-                Transport::Acp(id) => acp::McpServer::Acp(acp::McpServerAcp::new(NAME, id)),
-                Transport::Stdio(command) => acp::McpServer::Stdio(
-                    acp::McpServerStdio::new(NAME, command).args(vec![STDIO_FLAG.into()]),
-                ),
-            });
+            if let Some(transport) = self.builtin_servers.graph.transport(
+                project,
+                cx,
+                mcp.acp.is_some(),
+                mcp.stdio.is_some(),
+            ) {
+                context.mcp_servers.push(match transport {
+                    Transport::Acp(id) => acp::McpServer::Acp(acp::McpServerAcp::new(NAME, id)),
+                    Transport::Stdio(command) => acp::McpServer::Stdio(
+                        acp::McpServerStdio::new(NAME, command).args(vec![STDIO_FLAG.into()]),
+                    ),
+                });
+            }
+            if mcp.acp.is_some()
+                && let Some(id) = self.builtin_servers.project_id(project, cx)
+            {
+                context
+                    .mcp_servers
+                    .push(acp::McpServer::Acp(acp::McpServerAcp::new(
+                        PROJECT_SERVER,
+                        id,
+                    )));
+            }
         }
         Ok(context)
     }
@@ -7510,10 +7533,15 @@ done
         .await;
         let mut creation = harness.create(cx);
         let (request, _) = harness.new_request(&mut creation, cx).await;
-        let [acp::McpServer::Acp(server)] = request.mcp_servers.as_slice() else {
-            panic!("Expected a single in-process graph tool server");
+        let [
+            acp::McpServer::Acp(server),
+            acp::McpServer::Acp(project_server),
+        ] = request.mcp_servers.as_slice()
+        else {
+            panic!("Expected in-process graph and project servers");
         };
         assert_eq!(server.name, NAME);
+        assert_eq!(project_server.name, "zed-project");
         harness
             .new_responses
             .try_send(Ok(initial_response()))
@@ -7552,6 +7580,124 @@ done
             .respond(acp::ResumeSessionResponse::new())
             .expect("resume response");
         bounded(loading, cx).await.expect("resumed thread");
+    }
+
+    #[gpui::test]
+    async fn v2_project_tools_require_a_live_turn_and_explicit_permission(cx: &mut TestAppContext) {
+        let mcp = acp::McpCapabilities::new().acp(acp::McpAcpCapabilities::new());
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new().session(acp::SessionCapabilities::new().mcp(mcp)),
+            Vec::new(),
+            Vec::new(),
+            cx,
+        )
+        .await;
+        let mut creation = harness.create(cx);
+        let (request, _) = harness.new_request(&mut creation, cx).await;
+        let server = request
+            .mcp_servers
+            .iter()
+            .find_map(|server| match server {
+                acp::McpServer::Acp(server) if server.name == "zed-project" => {
+                    Some(&server.server_id)
+                }
+                _ => None,
+            })
+            .expect("project server");
+        harness
+            .new_responses
+            .try_send(Ok(initial_response()))
+            .expect("session response");
+        let thread = bounded(creation, cx).await.expect("thread");
+        let metadata = json!({
+            "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let list = acp::MessageMcpRequest::new(server.clone(), "list", "tools/list")
+            .params(json!({"_meta":metadata}).as_object().cloned());
+        let acp::MessageMcpResponse::Result { result, .. } =
+            bounded(harness.agent.send_request(list).block_task(), cx)
+                .await
+                .expect("list tools")
+        else {
+            panic!("expected tools");
+        };
+        assert_eq!(result["tools"][0]["name"], "lsp_query");
+        assert_eq!(result["tools"][1]["name"], "debugger");
+        assert_eq!(result["tools"][1]["annotations"]["readOnlyHint"], false);
+        let session = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        let call = |id: &'static str, name: &str, operation: &str| {
+            acp::MessageMcpRequest::new(server.clone(), id, "tools/call").params(
+                json!({"_meta":metadata, "name":name,"arguments":{"operation":operation}})
+                    .as_object()
+                    .cloned(),
+            )
+        };
+        let missing = call("missing", "debugger", "sessions");
+        assert!(matches!(
+            bounded(harness.agent.send_request(missing).block_task(), cx).await,
+            Ok(acp::MessageMcpResponse::Error { .. })
+        ));
+        let idle = call("idle", "debugger", "sessions").session_id(session.clone());
+        let acp::MessageMcpResponse::Result { result, .. } =
+            bounded(harness.agent.send_request(idle).block_task(), cx)
+                .await
+                .expect("idle reply")
+        else {
+            panic!("expected tool result");
+        };
+        assert_eq!(result["isError"], true);
+        harness
+            .agent
+            .send_notification(acp::UpdateSessionNotification::new(
+                session.clone(),
+                acp::SessionUpdate::StateUpdate(acp::StateUpdate::Running(
+                    acp::RunningStateUpdate::new(),
+                )),
+            ))
+            .expect("start turn");
+        harness.drain_updates(cx).await;
+
+        for (id, name, operation, choice) in [
+            ("deny", "debugger", "sessions", "reject_once"),
+            ("debug", "debugger", "sessions", "allow_once"),
+            ("query", "lsp_query", "diagnostics", "allow_once"),
+            ("cancel", "debugger", "sessions", "cancel"),
+        ] {
+            let request = harness
+                .agent
+                .send_request(call(id, name, operation).session_id(session.clone()));
+            let cancel = request.cancellation_handle();
+            let reply = cx.background_spawn(request.block_task());
+            harness.drain_updates(cx).await;
+            cx.run_until_parked();
+            let permission = thread.read_with(cx, |thread, _| {
+                thread
+                    .pending_permission_requests()
+                    .next()
+                    .expect("approval required")
+                    .id
+            });
+            if choice == "cancel" {
+                cancel.cancel().expect("cancel");
+                assert!(bounded(reply, cx).await.is_err());
+            } else {
+                thread.update(cx, |thread, cx| {
+                    thread.select_permission_option(permission, choice.into(), cx)
+                });
+                let acp::MessageMcpResponse::Result { result, .. } =
+                    bounded(reply, cx).await.expect("reply")
+                else {
+                    panic!("expected a tool result");
+                };
+                assert_eq!(result["isError"], choice == "reject_once", "{result}");
+            }
+            cx.run_until_parked();
+            assert_eq!(
+                thread.read_with(cx, |thread, _| thread.pending_permission_requests().count()),
+                0
+            );
+        }
     }
 
     #[gpui::test]

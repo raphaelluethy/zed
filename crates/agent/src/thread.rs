@@ -1,10 +1,10 @@
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
+    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DebuggerTool, DeletePathTool,
     DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, RenderCodeGraphTool, SandboxedTerminalTool,
-    SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, LspQueryTool,
+    MovePathTool, ProjectSnapshot, ReadFileTool, RenameTool, RenderCodeGraphTool,
+    SandboxedTerminalTool, SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
     ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
@@ -2371,8 +2371,12 @@ impl Thread {
 
         if !self.is_subagent() {
             self.add_tool(RenderCodeGraphTool);
+            if self.project.read(cx).is_local() {
+                self.add_tool(DebuggerTool(self.project.clone()));
+            }
         }
 
+        self.add_tool(LspQueryTool(self.project.clone()));
         self.add_tool(DiagnosticsTool::new(self.project.clone()));
 
         let code_action_store: CodeActionStore = cx.new(|_cx| None);

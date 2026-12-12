@@ -73,6 +73,12 @@ By default, queued messages get sent once the agent finishes generating. If you 
 You can edit or remove (an individual or all) queued messages.
 You can also still interrupt the agent immediately if you want by either clicking on the stop button or by clicking the "Send Now" (double-enter) on a queued message.
 
+### Language servers and debugging {#project-tools}
+
+In a trusted project, select a function and ask “Which paths lead here? Use the language server and draw a clickable call graph.” The **Ask** and **Write** profiles include [`lsp_query`](./tools.md#lsp_query). Results depend on the capabilities of the language server for that file.
+
+For runtime questions, start a local debugging session, pause at a breakpoint and choose **Write**. Try “Show the stack and explain how we reached this line. Leave the program paused.” The [`debugger` tool](./tools.md#debugger) asks for one-time approval before sharing variable values, changing breakpoints or controlling execution. [Compatible external agents](./external-agents.md#project-tools) ask for approval on every call.
+
 ### Interactive code graphs {#code-graphs}
 
 Ask “Map how checkout decides whether delivery is free. Link each step to its source.” The agent needs access to the relevant project files to identify the right lines.

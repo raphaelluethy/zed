@@ -19,6 +19,12 @@ Ask the agent to map a code path or show measurements in a table or chart. Zed o
 
 Agents decide which tools to use and which results to show. If an adapter hides the tool output or cannot use MCP, ask for the [graph in a `zed-graph` block](./agent-panel.md#code-graphs). Click a linked node, row, bar or point to open its source, then use **Back** to return.
 
+## Language servers and debugging {#project-tools}
+
+In trusted projects, Zed offers [`lsp_query`](./tools.md#lsp_query) and, for local projects, [`debugger`](./tools.md#debugger) through the built-in `zed-project` MCP server. Try “Use the language server to find implementations of this interface.” Zed asks for one-time approval for each operation before sharing the result with the external agent.
+
+The agent must support MCP over ACP, forward the current `sessionId` with each tool call, and call from an active top-level turn. These tools use the live workspace and have no stdio fallback. A configured server named `zed-project` takes precedence over the built-in server.
+
 ## Install from the ACP Registry {#registry}
 
 The ACP Registry is the primary way to install common External Agents in Zed.

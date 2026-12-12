@@ -1,6 +1,7 @@
 use super::auth_status::{
     ConnectionAuthStatus, from_v1 as auth_status_from_v1, update_v1 as handle_auth_status_update,
 };
+use super::builtin_servers::{self, BuiltinServers, PROJECT_SERVER};
 use super::{
     AcpDebugLog, AcpDebugMessage, AcpSession, ClientContext, ConfigOptions, FlattenAcpResult as _,
     ForegroundWork, ReadOnlyConfigOptions, UnsupportedVersion, apply_subagent_update,
@@ -9,7 +10,7 @@ use super::{
     mcp_configurations_for_project, respond_err, respond_result, runtime, session_thread,
     terminal_auth_task_id, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
-use crate::code_graph_mcp::{GraphServer, NAME, STDIO_FLAG, Transport};
+use crate::code_graph_mcp::{NAME, STDIO_FLAG, Transport};
 use acp_thread::{
     AgentConnection, AgentSessionInfo, AgentSessionList, AgentSessionListRequest,
     AgentSessionListResponse, ElicitationStore,
@@ -76,7 +77,7 @@ async fn close_session_and_drain(
 }
 
 pub struct AcpConnection {
-    graph_server: GraphServer,
+    builtin_servers: BuiltinServers,
     id: AgentId,
     telemetry_id: SharedString,
     agent_version: Option<SharedString>,
@@ -416,7 +417,7 @@ pub async fn connect(
 const MINIMUM_SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::V1;
 
 pub(super) fn connect_client_future(
-    graph_server: GraphServer,
+    builtin_servers: BuiltinServers,
     name: &'static str,
     transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
@@ -425,7 +426,7 @@ pub(super) fn connect_client_future(
 ) -> impl Future<Output = Result<(), agent_client_protocol::Error>> {
     async move {
         let cleanup = runtime::disconnect_cleanup(dispatch_tx.clone());
-        let future = client_builder(graph_server, name, dispatch_tx)
+        let future = client_builder(builtin_servers, name, dispatch_tx)
             .on_close({
                 let cleanup = cleanup.clone();
                 async move |_connection: ConnectionTo<Agent>| cleanup.await
@@ -441,7 +442,7 @@ pub(super) fn connect_client_future(
 }
 
 fn client_builder(
-    graph_server: GraphServer,
+    builtin_servers: BuiltinServers,
     name: &'static str,
     dispatch_sender: mpsc::UnboundedSender<ForegroundWork>,
 ) -> Builder<Client, impl HandleDispatchFrom<Agent>> {
@@ -467,20 +468,28 @@ fn client_builder(
         }};
     }
 
+    let dispatch = dispatch_sender.clone();
     Client
         .v1()
         .name(name)
         .on_receive_request(
-            async move |request: acp::MessageMcpRequest, responder, _| match graph_server.request(
-                &request.server_id.0,
-                &request.method,
-                request.params,
-            ) {
-                Ok(Ok(result)) => responder.respond(acp::MessageMcpResponse::success(result)),
-                Ok(Err((code, message))) => responder.respond(acp::MessageMcpResponse::error(
-                    acp::McpError::new(code, message),
-                )),
-                Err(error) => responder.respond_with_error(error),
+            async move |request: acp::MessageMcpRequest, responder, _| {
+                builtin_servers.respond(
+                    builtin_servers::Request {
+                        server: &request.server_id.0,
+                        session: request.session_id.map(|id| acp_v2::SessionId::new(id.0)),
+                        method: &request.method,
+                        params: request.params,
+                    },
+                    responder,
+                    &dispatch,
+                    |reply| match reply {
+                        Ok(result) => acp::MessageMcpResponse::success(result),
+                        Err((code, message)) => {
+                            acp::MessageMcpResponse::error(acp::McpError::new(code, message))
+                        }
+                    },
+                )
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -653,9 +662,9 @@ impl AcpConnection {
             .shared();
 
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
-        let graph_server = GraphServer::default();
+        let builtin_servers = BuiltinServers::default();
         let connection_future = connect_client_future(
-            graph_server.clone(),
+            builtin_servers.clone(),
             "zed",
             transport,
             dispatch_tx.clone(),
@@ -785,7 +794,7 @@ impl AcpConnection {
             .is_some()
             .then_some(auth_status);
         let result = Self {
-            graph_server,
+            builtin_servers,
             id: agent_id,
             auth_methods,
             auth_status,
@@ -820,7 +829,7 @@ impl AcpConnection {
 
     #[cfg(any(test, feature = "test-support"))]
     fn new_for_test(
-        graph_server: GraphServer,
+        builtin_servers: BuiltinServers,
         connection: ConnectionTo<Agent>,
         sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>>,
         agent_capabilities: acp::AgentCapabilities,
@@ -837,7 +846,7 @@ impl AcpConnection {
         let settings_subscription = defaults.observe_settings(agent_id.clone(), cx);
 
         Self {
-            graph_server,
+            builtin_servers,
             id: agent_id,
             telemetry_id: "test".into(),
             agent_version: None,
@@ -881,9 +890,10 @@ impl AcpConnection {
             .filter_map(|(name, configuration)| mcp_server(name, &configuration, capabilities))
             .collect();
         // ACP v1 requires stdio support, even without other MCP capabilities.
-        if let Some(transport) = self
-            .graph_server
-            .transport(project, cx, capabilities.acp, true)
+        if let Some(transport) =
+            self.builtin_servers
+                .graph
+                .transport(project, cx, capabilities.acp, true)
         {
             servers.push(match transport {
                 Transport::Acp(id) => acp::McpServer::Acp(acp::McpServerAcp::new(NAME, id)),
@@ -891,6 +901,14 @@ impl AcpConnection {
                     acp::McpServerStdio::new(NAME, command).args(vec![STDIO_FLAG.into()]),
                 ),
             });
+        }
+        if capabilities.acp
+            && let Some(id) = self.builtin_servers.project_id(project, cx)
+        {
+            servers.push(acp::McpServer::Acp(acp::McpServerAcp::new(
+                PROJECT_SERVER,
+                id,
+            )));
         }
         servers
     }
@@ -2502,9 +2520,9 @@ pub mod test_support {
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
 
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
-        let graph_server = crate::code_graph_mcp::GraphServer::default();
+        let builtin_servers = crate::acp::builtin_servers::BuiltinServers::default();
         let client_future = connect_client_future(
-            graph_server.clone(),
+            builtin_servers.clone(),
             "zed-test",
             client_transport,
             dispatch_tx.clone(),
@@ -2551,7 +2569,7 @@ pub mod test_support {
 
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
-                graph_server,
+                builtin_servers,
                 client_conn,
                 sessions,
                 agent_capabilities,
@@ -2738,7 +2756,7 @@ mod tests {
         );
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
         let _client_io_task = cx.background_spawn(connect_client_future(
-            harness.connection.graph_server.clone(),
+            harness.connection.builtin_servers.clone(),
             "prompt-auth-test-client",
             client_transport,
             harness.connection.dispatch_tx.clone(),
@@ -6320,10 +6338,15 @@ mod tests {
         let connection = Rc::get_mut(&mut harness.connection).expect("only connection handle");
         connection.agent_capabilities.mcp_capabilities.acp = true;
         let servers = cx.update(|cx| connection.mcp_servers_for_project(&project, cx));
-        let [acp::McpServer::Acp(server)] = servers.as_slice() else {
-            panic!("Expected a single graph server");
+        let [
+            acp::McpServer::Acp(server),
+            acp::McpServer::Acp(project_server),
+        ] = servers.as_slice()
+        else {
+            panic!("Expected graph and project servers");
         };
         assert_eq!(server.name, NAME);
+        assert_eq!(project_server.name, "zed-project");
         let restored = cx.update(|cx| connection.mcp_servers_for_project(&project, cx));
         assert_eq!(servers, restored);
         connection.agent_capabilities.mcp_capabilities.acp = false;
@@ -8243,9 +8266,9 @@ exit 7
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded::<ForegroundWork>();
 
         let (connection_tx, connection_rx) = futures::channel::oneshot::channel();
-        let graph_server = crate::code_graph_mcp::GraphServer::default();
+        let builtin_servers = crate::acp::builtin_servers::BuiltinServers::default();
         let client_future = connect_client_future(
-            graph_server.clone(),
+            builtin_servers.clone(),
             "zed-test",
             client_transport,
             dispatch_tx.clone(),
@@ -8302,7 +8325,7 @@ exit 7
 
         let connection = cx.update(|cx| {
             AcpConnection::new_for_test(
-                graph_server,
+                builtin_servers,
                 client_conn,
                 sessions,
                 agent_capabilities,

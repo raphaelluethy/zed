@@ -1,0 +1,325 @@
+use gpui::{App, AsyncApp, Entity};
+use language::{Buffer, DiskState};
+use project::{File, Project, ProjectEntryId, ProjectPath, WorktreeSettings};
+use settings::Settings;
+use text::{Anchor, Point};
+use util::rel_path::RelPath;
+
+fn checked_path(
+    project: &Project,
+    path: &ProjectPath,
+    expected: Option<ProjectEntryId>,
+    cx: &App,
+) -> Option<String> {
+    let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+    let worktree = worktree.read(cx);
+    if !worktree.is_visible() {
+        return None;
+    }
+
+    let entry = worktree.entry_for_path(&path.path)?;
+    if !entry.is_file() || expected.is_some_and(|id| id != entry.id) {
+        return None;
+    }
+    for ancestor in path.path.ancestors() {
+        let entry = worktree.entry_for_path(ancestor)?;
+        if entry.is_private || entry.is_external || entry.is_fifo || entry.canonical_path.is_some()
+        {
+            return None;
+        }
+    }
+
+    // Sharing a private file with collaborators doesn't grant access to agents.
+    let relative = if path.path.is_empty() {
+        worktree.root_name()
+    } else {
+        &path.path
+    };
+    for settings in [
+        WorktreeSettings::get_global(cx),
+        WorktreeSettings::get(Some(path.into()), cx),
+    ] {
+        if settings.is_path_private(relative) || settings.is_path_excluded(relative) {
+            return None;
+        }
+    }
+    Some(
+        worktree
+            .root_name()
+            .join(&path.path)
+            .as_unix_str()
+            .to_owned(),
+    )
+}
+
+pub(super) fn visible_path(project: &Project, path: &ProjectPath, cx: &App) -> Option<String> {
+    checked_path(project, path, None, cx)
+}
+
+pub(super) fn display_path(project: &Project, buffer: &Buffer, cx: &App) -> Option<String> {
+    let file = File::from_dyn(buffer.file())?;
+    if file.is_private || !matches!(file.disk_state, DiskState::Present { .. }) {
+        return None;
+    }
+    let path = ProjectPath::from_file(file, cx);
+    checked_path(project, &path, Some(file.entry_id?), cx)
+}
+
+pub(super) fn lookup(project: &Project, path: &RelPath, cx: &App) -> Result<ProjectPath, String> {
+    let mut found = None;
+    for worktree in project.visible_worktrees(cx) {
+        let worktree = worktree.read(cx);
+        let stripped = path
+            .strip_prefix(worktree.root_name())
+            .ok()
+            .filter(|relative| *relative != path);
+        for candidate in std::iter::once(path).chain(stripped) {
+            let Some(entry) = worktree
+                .entry_for_path(candidate)
+                .filter(|entry| entry.is_file())
+            else {
+                continue;
+            };
+            if found.is_some() {
+                return Err("Ambiguous file path. Include the project folder name.".into());
+            }
+            found = Some(ProjectPath {
+                worktree_id: worktree.id(),
+                path: entry.path.clone(),
+            });
+        }
+    }
+    found
+        .filter(|path| visible_path(project, path, cx).is_some())
+        .ok_or_else(|| "Expected an indexed, non-private regular file in the project".into())
+}
+
+pub(super) async fn open_file(
+    project: &Entity<Project>,
+    path: &str,
+    cx: &mut AsyncApp,
+) -> Result<Entity<Buffer>, String> {
+    if path.is_empty()
+        || path.len() > 4096
+        || path.contains(['\\', ':'])
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|part| matches!(part, "." | ".." | ""))
+    {
+        return Err("Expected a project-relative path with forward slashes".into());
+    }
+    let relative = RelPath::from_unix_str(path).map_err(|error| error.to_string())?;
+    let path = project.read_with(cx, |project, cx| lookup(project, relative, cx))?;
+
+    // The worktree may not have observed a deletion or a symlink replacement yet.
+    // Never resolve a remote project's paths against the client's filesystem.
+    let local = project.read_with(cx, |project, cx| {
+        let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+        let worktree = worktree.read(cx);
+        worktree.as_local()?;
+        Some((project.fs().clone(), worktree.abs_path()))
+    });
+    if let Some((filesystem, root)) = local {
+        let file = root.join(path.path.as_std_path());
+        let (root, target, metadata) = futures::try_join!(
+            filesystem.canonicalize(&root),
+            filesystem.canonicalize(&file),
+            filesystem.metadata(&file),
+        )
+        .map_err(|_| "File is no longer available in the project".to_string())?;
+        if target != root.join(path.path.as_std_path())
+            || !metadata.is_some_and(|file| !file.is_symlink && !file.is_dir && !file.is_fifo)
+            || !filesystem.is_file(&file).await
+        {
+            return Err("Cannot query a symbolic link or non-regular file".into());
+        }
+    }
+
+    let buffer = project
+        .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+        .await
+        .map_err(|error| format!("Could not open project file: {error}"))?;
+    let valid = project.read_with(cx, |project, cx| {
+        let buffer = buffer.read(cx);
+        buffer
+            .file()
+            .is_some_and(|file| ProjectPath::from_file(file.as_ref(), cx) == path)
+            && display_path(project, buffer, cx).is_some()
+    });
+    if !valid {
+        return Err("File changed or became inaccessible while opening it".into());
+    }
+    Ok(buffer)
+}
+
+pub(super) fn position(
+    buffer: &Buffer,
+    line: u32,
+    column: Option<u32>,
+    symbol: Option<&str>,
+) -> Result<Anchor, String> {
+    let snapshot = buffer.snapshot();
+    let row = line
+        .checked_sub(1)
+        .filter(|row| *row <= snapshot.max_point().row)
+        .ok_or_else(|| format!("Line {line} is outside the file. Lines start at 1."))?;
+    let length = snapshot.line_len(row);
+    if length > 256 * 1024 {
+        return Err("Line is too long for a symbol query".into());
+    }
+    if symbol.is_some_and(|name| name.is_empty() || name.contains(['\r', '\n'])) {
+        return Err("Provide a non-empty symbol on one line".into());
+    }
+    let line_text: String = snapshot
+        .text_for_range(Point::new(row, 0)..Point::new(row, length))
+        .collect();
+    let offset = if let Some(column) = column {
+        let index = column.checked_sub(1).ok_or("Columns start at 1")?;
+        let offset = line_text
+            .char_indices()
+            .map(|(offset, _)| offset)
+            .chain(std::iter::once(line_text.len()))
+            .nth(index as usize)
+            .ok_or_else(|| format!("Column {column} is outside line {line}"))?;
+        if let Some(symbol) = symbol
+            && !line_text
+                .get(offset..)
+                .is_some_and(|text| text.starts_with(symbol))
+        {
+            return Err("The symbol does not start at the given column".into());
+        }
+        offset
+    } else if let Some(symbol) = symbol {
+        let offset = line_text
+            .find(symbol)
+            .ok_or_else(|| format!("Symbol not found on line {line}"))?;
+        if line_text.rfind(symbol) != Some(offset) {
+            return Err("Symbol occurs more than once on this line. Supply its column.".into());
+        }
+        offset
+    } else {
+        0
+    };
+    Ok(snapshot.anchor_before(Point::new(row, offset as u32)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::{FakeFs, Fs as _};
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::path::PathBuf;
+    use text::ToPoint as _;
+    use util::path;
+
+    #[gpui::test]
+    async fn lsp_query_resolves_existing_project_files_and_live_positions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let filesystem = FakeFs::new(cx.executor());
+        filesystem
+            .insert_tree(
+                path!("/"),
+                json!({
+                    "first": {"lib.rs": "original", "secret.key": "private", "src":{"file.rs":"ok"}},
+                    "second": {"lib.rs": "second"},
+                    "outside": {"external.rs": "external"}
+                }),
+            )
+            .await;
+        filesystem
+            .insert_symlink(
+                path!("/first/link.rs"),
+                PathBuf::from(path!("/outside/external.rs")),
+            )
+            .await;
+        filesystem
+            .insert_symlink(path!("/first/shortcut"), PathBuf::from(path!("/first/src")))
+            .await;
+        let project = Project::test(
+            filesystem.clone(),
+            [path!("/first").as_ref(), path!("/second").as_ref()],
+            cx,
+        )
+        .await;
+
+        for path in [
+            "lib.rs",
+            "first/missing.rs",
+            "first/secret.key",
+            "first/link.rs",
+            "shortcut/file.rs",
+            "first/src",
+            "/first/lib.rs",
+            "../first/lib.rs",
+            "first/../second/lib.rs",
+            "first\\lib.rs",
+            "C:/first/lib.rs",
+        ] {
+            assert!(
+                open_file(&project, path, &mut cx.to_async()).await.is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            project
+                .read_with(cx, |project, cx| project.opened_buffers(cx))
+                .is_empty()
+        );
+
+        let buffer = open_file(&project, "first/lib.rs", &mut cx.to_async())
+            .await
+            .expect("unambiguous root-prefixed path");
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(0..8, "🦀 λ\nfoo foo")], None, cx);
+        });
+        let opened = open_file(&project, "first/lib.rs", &mut cx.to_async())
+            .await
+            .expect("reopen live buffer");
+        assert_eq!(opened, buffer);
+        opened.read_with(cx, |buffer, cx| {
+            assert_eq!(
+                display_path(project.read(cx), buffer, cx).as_deref(),
+                Some("first/lib.rs")
+            );
+            let anchor = position(buffer, 1, Some(3), Some("λ")).expect("Unicode column");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 5));
+            assert_eq!(position(buffer, 1, None, Some("λ")), Ok(anchor));
+            assert!(position(buffer, 1, Some(4), None).is_ok());
+            assert!(position(buffer, 0, None, None).is_err());
+            assert!(position(buffer, 3, None, None).is_err());
+            assert!(position(buffer, 1, Some(0), None).is_err());
+            assert!(position(buffer, 1, Some(5), None).is_err());
+            assert!(position(buffer, 1, None, Some("")).is_err());
+            assert!(position(buffer, 2, None, Some("foo")).is_err());
+            assert!(position(buffer, 2, Some(4), Some("foo")).is_err());
+            assert!(position(buffer, 2, Some(5), Some("foo")).is_ok());
+        });
+
+        filesystem.pause_events();
+        filesystem
+            .remove_file(path!("/first/src/file.rs").as_ref(), Default::default())
+            .await
+            .expect("remove indexed file");
+        assert!(
+            open_file(&project, "src/file.rs", &mut cx.to_async())
+                .await
+                .is_err()
+        );
+        filesystem
+            .insert_symlink(
+                path!("/first/src/file.rs"),
+                PathBuf::from(path!("/outside/external.rs")),
+            )
+            .await;
+        assert!(
+            open_file(&project, "src/file.rs", &mut cx.to_async())
+                .await
+                .is_err()
+        );
+        filesystem.unpause_events_and_flush();
+    }
+}

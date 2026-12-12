@@ -19,6 +19,7 @@ mod grep_tool;
 mod list_agents_and_models_tool;
 mod list_directory_tool;
 mod move_path_tool;
+mod project_tools;
 mod read_file_tool;
 mod rename_tool;
 mod render_code_graph_tool;
@@ -89,6 +90,7 @@ pub use grep_tool::*;
 pub use list_agents_and_models_tool::*;
 pub use list_directory_tool::*;
 pub use move_path_tool::*;
+pub use project_tools::*;
 pub use read_file_tool::*;
 pub use rename_tool::*;
 pub use render_code_graph_tool::*;
@@ -205,6 +207,7 @@ tools! {
     CreateDirectoryTool,
     CreateThreadTool,
     DeletePathTool,
+    DebuggerTool,
     DiagnosticsTool,
     EditFileTool,
     FetchTool,
@@ -215,6 +218,7 @@ tools! {
     GrepTool,
     ListAgentsAndModelsTool,
     ListDirectoryTool,
+    LspQueryTool,
     MovePathTool,
     ReadFileTool,
     RenameTool,
@@ -277,13 +281,16 @@ mod tests {
     }
 
     #[test]
-    fn fetch_and_terminal_are_forbidden_in_restricted_mode() {
+    fn restricted_mode_excludes_execution_and_project_services() {
         assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
         assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
 
         // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
+            let expected = !matches!(
+                *name,
+                FetchTool::NAME | TerminalTool::NAME | DebuggerTool::NAME | LspQueryTool::NAME
+            );
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
                 expected,
