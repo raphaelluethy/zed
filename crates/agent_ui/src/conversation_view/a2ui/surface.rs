@@ -23,20 +23,43 @@ pub(super) fn fenced_payload(source: &str) -> Option<&str> {
 
 #[derive(Default)]
 pub struct Transcript {
+    pub(super) entry_count: usize,
     session: Session,
-    bytes: usize,
+    budget: HistoryBudget,
     pub(super) records: BTreeMap<Position, Record>,
     pub(super) views: BTreeMap<String, View>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct HistoryBudget {
+    blocks: usize,
+    bytes: usize,
+}
+
+impl HistoryBudget {
+    fn accept(&mut self, source: &str) -> bool {
+        if source.len() > MAX_BLOCK_BYTES
+            || self.blocks >= MAX_BLOCKS
+            || self.bytes + source.len() > MAX_HISTORY_BYTES
+        {
+            return false;
+        }
+        self.blocks += 1;
+        self.bytes += source.len();
+        true
+    }
+}
+
 pub(super) struct Record {
     source: String,
+    budget_before: HistoryBudget,
     pub error: Option<String>,
     pub deleted: bool,
 }
 
 pub(super) struct View {
     pub position: Position,
+    history: Vec<Position>,
     pub root: Node,
     pub error: Option<String>,
 }
@@ -74,26 +97,45 @@ pub(super) enum Node {
 }
 
 impl Transcript {
+    pub(super) fn restore_unchanged_views(&mut self, previous: &mut Self) {
+        // Trailing prose can turn a previously complete fence back into ordinary
+        // Markdown. Never carry local input into a different revision of a form.
+        for (id, view) in &mut self.views {
+            if let Some(old) = previous.views.get_mut(id)
+                && old.history == view.history
+                && view.history.iter().all(|position| {
+                    self.records.get(position).map(|record| &record.source)
+                        == previous.records.get(position).map(|record| &record.source)
+                })
+                && let Some(surface) = previous.session.surfaces.remove(id)
+            {
+                self.session.surfaces.insert(id.clone(), surface);
+                std::mem::swap(view, old);
+            }
+        }
+    }
+
     // Virtualized rows can be measured repeatedly. Replay only if an earlier payload was
     // replaced or removed, so a later response doesn't reset edits in the current form.
     pub(super) fn sync_entry<'a>(
         &mut self,
         index: usize,
-        mut current: impl Iterator<Item = (Position, &'a str)>,
+        current: impl Iterator<Item = (Position, &'a str)>,
     ) -> Option<BTreeSet<usize>> {
-        for (position, record) in self
-            .records
-            .range((index, 0, 0)..=(index, usize::MAX, usize::MAX))
-        {
+        // Replay the same budget decisions, including skipped blocks before
+        // the first accepted one in this entry.
+        let mut recorded = self.records.range((index, 0, 0)..).peekable();
+        let mut budget = recorded
+            .peek()
+            .map_or(self.budget, |(_, record)| record.budget_before);
+        let mut current = current.filter(|(_, source)| budget.accept(source));
+        for (position, record) in recorded.take_while(|(position, _)| position.0 == index) {
             if current.next() != Some((*position, record.source.as_str())) {
                 return None;
             }
         }
         let mut stale = BTreeSet::new();
         for (position, source) in current {
-            if !self.accepts(source) {
-                continue;
-            }
             if self
                 .records
                 .last_key_value()
@@ -116,19 +158,14 @@ impl Transcript {
         Some(stale)
     }
 
-    fn accepts(&self, source: &str) -> bool {
-        source.len() <= MAX_BLOCK_BYTES
-            && self.records.len() < MAX_BLOCKS
-            && self.bytes + source.len() <= MAX_HISTORY_BYTES
-    }
-
     pub(super) fn append(&mut self, position: Position, source: &str) {
-        if !self.accepts(source) {
+        let budget_before = self.budget;
+        if !self.budget.accept(source) {
             return;
         }
-        self.bytes += source.len();
         let mut record = Record {
             source: source.to_owned(),
+            budget_before,
             error: None,
             deleted: false,
         };
@@ -165,10 +202,17 @@ impl Transcript {
         let mut deleted = false;
         for (id, root) in views {
             if let Some(root) = root {
+                let mut history = self
+                    .views
+                    .remove(&id)
+                    .map(|view| view.history)
+                    .unwrap_or_default();
+                history.push(position);
                 self.views.insert(
                     id,
                     View {
                         position,
+                        history,
                         root,
                         error: None,
                     },
@@ -192,6 +236,9 @@ impl Transcript {
         let Some(surface) = self.session.surfaces.get_mut(surface_id) else {
             return;
         };
+        if surface.input_matches(path, &value) {
+            return;
+        }
         let mut updated = surface.clone();
         match updated
             .set(path, value)
@@ -420,6 +467,68 @@ mod tests {
             transcript.sync_entry(1, std::iter::once((change.0, "{}"))),
             None
         );
+    }
+
+    #[test]
+    fn skipped_blocks_do_not_invalidate_the_recorded_prefix() {
+        let mut transcript = Transcript::default();
+        let full = " ".repeat(MAX_BLOCK_BYTES);
+        for index in 0..3 {
+            transcript.append((index, 0, 0), &full);
+        }
+        transcript.append((3, 0, 0), "{}");
+        let oversized = " ".repeat(MAX_BLOCK_BYTES + 1);
+        let blocks = [
+            ((4, 0, 0), oversized.as_str()),
+            ((4, 0, 1), full.as_str()),
+            (
+                (4, 0, 2),
+                r#"{"version":"1.0","createSurface":{"surfaceId":"form"}}"#,
+            ),
+        ];
+        for (position, source) in blocks {
+            transcript.append(position, source);
+        }
+        assert_eq!(transcript.records.len(), 5);
+        assert!(transcript.views.contains_key("form"));
+        assert_eq!(
+            transcript.sync_entry(4, blocks.into_iter()),
+            Some(BTreeSet::new())
+        );
+        assert_eq!(
+            transcript.sync_entry(
+                4,
+                std::iter::once(((4, 0, 1), "{}")).chain(blocks.into_iter().skip(2))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn reverting_rejected_input_keeps_the_error_until_a_real_edit() -> Result<()> {
+        let mut transcript = Transcript::default();
+        let position = (0, 0, 0);
+        transcript.append(position, r#"{"version":"1.0","createSurface":{"surfaceId":"form","components":[{"id":"root","component":"TextField","label":"Name","value":{"@path":"/name"}}]}}"#);
+        for original in ["", "Ada"] {
+            transcript.edit(
+                "form",
+                position,
+                "/name",
+                json!("x".repeat(MAX_TEXT_BYTES + 1)),
+            );
+            transcript.edit("form", position, "/name", json!(original));
+            let view = transcript.views.get("form").context("Missing form")?;
+            assert_eq!(view.error.as_deref(), Some("A2UI text is too long"));
+            assert!(matches!(&view.root, Node::TextField { text, .. } if text == original));
+            transcript.edit("form", position, "/name", json!(format!("Ada{original}")));
+            assert!(
+                transcript
+                    .views
+                    .get("form")
+                    .is_some_and(|view| view.error.is_none())
+            );
+        }
+        Ok(())
     }
 
     #[test]

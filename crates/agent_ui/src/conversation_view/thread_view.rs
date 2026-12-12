@@ -8988,7 +8988,7 @@ impl ThreadView {
                         )
                     };
                     let content = if allow_a2ui && a2ui::payload(block, cx).is_some() {
-                        self.render_a2ui((entry_ix, chunk_ix, block_ix), default_content, cx)
+                        self.render_a2ui((entry_ix, chunk_ix, block_ix), block, default_content, cx)
                     } else {
                         default_content()
                     };

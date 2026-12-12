@@ -156,6 +156,15 @@ impl Surface {
         }
     }
 
+    pub(super) fn input_matches(&self, path: &str, value: &Value) -> bool {
+        // An editor reset after a rejected edit emits Edited, including when
+        // the original binding was absent and displayed as empty text.
+        match self.model.pointer(path) {
+            Some(current) => current == value,
+            None => value.as_str() == Some(""),
+        }
+    }
+
     pub(super) fn set(&mut self, path: &str, value: Value) -> Result<()> {
         self.update_model(path, Some(value))
     }
