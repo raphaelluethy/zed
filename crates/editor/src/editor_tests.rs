@@ -25315,6 +25315,186 @@ async fn test_completion_can_run_commands(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppContext) {
+    const COMMAND: &str = "jetbrains.go.completion.apply";
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(false),
+                ..Default::default()
+            }),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![COMMAND.to_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::Completion, _, _>(|_, params, _| async move {
+        let position = params.text_document_position.position;
+        assert_eq!(position, lsp::Position::new(2, 23));
+        let range = lsp::Range::new(position, position);
+        Ok(Some(lsp::CompletionResponse::List(lsp::CompletionList {
+            is_incomplete: true,
+            items: vec![lsp::CompletionItem {
+                label: "add".to_owned(),
+                kind: Some(lsp::CompletionItemKind::FUNCTION),
+                text_edit: Some(lsp::CompletionTextEdit::InsertAndReplace(
+                    lsp::InsertReplaceEdit {
+                        new_text: String::new(),
+                        insert: range,
+                        replace: range,
+                    },
+                )),
+                command: Some(lsp::Command {
+                    title: "Apply Completion".to_owned(),
+                    command: COMMAND.to_owned(),
+                    arguments: Some(vec![json!(1)]),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })))
+    });
+    let mut commands =
+        cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>(|_, params, _| async move {
+            assert_eq!(params.command, COMMAND);
+            assert_eq!(params.arguments, vec![json!(1)]);
+            Ok(None)
+        });
+
+    let initial_state = indoc! {"
+        package main
+        func add(x, y int) int { return «x + yˇ» }
+        func main() { println(aˇdd(3, 4)) }
+    "};
+    cx.set_state(initial_state);
+    let show_completions = |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, window, cx| {
+            editor.disable_word_completions();
+            editor.show_completions(&ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        check_displayed_completions(vec!["add"], cx);
+    };
+    show_completions(&mut cx);
+    assert!(commands.try_recv().is_err());
+    if let Some(task) = cx.update_editor(|editor, window, cx| {
+        editor.compose_completion(&ComposeCompletion::default(), window, cx)
+    }) {
+        task.await.expect("composing the completion should succeed");
+    }
+    cx.run_until_parked();
+    cx.assert_editor_state(initial_state);
+    assert!(commands.try_recv().is_err());
+
+    show_completions(&mut cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion_replace(&ConfirmCompletionReplace, window, cx)
+    })
+    .expect("completion should be accepted")
+    .await
+    .expect("completion command should succeed");
+    cx.run_until_parked();
+    cx.assert_editor_state(initial_state);
+    commands
+        .try_recv()
+        .expect("expected the completion command");
+    assert!(commands.try_recv().is_err(), "command ran more than once");
+}
+
+#[gpui::test]
+async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &mut TestAppContext) {
+    const COMMAND: &str = "jetbrains.kotlin.completion.apply";
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![COMMAND.to_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::Completion, _, _>(|_, params, _| async move {
+        Ok(Some(lsp::CompletionResponse::Array(vec![
+            lsp::CompletionItem {
+                label: "add".to_owned(),
+                text_edit: gen_text_edit(&params, "add()"),
+                ..Default::default()
+            },
+        ])))
+    });
+    // Both menu prefetch and confirmation can request resolution before either response arrives.
+    let (release_resolve, wait_for_release) = oneshot::channel();
+    let wait_for_release = wait_for_release.shared();
+    cx.set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |_, mut item, _| {
+        let wait_for_release = wait_for_release.clone();
+        async move {
+            wait_for_release.await?;
+            item.additional_text_edits = Some(vec![lsp::TextEdit::new(
+                lsp::Range::default(),
+                "use math::add;\n".to_owned(),
+            )]);
+            item.command = Some(lsp::Command {
+                title: "Apply Completion".to_owned(),
+                command: COMMAND.to_owned(),
+                arguments: Some(vec![json!(42)]),
+            });
+            Ok(item)
+        }
+    });
+    let mut commands = cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let editor = cx.editor.downgrade();
+        move |_, params, cx| {
+            let text = editor.read_with(&cx, |editor, cx| editor.text(cx));
+            async move {
+                assert_eq!(params.command, COMMAND);
+                assert_eq!(params.arguments, vec![json!(42)]);
+                assert_eq!(text?, "use math::add;\nfn main() { add() }");
+                Ok(None)
+            }
+        }
+    });
+
+    cx.set_state("fn main() { ˇ }");
+    cx.update_editor(|editor, window, cx| {
+        editor.disable_word_completions();
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    check_displayed_completions(vec!["add"], &mut cx);
+    let confirmation = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("completion should be accepted");
+    cx.run_until_parked();
+    cx.assert_editor_state("fn main() { add()ˇ }");
+    assert!(commands.try_recv().is_err());
+
+    release_resolve
+        .send(())
+        .expect("resolver should be waiting");
+    confirmation.await.expect("completion should succeed");
+    cx.run_until_parked();
+    cx.assert_editor_state("use math::add;\nfn main() { add()ˇ }");
+    commands.try_recv().expect("expected the resolved command");
+    assert!(commands.try_recv().is_err(), "command ran more than once");
+}
+
+#[gpui::test]
 async fn test_completion_reuse(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

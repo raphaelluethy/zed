@@ -8593,23 +8593,14 @@ impl LspStore {
 
         let mut completions = completions.borrow_mut();
         let completion = &mut completions[completion_index];
-        completion.documentation = Some(documentation);
         if let CompletionSource::Lsp {
             insert_range,
             lsp_completion,
             resolved,
             server_id: completion_server_id,
-            lsp_defaults: _,
+            ..
         } = &mut completion.source
         {
-            if replace_range.is_some() {
-                let completion_insert_range = response
-                    .old_insert_start
-                    .and_then(deserialize_anchor)
-                    .zip(response.old_insert_end.and_then(deserialize_anchor));
-                *insert_range = completion_insert_range.map(|(start, end)| start..end);
-            }
-
             if *resolved {
                 return Ok(());
             }
@@ -8619,13 +8610,18 @@ impl LspStore {
             );
             **lsp_completion = resolved_lsp_completion;
             *resolved = true;
-        }
+            completion.documentation = Some(documentation);
 
-        if let Some((old_replace_start, old_replace_end)) = replace_range
-            && !response.new_text.is_empty()
-        {
-            completion.new_text = response.new_text;
-            completion.replace_range = old_replace_start..old_replace_end;
+            // The anchors indicate whether the server supplied an edit, even for empty text.
+            if let Some((start, end)) = replace_range {
+                completion.new_text = response.new_text;
+                completion.replace_range = start..end;
+                *insert_range = response
+                    .old_insert_start
+                    .and_then(deserialize_anchor)
+                    .zip(response.old_insert_end.and_then(deserialize_anchor))
+                    .map(|(start, end)| start..end);
+            }
         }
 
         Ok(())
@@ -8640,12 +8636,53 @@ impl LspStore {
         all_commit_ranges: Vec<Range<language::Anchor>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Transaction>>> {
+        let Some(server_id) = completions
+            .borrow()
+            .get(completion_index)
+            .and_then(|completion| completion.source.server_id())
+        else {
+            return Task::ready(Ok(None));
+        };
+        let can_resolve = self.text_document_capability_matches_for_server(
+            &buffer_handle,
+            server_id,
+            "textDocument/completion",
+            |capabilities| {
+                GetCompletions::can_resolve_completions(capabilities.server_capabilities)
+            },
+            cx,
+        );
+
         if let Some((client, project_id)) = self.upstream_client() {
             let buffer = buffer_handle.read(cx);
             let buffer_id = buffer.remote_id();
             cx.spawn(async move |_, cx| {
+                // Resolve on the accepting client so it also receives any command.
+                // ApplyCompletionAdditionalEdits only returns a transaction.
+                if can_resolve {
+                    Self::resolve_completion_remote(
+                        project_id,
+                        server_id,
+                        buffer_id,
+                        completions.clone(),
+                        completion_index,
+                        client.clone(),
+                    )
+                    .await?;
+                }
                 let request = {
-                    let completion = completions.borrow()[completion_index].clone();
+                    let completions = completions.borrow();
+                    let completion = completions
+                        .get(completion_index)
+                        .context("missing completion")?;
+                    if !completion.source.lsp_completion(false).is_some_and(|item| {
+                        item.additional_text_edits
+                            .as_ref()
+                            .is_some_and(|edits| !edits.is_empty())
+                    }) {
+                        return Ok(None);
+                    }
+                    let completion = completion.clone();
                     proto::ApplyCompletionAdditionalEdits {
                         project_id,
                         buffer_id: buffer_id.into(),
@@ -8685,18 +8722,6 @@ impl LspStore {
                 .global_lsp_settings
                 .get_request_timeout();
 
-            let Some(server_id) = completions.borrow()[completion_index].source.server_id() else {
-                return Task::ready(Ok(None));
-            };
-            let can_resolve = self.text_document_capability_matches_for_server(
-                &buffer_handle,
-                server_id,
-                "textDocument/completion",
-                |capabilities| {
-                    GetCompletions::can_resolve_completions(capabilities.server_capabilities)
-                },
-                cx,
-            );
             let Some(server) = buffer_handle.update(cx, |buffer, cx| {
                 self.language_server_for_local_buffer(buffer, server_id, cx)
                     .map(|(_, server)| server.clone())

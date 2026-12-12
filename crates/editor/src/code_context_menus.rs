@@ -1172,7 +1172,7 @@ impl CompletionsMenu {
                                             window,
                                             cx,
                                         ) {
-                                            task.detach_and_log_err(cx)
+                                            editor.detach_and_notify_err(task, window, cx);
                                         }
                                     }))
                                     .start_slot::<AnyElement>(start_slot)
