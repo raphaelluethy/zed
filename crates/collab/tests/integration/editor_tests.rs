@@ -1488,6 +1488,151 @@ async fn test_remote_rename_with_stale_server_id_falls_back_to_capable_server(
 }
 
 #[gpui::test]
+async fn test_remote_type_hierarchy_locations(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    use lsp::TypeHierarchyDirection::{Subtypes, Supertypes};
+
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    cx_a.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.private_files =
+                    Some(vec!["**/private.rs".to_string()].into());
+            });
+        });
+    });
+    client_a.language_registry().add(rust_lang());
+    let mut fake_servers = client_a.language_registry().register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities::default(),
+            ..FakeLspAdapter::default()
+        },
+    );
+    client_b.language_registry().add(rust_lang());
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/dir"),
+            json!({
+                "one.rs": "trait One {}",
+                "other.rs": "trait Parent {}\ntrait Child {}",
+                "private.rs": "trait Private {}",
+            }),
+        )
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .expect("share project");
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let (buffer_b, _handle) = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("one.rs")), cx)
+        })
+        .await
+        .expect("open guest buffer");
+    let fake_server = fake_servers.next().await.expect("host language server");
+    cx_a.run_until_parked();
+
+    let lookup = |direction, cx: &mut TestAppContext| {
+        project_b.update(cx, |project, cx| {
+            project.type_hierarchy_locations(&buffer_b, 7, direction, cx)
+        })
+    };
+    assert!(lookup(Supertypes, cx_b).await.expect("lookup").is_none());
+    fake_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "file-type-hierarchy".to_string(),
+                    method: "textDocument/prepareTypeHierarchy".to_string(),
+                    register_options: Some(json!({
+                        "documentSelector": [{ "language": "rust", "scheme": "file" }],
+                    })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register type hierarchy on the host");
+
+    fn item(name: &str, uri: lsp::Uri, row: u32) -> lsp::TypeHierarchyItem {
+        let end = 6 + name.len() as u32;
+        lsp::TypeHierarchyItem {
+            name: name.into(),
+            kind: lsp::SymbolKind::INTERFACE,
+            tags: None,
+            detail: None,
+            uri,
+            range: lsp::Range::new(lsp::Position::new(row, 0), lsp::Position::new(row, end + 3)),
+            selection_range: lsp::Range::new(
+                lsp::Position::new(row, 6),
+                lsp::Position::new(row, end),
+            ),
+            data: Some(json!({ "opaque": name })),
+        }
+    }
+
+    fake_server.set_request_handler::<lsp::request::TypeHierarchyPrepare, _, _>(
+        |params, _| async move {
+            let at = params.text_document_position_params;
+            assert_eq!(at.position, lsp::Position::new(0, 7));
+            Ok(Some(vec![item("One", at.text_document.uri, 0)]))
+        },
+    );
+    fake_server.set_request_handler::<lsp::request::TypeHierarchySupertypes, _, _>(
+        |params, _| async move {
+            assert_eq!(params.item.data, Some(json!({ "opaque": "One" })));
+            let uri = lsp::Uri::from_file_path(path!("/dir/other.rs")).expect("valid URI");
+            let private_uri =
+                lsp::Uri::from_file_path(path!("/dir/private.rs")).expect("valid URI");
+            Ok(Some(vec![
+                item("Parent", uri, 0),
+                item("Private", private_uri, 0),
+            ]))
+        },
+    );
+    fake_server.set_request_handler::<lsp::request::TypeHierarchySubtypes, _, _>(
+        |params, _| async move {
+            assert_eq!(params.item.data, Some(json!({ "opaque": "One" })));
+            let uri = lsp::Uri::from_file_path(path!("/dir/other.rs")).expect("valid URI");
+            Ok(Some(vec![item("Child", uri, 1)]))
+        },
+    );
+
+    for (direction, expected) in [(Supertypes, "Parent"), (Subtypes, "Child")] {
+        let links = lookup(direction, cx_b)
+            .await
+            .expect("lookup")
+            .expect("provider");
+        assert_eq!(links.len(), 1);
+        let target = &links.first().expect("visible hierarchy link").target;
+        let selected = target.buffer.read_with(cx_b, |buffer, _| {
+            buffer
+                .text_for_range(target.range.clone())
+                .collect::<String>()
+        });
+        assert_eq!(selected, expected);
+    }
+
+    fake_server
+        .set_request_handler::<lsp::request::TypeHierarchyPrepare, _, _>(|_, _| async { Ok(None) });
+    assert_eq!(lookup(Subtypes, cx_b).await.expect("lookup"), Some(vec![]));
+}
+
+#[gpui::test]
 async fn test_remote_dynamic_call_hierarchy_followups_use_prepared_server(
     cx_a: &mut TestAppContext,
     cx_b: &mut TestAppContext,

@@ -1,4 +1,5 @@
 mod input_handler;
+mod partial_results;
 
 pub use lsp_types::request::*;
 pub use lsp_types::*;
@@ -15,6 +16,7 @@ use futures::{
 use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, SharedString, Task};
 use notification::DidChangeWorkspaceFolders;
 use parking_lot::{Mutex, RwLock};
+use partial_results::PartialResults;
 use postage::{barrier, prelude::Stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -78,8 +80,13 @@ pub fn workspace_folder_for_uri(uri: Uri) -> WorkspaceFolder {
 
 type NotificationHandler = Box<dyn Send + FnMut(Option<RequestId>, Value, &mut AsyncApp)>;
 type PendingRespondTasks = Arc<Mutex<HashMap<RequestId, Task<()>>>>;
-type ResponseHandler = Box<dyn Send + FnOnce(Result<String, ResponseError>) -> Task<()>>;
 type IoHandler = Box<dyn Send + FnMut(IoKind, &str)>;
+
+struct ResponseHandler {
+    partial_results: Option<PartialResults>,
+    respond:
+        Box<dyn Send + FnOnce(Result<String, ResponseError>, Option<PartialResults>) -> Task<()>>,
+}
 
 /// Kind of language server stdio given to an IO handler.
 #[derive(Debug, Clone, Copy)]
@@ -403,11 +410,16 @@ fn deserialize_params<T: DeserializeOwned + 'static>(params: Value) -> serde_jso
     }
 }
 
-fn deserialize_result<T: DeserializeOwned + 'static>(result: &str) -> serde_json::Result<T> {
+fn deserialize_result<T: DeserializeOwned + 'static>(
+    result: &str,
+    partial_results: Option<PartialResults>,
+) -> Result<T> {
     if TypeId::of::<T>() == TypeId::of::<()>() {
-        serde_json::from_str("null")
+        Ok(serde_json::from_str("null")?)
+    } else if let Some(partial_results) = partial_results {
+        partial_results.finish(result)
     } else {
-        serde_json::from_str(result)
+        Ok(serde_json::from_str(result)?)
     }
 }
 
@@ -1903,7 +1915,7 @@ impl LanguageServer {
         outbound_tx: Option<&async_channel::Sender<OutboundMessage>>,
         executor: &BackgroundExecutor,
         timer: U,
-        params: T::Params,
+        mut params: T::Params,
     ) -> impl LspRequestFuture<T::Result> + use<T, U>
     where
         T::Result: 'static + Send,
@@ -1914,6 +1926,7 @@ impl LanguageServer {
         let (tx, rx) = oneshot::channel();
         let send = (|| -> Result<_> {
             let outbound_tx = outbound_tx.context("server shutting down")?;
+            let partial_results = PartialResults::register::<T>(id, &mut params);
             let message = serde_json::to_string(&Request {
                 jsonrpc: JSON_RPC_VERSION,
                 id: RequestId::Int(id),
@@ -1928,14 +1941,18 @@ impl LanguageServer {
                 .try_send(OutboundMessage::Serialized(message))
                 .context("failed to write to language server's stdin")?;
             let executor = executor.clone();
-            handlers.insert(
-                RequestId::Int(id),
-                Box::new(move |result| {
+            let handler = ResponseHandler {
+                partial_results,
+                respond: Box::new(move |result, partial_results| {
                     executor.spawn(async move {
                         let response = match result {
-                            Ok(response) => deserialize_result(&response).with_context(|| {
-                                format!("failed to deserialize response to {} (id {id})", T::METHOD)
-                            }),
+                            Ok(response) => deserialize_result(&response, partial_results)
+                                .with_context(|| {
+                                    format!(
+                                        "failed to deserialize response to {} (id {id})",
+                                        T::METHOD
+                                    )
+                                }),
                             Err(error) => Err(anyhow::Error::new(error)),
                         };
                         if tx.send(response).is_err() {
@@ -1943,7 +1960,8 @@ impl LanguageServer {
                         }
                     })
                 }),
-            );
+            };
+            handlers.insert(RequestId::Int(id), handler);
             Ok(outbound_tx.downgrade())
         })();
 
@@ -2920,6 +2938,161 @@ mod tests {
             ["messages", "verbose", "off"].map(|level| {
                 json!({"jsonrpc":"2.0","method":"$/setTrace","params":{"value":level}})
             })
+        );
+    }
+
+    #[gpui::test]
+    async fn test_partial_results_are_ordered_and_isolated(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        let (sender, progress) = async_channel::unbounded();
+        server
+            .on_notification::<notification::Progress, _>(move |params, _| {
+                sender.try_send(params.value).expect("progress receiver");
+            })
+            .detach();
+
+        let symbols = server.request::<request::WorkspaceSymbolRequest>(
+            WorkspaceSymbolParams::default(),
+            Duration::ZERO,
+        );
+        let position = TextDocumentPositionParams::new(
+            TextDocumentIdentifier::new(Uri::from_str("file:///document").expect("valid URI")),
+            Position::default(),
+        );
+        let references = server.request::<request::References>(
+            ReferenceParams {
+                text_document_position: position.clone(),
+                work_done_progress_params: WorkDoneProgressParams {
+                    work_done_token: Some(ProgressToken::Number(8)),
+                },
+                partial_result_params: Default::default(),
+                context: ReferenceContext {
+                    include_declaration: true,
+                },
+            },
+            Duration::ZERO,
+        );
+        let definition = server.request::<request::GotoDefinition>(
+            GotoDefinitionParams {
+                text_document_position_params: position,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            },
+            Duration::ZERO,
+        );
+        cx.run_until_parked();
+        let messages = output.lock().messages();
+        let [symbols_request, references_request, definition_request] = messages.as_slice() else {
+            panic!("expected three requests");
+        };
+        let token = |request: &Value| {
+            request["params"]["partialResultToken"]
+                .as_str()
+                .expect("partial token")
+                .to_owned()
+        };
+        let symbols_token = token(symbols_request);
+        let references_token = token(references_request);
+        let definition_token = token(definition_request);
+        assert_eq!(references_request["params"]["workDoneToken"], 8);
+        let range = Range::default();
+        let first = json!({"uri":"file:///first", "range":range});
+        let second = json!({"uri":"file:///second", "range":range});
+        let symbol =
+            json!({"name":"Car", "kind":5, "location":{"uri":"file:///car"}, "data":{"key":1}});
+        let chunk = |token: &str, value: Value| {
+            json!({
+                "jsonrpc":"2.0", "method":"$/progress", "params":{"token":token,"value":value}
+            })
+        };
+        for message in [
+            chunk(&references_token, json!([first])),
+            chunk(&symbols_token, json!([symbol])),
+            json!({"jsonrpc":"2.0","method":"$/progress","params":{"token":8,"value":{"kind":"end"}}}),
+            chunk("workspace-diagnostics", json!({"items":[]})),
+            chunk(&definition_token, json!([second])),
+            json!({"jsonrpc":"2.0","id":definition.id(),"result":[]}),
+            chunk(&references_token, json!([second])),
+            json!({"jsonrpc":"2.0","id":references.id(),"result":null}),
+            chunk(&references_token, json!([first])),
+            json!({"jsonrpc":"2.0","id":symbols.id(),"result":null}),
+        ] {
+            stdout
+                .write_all(&framed_test_message(&message.to_string()))
+                .await
+                .expect("write message");
+        }
+
+        assert_eq!(
+            json!(references.await.into_response().expect("references")),
+            json!([first, second])
+        );
+        assert_eq!(
+            json!(symbols.await.into_response().expect("symbols")),
+            json!([symbol])
+        );
+        assert_eq!(
+            json!(definition.await.into_response().expect("definition")),
+            json!([second])
+        );
+        cx.run_until_parked();
+        assert!(matches!(
+            progress.try_recv(),
+            Ok(ProgressParamsValue::WorkDone(WorkDoneProgress::End(_)))
+        ));
+        assert!(matches!(
+            progress.try_recv(),
+            Ok(ProgressParamsValue::WorkspaceDiagnostic(_))
+        ));
+        assert!(progress.is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_partial_results_discarded_on_error_and_drop(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        let request = || {
+            server.request::<request::WorkspaceSymbolRequest>(
+                WorkspaceSymbolParams::default(),
+                Duration::ZERO,
+            )
+        };
+        let dropped = request();
+        let failed = request();
+        cx.run_until_parked();
+        let messages = output.lock().messages();
+        for message in messages {
+            let chunk = json!({
+                "jsonrpc":"2.0", "method":"$/progress",
+                "params":{"token":message["params"]["partialResultToken"], "value":[{"name":"Car", "kind":5, "location":{"uri":"file:///car"}}]}
+            });
+            stdout
+                .write_all(&framed_test_message(&chunk.to_string()))
+                .await
+                .expect("write chunk");
+        }
+        cx.run_until_parked();
+        drop(dropped);
+        let error =
+            json!({"jsonrpc":"2.0","id":failed.id(),"error":{"code":-32801,"message":"changed"}});
+        stdout
+            .write_all(&framed_test_message(&error.to_string()))
+            .await
+            .expect("write error");
+        let error = failed.await.into_response().expect_err("server error");
+        assert_eq!(
+            error
+                .downcast_ref::<ResponseError>()
+                .expect("LSP error")
+                .code,
+            ResponseErrorCode::ContentModified
+        );
+        assert!(
+            server
+                .response_handlers
+                .lock()
+                .as_ref()
+                .expect("active connection")
+                .is_empty()
         );
     }
 

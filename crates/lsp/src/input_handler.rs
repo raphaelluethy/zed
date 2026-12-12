@@ -14,8 +14,8 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, value::RawValue};
 
 use crate::{
-    IoHandler, IoKind, JSON_RPC_VERSION, NotificationOrRequest, RequestId, ResponseError,
-    ResponseErrorCode, ResponseHandler, notification,
+    IoHandler, IoKind, JSON_RPC_VERSION, NotificationOrRequest, PartialResults, RequestId,
+    ResponseError, ResponseErrorCode, ResponseHandler, notification,
 };
 
 const HEADER_DELIMITER: &[u8; 4] = b"\r\n\r\n";
@@ -239,14 +239,35 @@ impl LspStdoutHandler {
             }
 
             match parsed {
-                Message::Request(request) => notifications_sender.send(request).await?,
+                Message::Request(mut request) => {
+                    // Responses bypass the foreground queue, so collect chunks here
+                    // before the final response can remove their request handler.
+                    if let Ok(message) = &mut request
+                        && let Some((id, items)) = PartialResults::chunk(message)
+                    {
+                        if let Some(partial_results) = response_handlers
+                            .lock()
+                            .as_mut()
+                            .and_then(|handlers| handlers.get_mut(&id))
+                            .and_then(|handler| handler.partial_results.as_mut())
+                        {
+                            partial_results.append(items, message_len);
+                        }
+                        continue;
+                    }
+                    notifications_sender.send(request).await?;
+                }
                 Message::Response(Some(id), response) => {
                     let handler = response_handlers
                         .lock()
                         .as_mut()
                         .and_then(|handlers| handlers.remove(&id));
                     if let Some(handler) = handler {
-                        handler(response.map(|result| result.get().to_owned())).await;
+                        (handler.respond)(
+                            response.map(|result| result.get().to_owned()),
+                            handler.partial_results,
+                        )
+                        .await;
                     }
                 }
                 Message::Response(None, _) => {
