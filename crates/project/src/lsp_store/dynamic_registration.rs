@@ -929,7 +929,8 @@ impl LspStore {
                 "textDocument/selectionRange" => {
                     self.register_navigation_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.selection_range_provider
-                    })?
+                    })?;
+                    cx.emit(super::LspStoreEvent::RefreshSelectionRanges);
                 }
                 "textDocument/moniker" => {
                     self.register_navigation_provider(&server, reg, cx, |capabilities| {
@@ -1527,12 +1528,17 @@ impl LspStore {
                     )?;
                 }
                 "textDocument/selectionRange" => {
-                    self.unregister_dynamic_text_document_capability(
+                    let change = self.unregister_dynamic_text_document_capability(
                         &server,
                         unreg,
                         cx,
                         |capabilities| &mut capabilities.selection_range_provider,
                     )?;
+                    if change
+                        .is_some_and(CapabilityRegistrationChange::applicability_may_have_changed)
+                    {
+                        cx.emit(super::LspStoreEvent::RefreshSelectionRanges);
+                    }
                 }
                 "textDocument/moniker" => {
                     self.unregister_dynamic_text_document_capability(

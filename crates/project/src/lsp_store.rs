@@ -701,13 +701,16 @@ impl LocalLspStore {
                         params.initialization_options = initialization_options;
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
-                    // Inline requests and inline value refresh have no project RPC.
+                    // These capabilities require local access to the language server.
                     if is_remote_project {
                         if let Some(document) =
                             &mut initialization_params.capabilities.text_document
                         {
                             document.inline_value = None;
                             document.inline_completion = None;
+                            document.selection_range = None;
+                            document.moniker = None;
+                            document.type_hierarchy = None;
                         }
                         if let Some(workspace) = &mut initialization_params.capabilities.workspace {
                             workspace.inline_value = None;
@@ -5429,6 +5432,7 @@ pub enum LspStoreEvent {
     RefreshDocumentHighlights {
         server_id: Option<LanguageServerId>,
     },
+    RefreshSelectionRanges,
     RefreshFoldingRanges {
         server_id: Option<LanguageServerId>,
     },
@@ -5565,8 +5569,6 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_get_completions);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentHighlights>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
-        client.add_entity_request_handler(Self::handle_lsp_command::<GetMonikers>);
-        client.add_entity_request_handler(Self::handle_get_type_hierarchy);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(|lsp_store, envelope, cx| {
             Self::handle_routed_lsp_command::<PerformRename>(lsp_store, envelope, cx, |request| {
@@ -5576,7 +5578,6 @@ impl LspStore {
                     .unwrap_or(LanguageServerToQuery::FirstCapable)
             })
         });
-        client.add_entity_request_handler(Self::handle_lsp_command::<GetSelectionRanges>);
         client.add_entity_request_handler(Self::handle_lsp_command::<LinkedEditingRange>);
 
         client.add_entity_request_handler(Self::handle_execute_lsp_command);
@@ -6759,16 +6760,20 @@ impl LspStore {
             serde_json::from_str::<SyncedServerCapabilities>(capabilities_json).log_err()
         {
             if self.as_remote().is_some() {
-                // A collaboration host can use inline providers locally, but guests cannot.
+                // Hosts may advertise local providers that have no corresponding project RPC.
                 for capabilities in iter::once(&mut capabilities.server_capabilities)
                     .chain(capabilities.initial_server_capabilities.iter_mut())
                 {
                     capabilities.inline_value_provider = None;
                     capabilities.inline_completion_provider = None;
+                    capabilities.selection_range_provider = None;
+                    capabilities.moniker_provider = None;
                 }
                 if let Some(registrations) = &mut capabilities.text_document_registrations {
                     registrations.remove("textDocument/inlineValue");
                     registrations.remove("textDocument/inlineCompletion");
+                    registrations.remove("textDocument/selectionRange");
+                    registrations.remove("textDocument/moniker");
                 }
             }
             self.lsp_server_capabilities
@@ -8384,39 +8389,147 @@ impl LspStore {
         }
     }
 
+    fn local_server_for_request<R: lsp::request::Request>(
+        &self,
+        buffer: &Entity<Buffer>,
+        supports: impl Fn(LanguageServerId, &lsp::ServerCapabilities) -> bool,
+        cx: &mut App,
+    ) -> Option<(Arc<LanguageServer>, PathBuf)> {
+        let local = self.as_local()?;
+        let server = buffer.update(cx, |buffer, cx| {
+            local
+                .language_servers_for_buffer(buffer, cx)
+                .find(|(adapter, server)| {
+                    text_document_capabilities_for_buffer(
+                        local,
+                        R::METHOD,
+                        buffer,
+                        adapter,
+                        server,
+                        cx,
+                    )
+                    .any(|capabilities| {
+                        supports(server.server_id(), capabilities.server_capabilities)
+                    })
+                })
+                .map(|(_, server)| server.clone())
+        })?;
+        let file = File::from_dyn(buffer.read(cx).file())?.as_local()?;
+        Some((server, file.abs_path(cx)))
+    }
+
+    pub(super) fn selection_ranges(
+        &self,
+        buffer: &Entity<Buffer>,
+        offsets: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<Vec<Range<usize>>>>>> {
+        use lsp::request::SelectionRangeRequest;
+        if offsets.is_empty() {
+            return None;
+        }
+        let opened = self.language_server_ids_for_opened_buffer(buffer.read(cx).remote_id())?;
+        let (server, path) = self.local_server_for_request::<SelectionRangeRequest>(
+            buffer,
+            |server_id, capabilities| {
+                opened.contains(&server_id)
+                    && !matches!(
+                        capabilities.selection_range_provider,
+                        None | Some(lsp::SelectionRangeProviderCapability::Simple(false))
+                    )
+            },
+            cx,
+        )?;
+        let document = buffer.read(cx);
+        let text_document = make_text_document_identifier(&path).log_err()?;
+        let positions = offsets
+            .iter()
+            .map(|&offset| {
+                (document.clip_offset(offset, Bias::Left) == offset)
+                    .then(|| point_to_lsp(document.offset_to_point_utf16(offset)))
+            })
+            .collect::<Option<_>>()?;
+        let version = document.version();
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        let buffer = buffer.clone();
+        Some(cx.spawn(async move |_, cx| {
+            if buffer.read_with(cx, |buffer, _| buffer.version() != version) {
+                return Ok(Vec::new());
+            }
+            let params = lsp::SelectionRangeParams {
+                text_document,
+                positions,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            let selections = match server
+                .request::<SelectionRangeRequest>(params, timeout)
+                .await
+            {
+                ConnectionResult::Result(Ok(Some(selections))) => selections,
+                ConnectionResult::Result(Err(error)) if should_log_lsp_response_error(&error) => {
+                    return Err(error);
+                }
+                _ => return Ok(Vec::new()),
+            };
+            Ok(buffer.read_with(cx, |buffer, _| {
+                if buffer.version() != version || selections.len() != offsets.len() {
+                    return Vec::new();
+                }
+                offsets
+                    .into_iter()
+                    .zip(selections)
+                    .map(|(offset, selection)| selection_range_chain(buffer, offset, selection))
+                    .collect()
+            }))
+        }))
+    }
+
+    pub(super) fn monikers(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<lsp::Moniker>>> {
+        use lsp::request::MonikerRequest;
+        let Some((server, path)) = self.local_server_for_request::<MonikerRequest>(
+            buffer,
+            |_, capabilities| {
+                matches!(
+                    capabilities.moniker_provider,
+                    Some(OneOf::Left(true) | OneOf::Right(_))
+                )
+            },
+            cx,
+        ) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        cx.spawn(async move |_, _| {
+            let parameters = lsp::MonikerParams {
+                text_document_position_params: make_lsp_text_document_position(&path, position)?,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            Ok(server
+                .request::<MonikerRequest>(parameters, timeout)
+                .await
+                .into_response()?
+                .unwrap_or_default())
+        })
+    }
+
     pub fn type_hierarchy_locations(
-        &mut self,
+        &self,
         buffer: &Entity<Buffer>,
         position: PointUtf16,
         direction: TypeHierarchyDirection,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
-        if let Some((upstream_client, project_id)) = self.upstream_client() {
-            use proto::get_type_hierarchy::Direction;
-
-            let buffer = buffer.read(cx);
-            let request = upstream_client.request(proto::GetTypeHierarchy {
-                project_id,
-                buffer_id: buffer.remote_id().into(),
-                position: Some(serialize_anchor(&buffer.anchor_before(position))),
-                version: serialize_version(&buffer.version()),
-                direction: match direction {
-                    TypeHierarchyDirection::Supertypes => Direction::Supertypes as i32,
-                    TypeHierarchyDirection::Subtypes => Direction::Subtypes as i32,
-                },
-            });
-            return cx.spawn(async move |store, cx| {
-                let response = request.await?;
-                if !response.supported {
-                    return Ok(None);
-                }
-                let store = store.upgrade().context("LSP store was released")?;
-                location_links_from_proto(response.links, store, cx.clone())
-                    .await
-                    .map(Some)
-            });
-        }
-
         let Some(local) = self.as_local() else {
             return Task::ready(Ok(None));
         };
@@ -8427,13 +8540,24 @@ impl LspStore {
             Ok(at) => at,
             Err(error) => return Task::ready(Err(error)),
         };
-        let snapshot = buffer.read(cx).snapshot();
-        let scope = snapshot.language_scope_at(position);
+        let Some(open_servers) = local
+            .buffers_opened_in_servers
+            .get(&buffer.read(cx).remote_id())
+        else {
+            return Task::ready(Ok(None));
+        };
+        let scope = buffer.read(cx).snapshot().language_scope_at(position);
         let servers = buffer.update(cx, |buffer, cx| {
             local
                 .language_servers_for_buffer(buffer, cx)
                 .filter(|(adapter, server)| {
-                    (server.supports_type_hierarchy()
+                    open_servers.contains(&server.server_id())
+                        && scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.language_allowed(&adapter.name))
+                })
+                .filter(|(adapter, server)| {
+                    server.supports_type_hierarchy()
                         || local
                             .language_server_dynamic_registrations
                             .get(&server.server_id())
@@ -8443,14 +8567,7 @@ impl LspStore {
                                 registrations.type_hierarchy.values().any(|selector| {
                                     document_selector_matches(selector.as_ref(), &context)
                                 })
-                            }))
-                        && scope
-                            .as_ref()
-                            .is_none_or(|scope| scope.language_allowed(&adapter.name))
-                        && local
-                            .buffers_opened_in_servers
-                            .get(&buffer.remote_id())
-                            .is_some_and(|servers| servers.contains(&server.server_id()))
+                            })
                 })
                 .map(|(_, server)| server.clone())
                 .collect::<Vec<_>>()
@@ -8472,37 +8589,49 @@ impl LspStore {
             .await;
             let store = store.upgrade().context("LSP store was released")?;
             let mut links = Vec::new();
-            for (server, response) in servers.into_iter().zip(responses) {
-                let locations = match response {
-                    Ok(locations) => locations,
-                    Err(error) => {
-                        if should_log_lsp_response_error(&error)
-                            && should_log_lsp_request_failure(&format!("{error:#}"))
-                        {
-                            log::error!(
-                                "Type hierarchy lookup failed for {}: {error:#}",
-                                server.name()
-                            );
-                        }
-                        continue;
-                    }
-                };
+            let mut first_error = None;
+            for (server, locations) in servers.into_iter().zip(responses) {
                 for location in locations {
-                    if let Some(target_links) = location_links_from_lsp(
-                        Some(lsp::GotoDefinitionResponse::Scalar(location)),
-                        store.clone(),
-                        buffer.clone(),
-                        server.server_id(),
-                        cx.clone(),
-                    )
-                    .await
-                    .log_err()
-                    {
-                        links.extend(target_links);
+                    let result = match location {
+                        Ok(location) => {
+                            location_links_from_lsp(
+                                Some(lsp::GotoDefinitionResponse::Scalar(location)),
+                                store.clone(),
+                                buffer.clone(),
+                                server.server_id(),
+                                cx.clone(),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(target_links) => links.extend(target_links),
+                        Err(error)
+                            if !should_log_lsp_response_error(&error)
+                                || !should_log_lsp_request_failure(&format!("{error:#}")) => {}
+                        Err(error) => {
+                            let error = error.context(format!(
+                                "Type hierarchy lookup via {} failed",
+                                server.name()
+                            ));
+                            log::warn!("{error:#}");
+                            first_error.get_or_insert(error);
+                        }
                     }
                 }
             }
-            Ok(Some(links.into_iter().dedup().collect()))
+            if links.is_empty()
+                && let Some(error) = first_error
+            {
+                return Err(error);
+            }
+            Ok(Some(
+                links
+                    .into_iter()
+                    .unique_by(|link| link.target.clone())
+                    .collect(),
+            ))
         })
     }
 
@@ -11959,68 +12088,6 @@ impl LspStore {
                 &buffer_handle.read(cx).version(),
                 cx,
             ))
-        })
-    }
-
-    async fn handle_get_type_hierarchy(
-        store: Entity<Self>,
-        envelope: TypedEnvelope<proto::GetTypeHierarchy>,
-        mut cx: AsyncApp,
-    ) -> Result<proto::GetTypeHierarchyResponse> {
-        use proto::get_type_hierarchy::Direction;
-
-        let peer_id = envelope.original_sender_id().unwrap_or_default();
-        let request = envelope.payload;
-        let direction = match Direction::try_from(request.direction)? {
-            Direction::Supertypes => TypeHierarchyDirection::Supertypes,
-            Direction::Subtypes => TypeHierarchyDirection::Subtypes,
-        };
-        let position = request
-            .position
-            .and_then(deserialize_anchor)
-            .context("invalid type hierarchy position")?;
-        let buffer_id = BufferId::new(request.buffer_id)?;
-        let buffer = store.read_with(&cx, |store, cx| {
-            let buffer = store.buffer_store.read(cx).get_existing(buffer_id)?;
-            anyhow::ensure!(
-                !buffer.read(cx).file().is_some_and(|file| file.is_private()),
-                ErrorCode::UnsharedItem
-            );
-            Ok(buffer)
-        })?;
-        buffer
-            .update(&mut cx, |buffer, _| {
-                buffer.wait_for_version(deserialize_version(&request.version))
-            })
-            .await?;
-        let position = buffer
-            .read_with(&cx, |buffer, _| {
-                buffer
-                    .can_resolve(&position)
-                    .then(|| position.to_point_utf16(buffer))
-            })
-            .context("unresolved type hierarchy position")?;
-        let Some(mut links) = store
-            .update(&mut cx, |store, cx| {
-                store.type_hierarchy_locations(&buffer, position, direction, cx)
-            })
-            .await?
-        else {
-            return Ok(proto::GetTypeHierarchyResponse::default());
-        };
-        store.update(&mut cx, |store, cx| {
-            links.retain(|link| {
-                !link
-                    .target
-                    .buffer
-                    .read(cx)
-                    .file()
-                    .is_some_and(|file| file.is_private())
-            });
-            Ok(proto::GetTypeHierarchyResponse {
-                supported: true,
-                links: location_links_to_proto(links, store, peer_id, cx),
-            })
         })
     }
 

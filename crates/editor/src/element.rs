@@ -11,10 +11,10 @@ use crate::{
     ConflictsOurs, ConflictsOursMarker, ConflictsOuter, ConflictsTheirs, ConflictsTheirsMarker,
     CursorShape, CustomBlockId, DisplayDiffHunk, DisplayPoint, DisplayRow, EditDisplayMode,
     EditPrediction, Editor, EditorMode, EditorSettings, EditorSnapshot, EditorStyle,
-    FILE_HEADER_HEIGHT, FocusedBlock, GoToSubtype, GoToSupertype, GotoDefinitionKind,
-    GutterDimensions, HalfPageDown, HalfPageUp, HandleInput, HoveredCursor, InlayHintRefreshReason,
-    LineDown, LineHighlight, LineUp, MAX_LINE_LEN, MINIMAP_FONT_SIZE, PageDown, PageUp, Point,
-    RowExt, RowRangeExt, Selection, SelectionDragState, SizingBehavior, SoftWrap, ToPoint,
+    FILE_HEADER_HEIGHT, FocusedBlock, GutterDimensions, HalfPageDown, HalfPageUp, HandleInput,
+    HoveredCursor, InlayHintRefreshReason, LineDown, LineHighlight, LineUp, MAX_LINE_LEN,
+    MINIMAP_FONT_SIZE, PageDown, PageUp, Point, RowExt, RowRangeExt, Selection, SelectionDragState,
+    SizingBehavior, SoftWrap, ToPoint,
     code_context_menus::{CodeActionsMenu, MENU_ASIDE_MAX_WIDTH, MENU_ASIDE_MIN_WIDTH, MENU_GAP},
     column_pixels,
     cursor_animation::{CursorViewport, LogicalCursorPosition, animated_corners_overlap_target},
@@ -571,16 +571,16 @@ impl EditorElement {
                 .go_to_type_definition_split(action, window, cx)
                 .detach_and_log_err(cx);
         });
-        register_action(editor, window, |editor, _: &GoToSubtype, window, cx| {
-            editor
-                .go_to_definition_of_kind(GotoDefinitionKind::Subtype, false, window, cx)
-                .detach_and_log_err(cx);
-        });
-        register_action(editor, window, |editor, _: &GoToSupertype, window, cx| {
-            editor
-                .go_to_definition_of_kind(GotoDefinitionKind::Supertype, false, window, cx)
-                .detach_and_log_err(cx);
-        });
+        if editor.read(cx).type_hierarchy_enabled(cx) {
+            register_action(editor, window, |editor, action, window, cx| {
+                let task = editor.go_to_subtype(action, window, cx);
+                editor.detach_and_notify_err(task, window, cx);
+            });
+            register_action(editor, window, |editor, action, window, cx| {
+                let task = editor.go_to_supertype(action, window, cx);
+                editor.detach_and_notify_err(task, window, cx);
+            });
+        }
         register_action(editor, window, Editor::open_url);
         register_action(editor, window, Editor::open_selected_filename);
         register_action(editor, window, Editor::fold);
@@ -622,7 +622,13 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_inline_values);
         register_action(editor, window, Editor::toggle_edit_predictions);
         if editor.read(cx).lsp_data_enabled() {
-            register_action(editor, window, Editor::copy_symbol_id);
+            if editor
+                .read(cx)
+                .project()
+                .is_some_and(|project| project.read(cx).is_local())
+            {
+                register_action(editor, window, Editor::copy_symbol_id);
+            }
             register_action(editor, window, Editor::toggle_inlay_hints);
             if editor.read(cx).can_accept_inlay_hint(cx) {
                 register_action(editor, window, Editor::accept_inlay_hint);

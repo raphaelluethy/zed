@@ -1973,7 +1973,7 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn test_remote_lsp_omits_local_inline_features(
+async fn test_remote_lsp_omits_local_features(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
@@ -2005,6 +2005,9 @@ async fn test_remote_lsp_omits_local_inline_features(
                         assert!(document.completion.is_some());
                         assert!(document.inline_completion.is_none());
                         assert!(document.inline_value.is_none());
+                        assert!(document.selection_range.is_none());
+                        assert!(document.moniker.is_none());
+                        assert!(document.type_hierarchy.is_none());
                         let workspace = params
                             .capabilities
                             .workspace
@@ -2016,6 +2019,8 @@ async fn test_remote_lsp_omits_local_inline_features(
                                 completion_provider: Some(Default::default()),
                                 inline_completion_provider: Some(lsp::OneOf::Left(true)),
                                 inline_value_provider: Some(lsp::OneOf::Left(true)),
+                                selection_range_provider: Some(true.into()),
+                                moniker_provider: Some(lsp::OneOf::Left(true)),
                                 ..Default::default()
                             },
                             server_info: None,
@@ -2051,7 +2056,23 @@ async fn test_remote_lsp_omits_local_inline_features(
         assert!(capabilities.inline_completion_provider.is_none());
         assert!(capabilities.inline_value_provider.is_none());
         assert!(!store.supports_inline_completions(buffer.read(cx), cx));
+        assert!(capabilities.selection_range_provider.is_none());
+        assert!(capabilities.moniker_provider.is_none());
     });
+    project.update(cx, |project, cx| {
+        assert!(project.selection_ranges(&buffer, vec![0], cx).is_none());
+    });
+    let monikers = project.update(cx, |project, cx| project.monikers(&buffer, 0usize, cx));
+    assert!(monikers.await.expect("symbol lookup").is_empty());
+    let parents = project.update(cx, |project, cx| {
+        project.type_hierarchy_locations(
+            &buffer,
+            0usize,
+            lsp::TypeHierarchyDirection::Supertypes,
+            cx,
+        )
+    });
+    assert!(parents.await.expect("type lookup").is_none());
 }
 
 #[gpui::test]

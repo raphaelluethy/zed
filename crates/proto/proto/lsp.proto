@@ -57,24 +57,6 @@ message GetTypeDefinitionResponse {
   repeated LocationLink links = 1;
 }
 
-message GetTypeHierarchy {
-  uint64 project_id = 1;
-  uint64 buffer_id = 2;
-  Anchor position = 3;
-  repeated VectorClockEntry version = 4;
-  Direction direction = 5;
-
-  enum Direction {
-    Supertypes = 0;
-    Subtypes = 1;
-  }
-}
-
-message GetTypeHierarchyResponse {
-  bool supported = 1;
-  repeated LocationLink links = 2;
-}
-
 message GetEditPredictionTypeDefinition {
   uint64 project_id = 1;
   uint64 buffer_id = 2;
@@ -133,38 +115,6 @@ message DocumentHighlight {
     Text = 0;
     Read = 1;
     Write = 2;
-  }
-}
-
-message GetMonikers {
-  uint64 project_id = 1;
-  uint64 buffer_id = 2;
-  Anchor position = 3;
-  repeated VectorClockEntry version = 4;
-}
-
-message GetMonikersResponse {
-  repeated Moniker monikers = 1;
-}
-
-message Moniker {
-  string scheme = 1;
-  string identifier = 2;
-  UniquenessLevel unique = 3;
-  optional Kind kind = 4;
-
-  enum UniquenessLevel {
-    Document = 0;
-    Project = 1;
-    Group = 2;
-    Scheme = 3;
-    Global = 4;
-  }
-
-  enum Kind {
-    Import = 0;
-    Export = 1;
-    Local = 2;
   }
 }
 
@@ -589,21 +539,6 @@ message OnTypeFormatting {
 
 message OnTypeFormattingResponse {
   Transaction transaction = 1;
-}
-
-message GetSelectionRanges {
-  uint64 project_id = 1;
-  uint64 buffer_id = 2;
-  repeated uint64 offsets = 3;
-  repeated VectorClockEntry version = 4;
-}
-
-message GetSelectionRangesResponse {
-  message Chain {
-    repeated Range ranges = 1;
-  }
-  repeated Chain chains = 1;
-  repeated VectorClockEntry version = 2;
 }
 
 message LinkedEditingRange {

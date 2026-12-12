@@ -582,39 +582,56 @@ impl Editor {
             return;
         };
         let version = buffer.read(cx).version();
+        let clipboard = cx.read_from_clipboard();
         let request = project.update(cx, |project, cx| project.monikers(&buffer, position, cx));
-        let task = cx.spawn(async move |editor, cx| {
-            let monikers = request.await.context("Failed to copy symbol ID")?;
-            editor.update(cx, |editor, cx| {
-                if editor.selections.newest_anchor().head() != cursor
-                    || buffer.read(cx).version() != version
-                {
-                    return;
-                }
+        self.copy_symbol_id_task = Some(cx.spawn_in(window, async move |editor, cx| {
+            let result = request.await;
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    if !window.is_window_active()
+                        || !editor.is_focused(window)
+                        || editor.selections.newest_anchor().head() != cursor
+                        || buffer.read(cx).version() != version
+                        || cx.read_from_clipboard() != clipboard
+                    {
+                        return;
+                    }
 
-                let ids = monikers
-                    .into_iter()
-                    .filter(|moniker| !moniker.scheme.is_empty() && !moniker.identifier.is_empty())
-                    .map(|moniker| format!("{}:{}", moniker.scheme, moniker.identifier))
-                    .unique()
-                    .join("\n");
-                if !ids.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(ids));
-                } else if let Some(workspace) = editor.workspace() {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.show_toast(
-                            Toast::new(
-                                NotificationId::unique::<CopySymbolId>(),
-                                "No symbol ID available at the cursor",
-                            )
-                            .autohide(),
-                            cx,
-                        );
-                    });
-                }
-            })
-        });
-        self.detach_and_notify_err(task, window, cx);
+                    let result = result.context("Failed to copy symbol ID");
+                    let monikers = match editor.workspace() {
+                        Some(workspace) => {
+                            workspace.update(cx, |workspace, cx| result.notify_err(workspace, cx))
+                        }
+                        None => result.log_err(),
+                    };
+                    let Some(monikers) = monikers else {
+                        return;
+                    };
+                    let ids = monikers
+                        .into_iter()
+                        .filter(|moniker| {
+                            !moniker.scheme.is_empty() && !moniker.identifier.is_empty()
+                        })
+                        .map(|moniker| format!("{}:{}", moniker.scheme, moniker.identifier))
+                        .unique()
+                        .join("\n");
+                    if !ids.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(ids));
+                    } else if let Some(workspace) = editor.workspace() {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_toast(
+                                Toast::new(
+                                    NotificationId::unique::<CopySymbolId>(),
+                                    "No symbol ID available at the cursor",
+                                )
+                                .autohide(),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .ok();
+        }));
     }
 
     pub(super) fn diff_clipboard_with_selection(

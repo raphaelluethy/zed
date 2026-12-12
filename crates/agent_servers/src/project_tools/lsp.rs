@@ -101,6 +101,12 @@ impl LspQuery {
 
     async fn execute(&self, project: &Entity<Project>, cx: &mut AsyncApp) -> Result<String> {
         use LspOperation::*;
+        if matches!(self.operation, Supertypes | Subtypes | Monikers) {
+            ensure!(
+                project.read_with(cx, |project, _| project.is_local()),
+                "Type hierarchy and symbol IDs are only available in local projects"
+            );
+        }
         let mut output = Output::default();
         ensure!(
             self.symbol

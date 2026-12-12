@@ -434,6 +434,7 @@ pub enum Event {
     RefreshDocumentHighlights {
         server_id: Option<LanguageServerId>,
     },
+    RefreshSelectionRanges,
     RefreshFoldingRanges {
         server_id: Option<LanguageServerId>,
     },
@@ -3840,6 +3841,7 @@ impl Project {
                     server_id: *server_id,
                 })
             }
+            LspStoreEvent::RefreshSelectionRanges => cx.emit(Event::RefreshSelectionRanges),
             LspStoreEvent::RefreshFoldingRanges { server_id } => {
                 cx.emit(Event::RefreshFoldingRanges {
                     server_id: *server_id,
@@ -4648,23 +4650,9 @@ impl Project {
         positions: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<Vec<Range<usize>>>>>> {
-        let request = GetSelectionRanges {
-            positions,
-            version: buffer.read(cx).version(),
-        };
-        if !self
-            .lsp_store
-            .read(cx)
-            .is_capable_for_proto_request(buffer, &request, cx)
-        {
-            return None;
-        }
-        Some(self.request_lsp(
-            buffer.clone(),
-            LanguageServerToQuery::FirstCapable,
-            request,
-            cx,
-        ))
+        self.lsp_store.update(cx, |store, cx| {
+            store.selection_ranges(buffer, positions, cx)
+        })
     }
 
     pub fn document_highlights<T: ToPointUtf16>(
@@ -4702,12 +4690,8 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<lsp::Moniker>>> {
         let position = position.to_point_utf16(buffer.read(cx));
-        self.request_lsp(
-            buffer.clone(),
-            LanguageServerToQuery::FirstCapable,
-            GetMonikers { position },
-            cx,
-        )
+        self.lsp_store
+            .update(cx, |store, cx| store.monikers(buffer, position, cx))
     }
 
     pub fn symbols(&self, query: &str, cx: &mut Context<Self>) -> Task<Result<Vec<Symbol>>> {

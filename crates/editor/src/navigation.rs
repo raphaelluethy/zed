@@ -1108,6 +1108,24 @@ impl Editor {
         self.go_to_definition_of_kind(GotoDefinitionKind::Type, false, window, cx)
     }
 
+    pub fn go_to_subtype(
+        &mut self,
+        _: &GoToSubtype,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Navigated>> {
+        self.go_to_definition_of_kind(GotoDefinitionKind::Subtype, false, window, cx)
+    }
+
+    pub fn go_to_supertype(
+        &mut self,
+        _: &GoToSupertype,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Navigated>> {
+        self.go_to_definition_of_kind(GotoDefinitionKind::Supertype, false, window, cx)
+    }
+
     pub fn go_to_definition_split(
         &mut self,
         _: &GoToDefinitionSplit,

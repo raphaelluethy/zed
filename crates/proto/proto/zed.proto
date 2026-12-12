@@ -25,14 +25,6 @@ message Envelope {
   optional uint32 ack_id = 266;
 
   oneof payload {
-    // Fork-only messages use a separate range so upstream can keep allocating sequential tags.
-    GetSelectionRanges get_selection_ranges = 10001;
-    GetSelectionRangesResponse get_selection_ranges_response = 10002;
-    GetMonikers get_monikers = 10003;
-    GetMonikersResponse get_monikers_response = 10004;
-    GetTypeHierarchy get_type_hierarchy = 10005;
-    GetTypeHierarchyResponse get_type_hierarchy_response = 10006;
-
     Hello hello = 4;
     Ack ack = 5;
     Error error = 6;

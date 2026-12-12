@@ -24,6 +24,9 @@ impl LspSelectionRanges {
         selection: &Selection<MultiBufferOffset>,
         display_map: &DisplaySnapshot,
     ) -> Option<Range<MultiBufferOffset>> {
+        if self.edit_count != display_map.buffer_snapshot().edit_count() {
+            return None;
+        }
         let chain = self.by_selection.get(&selection.id)?;
         let ranges = display_map.buffer_snapshot().map_excerpt_ranges(
             selection.range(),
@@ -666,57 +669,62 @@ impl Editor {
         }
     }
 
-    pub fn select_larger_syntax_node(
-        &mut self,
-        _: &SelectLargerSyntaxNode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        use gpui::FutureExt as _;
+    pub(super) fn refresh_selection_ranges(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use futures::{StreamExt as _, stream::FuturesUnordered};
 
-        self.select_syntax_node_history.pending.take();
-        let display_map = self.display_snapshot(cx);
-        let selections = self.selections.all::<MultiBufferOffset>(&display_map);
-        let snapshot = display_map.buffer_snapshot();
-        let edit_count = snapshot.edit_count();
-        let history = &mut self.select_syntax_node_history;
-        if history.lsp_ranges.edit_count != edit_count {
-            history.lsp_ranges = Default::default();
-        }
-        if !history.lsp_ranges.by_selection.is_empty() {
-            self.expand_syntax_selections(selections, &display_map, window, cx);
+        self.select_syntax_node_history.lsp_ranges = Default::default();
+        self.select_syntax_node_history.range_refresh.take();
+        if !self.lsp_data_enabled() || !self.is_focused(window) || self.pending_rename.is_some() {
             return;
         }
+        let Some(project) = self
+            .project
+            .as_ref()
+            .filter(|project| project.read(cx).is_local())
+        else {
+            return;
+        };
+        let project = project.clone();
 
-        let mut requests = Vec::new();
-        if self.lsp_data_enabled()
-            && let Some(project) = self.project.as_ref()
-        {
-            let mut batches = HashMap::<_, Vec<_>>::default();
-            for selection in &selections {
-                if let Some((buffer, offset)) = snapshot.point_to_buffer_offset(selection.head()) {
-                    batches
-                        .entry(buffer.remote_id())
-                        .or_default()
-                        .push((selection.id, offset.0));
+        // Vim counts and macros rely on each expansion finishing before the next command.
+        self.select_syntax_node_history.range_refresh = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(LSP_REQUEST_DEBOUNCE_TIMEOUT)
+                .await;
+
+            let Ok((edit_count, batches)) = editor.update(cx, |editor, cx| {
+                let display_map = editor.display_snapshot(cx);
+                let selections = editor.selections.all::<MultiBufferOffset>(&display_map);
+                let snapshot = display_map.buffer_snapshot();
+                let mut batches = HashMap::<_, Vec<_>>::default();
+                for selection in selections {
+                    if let Some((buffer, range)) = snapshot.range_to_buffer_range(selection.range())
+                        && let Some(buffer) = editor.buffer.read(cx).buffer(buffer.remote_id())
+                    {
+                        let head = if selection.reversed {
+                            range.start
+                        } else {
+                            range.end
+                        };
+                        batches
+                            .entry(buffer)
+                            .or_default()
+                            .push((selection.id, head));
+                    }
                 }
-            }
-            for (buffer_id, positions) in batches {
-                let Some(buffer) = self.buffer.read(cx).buffer(buffer_id) else {
-                    continue;
-                };
+                (snapshot.edit_count(), batches)
+            }) else {
+                return;
+            };
+
+            let mut requests = FuturesUnordered::new();
+            for (buffer, positions) in batches {
                 let (selection_ids, offsets): (Vec<_>, Vec<_>) = positions.into_iter().unzip();
                 if let Some(request) = project.update(cx, |project, cx| {
                     project.selection_ranges(&buffer, offsets, cx)
                 }) {
-                    // An unresponsive provider shouldn't block an interactive selection command.
-                    let request =
-                        request.with_timeout(Duration::from_millis(500), cx.background_executor());
                     requests.push(async move {
-                        let chains = match request.await {
-                            Ok(response) => response.log_err().unwrap_or_default(),
-                            Err(_) => Vec::new(),
-                        };
+                        let chains = request.await.log_err().unwrap_or_default();
                         selection_ids
                             .into_iter()
                             .zip(chains)
@@ -724,48 +732,36 @@ impl Editor {
                     });
                 }
             }
-        }
 
-        if requests.is_empty() {
-            self.expand_syntax_selections(selections, &display_map, window, cx);
-            return;
-        }
-        self.select_syntax_node_history.pending =
-            Some(cx.spawn_in(window, async move |editor, cx| {
-                let by_selection = future::join_all(requests)
-                    .await
-                    .into_iter()
-                    .flatten()
-                    .collect();
+            while let Some(chains) = requests.next().await {
                 editor
-                    .update_in(cx, |editor, window, cx| {
-                        let display_map = editor.display_snapshot(cx);
-                        if display_map.buffer_snapshot().edit_count() != edit_count
-                            || editor.selections.all::<MultiBufferOffset>(&display_map)
-                                != selections
-                        {
+                    .update(cx, |editor, cx| {
+                        if editor.buffer.read(cx).read(cx).edit_count() != edit_count {
                             return;
                         }
-                        editor.select_syntax_node_history.lsp_ranges = LspSelectionRanges {
-                            edit_count,
-                            by_selection,
-                        };
-                        editor.expand_syntax_selections(selections, &display_map, window, cx);
+                        let ranges = &mut editor.select_syntax_node_history.lsp_ranges;
+                        ranges.edit_count = edit_count;
+                        ranges.by_selection.extend(chains);
                     })
                     .log_err();
-            }));
+            }
+        }));
     }
 
-    fn expand_syntax_selections(
+    pub fn select_larger_syntax_node(
         &mut self,
-        old_selections: Vec<Selection<MultiBufferOffset>>,
-        display_map: &DisplaySnapshot,
+        _: &SelectLargerSyntaxNode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(visible_row_count) = self.visible_row_count() else {
             return;
         };
+        let display_map = self.display_snapshot(cx);
+        let old_selections = self.selections.all::<MultiBufferOffset>(&display_map);
+        if old_selections.is_empty() {
+            return;
+        }
         let buffer = display_map.buffer_snapshot();
 
         let mut selected_larger_node = false;
@@ -776,7 +772,7 @@ impl Editor {
                 if let Some(range) = self
                     .select_syntax_node_history
                     .lsp_ranges
-                    .next_range(selection, display_map)
+                    .next_range(selection, &display_map)
                 {
                     selected_larger_node = true;
                     return Selection {
@@ -857,8 +853,8 @@ impl Editor {
         });
         self.select_syntax_node_history.disable_clearing = false;
 
-        let start_row = last_new.start.to_display_point(display_map).row().0;
-        let end_row = last_new.end.to_display_point(display_map).row().0;
+        let start_row = last_new.start.to_display_point(&display_map).row().0;
+        let end_row = last_new.end.to_display_point(&display_map).row().0;
         let selection_height = end_row - start_row + 1;
         let scroll_margin_rows = self.vertical_scroll_margin() as u32;
 
@@ -891,7 +887,6 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select_syntax_node_history.pending.take();
         if let Some((mut selections, scroll_behavior, is_selection_reversed)) =
             self.select_syntax_node_history.pop()
         {
@@ -1795,6 +1790,9 @@ impl Editor {
             self.refresh_code_actions_for_selection(window, cx);
             self.refresh_document_highlights(cx);
             refresh_linked_ranges(self, window, cx);
+            if !self.select_syntax_node_history.disable_clearing {
+                self.refresh_selection_ranges(window, cx);
+            }
 
             self.refresh_selected_text_highlights(&display_map, false, window, cx);
             self.refresh_matching_bracket_highlights(&display_map, cx);
