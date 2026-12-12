@@ -1807,6 +1807,88 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_remote_lsp_omits_local_inline_features(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code/project"), json!({"lib.rs": ""}))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                ..Default::default()
+            },
+        );
+    });
+    let mut servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName("rust-analyzer".into()),
+            Default::default(),
+            Some(Box::new(|server| {
+                server.set_request_handler::<lsp::request::Initialize, _, _>(
+                    |params, _| async move {
+                        let document = params
+                            .capabilities
+                            .text_document
+                            .expect("document capabilities");
+                        assert!(document.completion.is_some());
+                        assert!(document.inline_completion.is_none());
+                        assert!(document.inline_value.is_none());
+                        let workspace = params
+                            .capabilities
+                            .workspace
+                            .expect("workspace capabilities");
+                        assert!(workspace.inline_value.is_none());
+                        Ok(lsp::InitializeResult {
+                            offset_encoding: None,
+                            capabilities: lsp::ServerCapabilities {
+                                completion_provider: Some(Default::default()),
+                                inline_completion_provider: Some(lsp::OneOf::Left(true)),
+                                inline_value_provider: Some(lsp::OneOf::Left(true)),
+                                ..Default::default()
+                            },
+                            server_info: None,
+                        })
+                    },
+                );
+            })),
+        )
+    });
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("open worktree")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("open buffer");
+    let server = servers.next().await.expect("start language server");
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let store = project.read(cx).lsp_store().read(cx);
+        let capabilities = store
+            .lsp_server_capabilities
+            .get(&server.server.server_id())
+            .expect("remote capabilities");
+        assert!(capabilities.completion_provider.is_some());
+        assert!(capabilities.inline_completion_provider.is_none());
+        assert!(capabilities.inline_value_provider.is_none());
+        assert!(!store.supports_inline_completions(buffer.read(cx), cx));
+    });
+}
+
+#[gpui::test]
 async fn test_remote_completions_with_concurrent_edit(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

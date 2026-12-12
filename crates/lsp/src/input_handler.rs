@@ -32,7 +32,6 @@ type IncomingRequest = Result<NotificationOrRequest, (Option<RequestId>, Respons
 #[derive(Deserialize)]
 pub(super) struct IncomingMessage<'a> {
     jsonrpc: &'a str,
-    #[serde(default, deserialize_with = "present")]
     pub(super) id: Option<RequestId>,
     #[serde(default, deserialize_with = "present")]
     method: Option<String>,
@@ -40,10 +39,11 @@ pub(super) struct IncomingMessage<'a> {
     #[serde(default, borrow, deserialize_with = "present")]
     result: Option<&'a RawValue>,
     #[serde(default, deserialize_with = "present")]
-    error: Option<ResponseError>,
+    error: Option<Option<ResponseError>>,
 }
 
-// An explicit null is a valid result, but the field must be present on success.
+// A null result is a valid success. A null error without a result is still a
+// malformed response, so we must distinguish both fields from missing ones.
 fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error> {
@@ -107,8 +107,15 @@ fn parse_message(message: &str) -> Message<'_> {
         }));
     }
     match (incoming.jsonrpc, incoming.error, incoming.result) {
-        (JSON_RPC_VERSION, Some(error), None) => Message::Response(incoming.id, Err(error)),
-        (JSON_RPC_VERSION, None, Some(result)) => Message::Response(incoming.id, Ok(result)),
+        // Some serializers emit a null placeholder for the unused response field.
+        (JSON_RPC_VERSION, Some(Some(error)), result)
+            if result.is_none_or(|result| result.get() == "null") =>
+        {
+            Message::Response(incoming.id, Err(error))
+        }
+        (JSON_RPC_VERSION, None | Some(None), Some(result)) => {
+            Message::Response(incoming.id, Ok(result))
+        }
         (_, None, None) => invalid_request(incoming.id),
         _ => invalid_response(incoming.id),
     }
@@ -343,26 +350,54 @@ mod tests {
     }
 
     #[test]
-    fn test_json_rpc_response_validation() {
+    fn test_json_rpc_null_notification_id() {
         assert!(matches!(
-            parse_message(r#"{"jsonrpc":"2.0","id":0,"result":null}"#),
-            Message::Response(Some(RequestId::Int(0)), Ok(value)) if value.get() == "null"
+            parse_message(r#"{"jsonrpc":"2.0","id":null,"method":"test/notification","params":{}}"#),
+            Message::Request(Ok(NotificationOrRequest { id: None, method, .. }))
+                if method == "test/notification"
+        ));
+    }
+
+    #[test]
+    fn test_json_rpc_response_validation() {
+        for message in [
+            r#"{"jsonrpc":"2.0","id":0,"result":null}"#,
+            r#"{"jsonrpc":"2.0","id":0,"result":null,"error":null}"#,
+        ] {
+            assert!(matches!(
+                parse_message(message),
+                Message::Response(Some(RequestId::Int(0)), Ok(value)) if value.get() == "null"
+            ));
+        }
+        assert!(matches!(
+            parse_message(r#"{"jsonrpc":"2.0","id":0,"result":42,"error":null}"#),
+            Message::Response(Some(RequestId::Int(0)), Ok(value)) if value.get() == "42"
+        ));
+        assert!(matches!(
+            parse_message(r#"{"jsonrpc":"2.0","id":0,"result":null,"error":{"code":-32603,"message":"error","data":42}}"#),
+            Message::Response(Some(RequestId::Int(0)), Err(error))
+                if error.code == ResponseErrorCode::InternalError
+                    && error.message == "error"
+                    && error.data == Some(Value::from(42))
         ));
         for message in [
-            r#"{"jsonrpc":"2.0","id":0,"result":null,"error":{"code":-32603,"message":"error"}}"#,
+            r#"{"jsonrpc":"2.0","id":0,"result":42,"error":{"code":-32603,"message":"error"}}"#,
+            r#"{"jsonrpc":"2.0","id":0,"result":42,"error":false}"#,
             r#"{"jsonrpc":"2.0","id":0,"error":false}"#,
+            r#"{"jsonrpc":"2.0","id":0,"error":null}"#,
             r#"{"jsonrpc":"1.0","id":0,"result":42}"#,
         ] {
             assert!(matches!(
                 parse_message(message),
-                Message::Response(Some(RequestId::Int(0)), Err(_))
+                Message::Response(Some(RequestId::Int(0)), Err(error))
+                    if error.code == ResponseErrorCode::InvalidRequest
             ));
         }
         assert!(matches!(
             parse_message(
                 r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}"#
             ),
-            Message::Response(None, Err(_))
+            Message::Response(None, Err(error)) if error.code == ResponseErrorCode::ParseError
         ));
     }
 

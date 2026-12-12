@@ -3282,13 +3282,233 @@ async fn test_independent_open_close_selectors_and_late_registration(
 }
 
 #[gpui::test]
+async fn test_dynamic_ranges_formatting(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.all_languages.defaults.formatter = Some(FormatterList::Single(
+                    Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current),
+                ));
+            });
+        });
+    });
+    let (project, server) =
+        setup_dynamic_registration_test(cx, lsp::ServerCapabilities::default()).await;
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open buffer");
+    let (buffer_id, ranges) = buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "a b")], None, cx);
+        (
+            buffer.remote_id(),
+            vec![
+                buffer.anchor_before(0)..buffer.anchor_after(1),
+                buffer.anchor_before(2)..buffer.anchor_after(3),
+            ],
+        )
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    server.set_request_handler::<lsp::RangesFormatting, _, _>({
+        let requests = requests.clone();
+        move |params, _| {
+            requests.lock().push(Some(params.ranges.len()));
+            async move { Ok(None) }
+        }
+    });
+    server.set_request_handler::<lsp::request::RangeFormatting, _, _>({
+        let requests = requests.clone();
+        move |_, _| {
+            requests.lock().push(None);
+            async move { Ok(None) }
+        }
+    });
+    let format = |cx: &mut gpui::TestAppContext, ranges: Vec<Range<Anchor>>| {
+        project.update(cx, |project, cx| {
+            project.format(
+                HashSet::from_iter([buffer.clone()]),
+                project::lsp_store::LspFormatTarget::Ranges(BTreeMap::from([(buffer_id, ranges)])),
+                false,
+                project::lsp_store::FormatTrigger::Manual,
+                cx,
+            )
+        })
+    };
+    let supports_formatting = |cx: &mut gpui::TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            project.supports_range_formatting(&buffer, cx)
+        })
+    };
+    let single = "textDocument/rangeFormatting";
+    let multiple = "textDocument/rangesFormatting";
+    let selector = |pattern: &str| Some(json!({"documentSelector": [{"pattern": pattern}]}));
+    register_capability(&server, multiple, "format", selector("**/other.rs")).await;
+    assert!(!supports_formatting(cx));
+    format(cx, ranges.clone())
+        .await
+        .expect("skip unrelated selector");
+    assert!(requests.lock().is_empty());
+
+    register_capability(&server, multiple, "format", selector("**/a.rs")).await;
+    assert!(supports_formatting(cx));
+    format(cx, ranges.clone())
+        .await
+        .expect("format two selections");
+    format(cx, ranges.iter().take(1).cloned().collect())
+        .await
+        .expect("format one selection");
+    assert_eq!(*requests.lock(), vec![Some(2), Some(1)]);
+
+    register_capability(&server, single, "format", None).await;
+    format(cx, ranges.clone()).await.expect("prefer ranges");
+    unregister_capabilities(&server, multiple, &["format"]).await;
+    assert!(
+        server_capabilities(&project, server.server.server_id(), cx)
+            .document_range_formatting_provider
+            .is_some()
+    );
+    format(cx, ranges.clone())
+        .await
+        .expect("fall back to individual requests");
+    assert_eq!(
+        *requests.lock(),
+        vec![Some(2), Some(1), Some(2), None, None]
+    );
+
+    register_capability(
+        &server,
+        single,
+        "format",
+        Some(json!({"rangesSupport": true})),
+    )
+    .await;
+    format(cx, ranges)
+        .await
+        .expect("range registration with ranges support");
+    assert_eq!(
+        *requests.lock(),
+        vec![Some(2), Some(1), Some(2), None, None, Some(2)]
+    );
+    unregister_capabilities(&server, single, &["format"]).await;
+    assert!(!supports_formatting(cx));
+    assert!(
+        server_capabilities(&project, server.server.server_id(), cx)
+            .document_range_formatting_provider
+            .is_none()
+    );
+}
+
+#[gpui::test]
+async fn test_did_change_waits_for_selected_did_open(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, mut server) = setup_dynamic_registration_test(
+        cx,
+        lsp::ServerCapabilities {
+            text_document_sync: Some(lsp::TextDocumentSyncCapability::Options(
+                lsp::TextDocumentSyncOptions {
+                    open_close: Some(false),
+                    change: Some(lsp::TextDocumentSyncKind::FULL),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    server.handle_notification::<lsp::notification::DidChangeTextDocument, _>({
+        let changes = changes.clone();
+        move |params, _| changes.lock().push(params.text_document.version)
+    });
+    let did_open = "textDocument/didOpen";
+    let selector = |pattern: &str| Some(json!({"documentSelector": [{"pattern": pattern}]}));
+    register_capability(&server, did_open, "open", selector("**/other.rs")).await;
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open buffer");
+    let edit = |cx: &mut gpui::TestAppContext| {
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+        cx.run_until_parked();
+    };
+    edit(cx);
+    register_capability(
+        &server,
+        "textDocument/didChange",
+        "changes",
+        Some(json!({"syncKind": 2})),
+    )
+    .await;
+    edit(cx);
+    assert!(changes.lock().is_empty());
+    register_capability(&server, did_open, "open", selector("**/a.rs")).await;
+    let opened = server
+        .receive_notification::<lsp::notification::DidOpenTextDocument>()
+        .await;
+    assert_eq!(opened.text_document.text, "xx");
+    assert_eq!(opened.text_document.version, 0);
+    edit(cx);
+    assert_eq!(*changes.lock(), vec![1]);
+}
+
+#[gpui::test]
+async fn test_did_change_without_did_open_registration(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    for open_close in [false, true] {
+        let (project, server) = setup_dynamic_registration_test(
+            cx,
+            lsp::ServerCapabilities {
+                text_document_sync: Some(lsp::TextDocumentSyncCapability::Options(
+                    lsp::TextDocumentSyncOptions {
+                        open_close: Some(open_close),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+        )
+        .await;
+        let changes = Arc::new(Mutex::new(Vec::new()));
+        server.handle_notification::<lsp::notification::DidChangeTextDocument, _>({
+            let changes = changes.clone();
+            move |params, _| changes.lock().push(params.text_document.version)
+        });
+        let (buffer, _handle) = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+            })
+            .await
+            .expect("open buffer");
+        let method = "textDocument/didChange";
+        for pattern in ["**/other.rs", "**/a.rs"] {
+            register_capability(
+                &server,
+                method,
+                "changes",
+                Some(json!({"documentSelector": [{"pattern": pattern}], "syncKind": 1})),
+            )
+            .await;
+            buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+            cx.run_until_parked();
+        }
+        unregister_capabilities(&server, method, &["changes"]).await;
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "x")], None, cx));
+        cx.run_until_parked();
+        assert_eq!(*changes.lock(), vec![1]);
+    }
+}
+
+#[gpui::test]
 async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let (project, mut fake_server) = setup_dynamic_registration_test(
         cx,
         lsp::ServerCapabilities {
-            // Test builds send incremental changes even without a sync kind, so the static
-            // `FULL` sync tells the fallback to the static options apart from no sync at all.
             text_document_sync: Some(lsp::TextDocumentSyncCapability::Kind(
                 lsp::TextDocumentSyncKind::FULL,
             )),
@@ -3869,8 +4089,6 @@ async fn test_invalid_sync_registration_pattern_preserves_previous_registration(
         .unwrap();
     let uri = lsp::Uri::from_file_path(path!("/the-root/a.rs")).unwrap();
 
-    // Test builds send incremental changes without a sync kind, so the registered `FULL` sync
-    // tells whether the registration still applies.
     for (method, registration_id, options) in [
         (
             "textDocument/didChange",
