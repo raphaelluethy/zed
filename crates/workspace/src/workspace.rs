@@ -4883,7 +4883,11 @@ impl Workspace {
 
         for position in positions_to_open {
             let dock = self.dock_at_position(position);
-            dock.update(cx, |dock, cx| dock.set_open(true, window, cx));
+            dock.update(cx, |dock, cx| {
+                if dock.active_panel().is_some() {
+                    dock.set_open(true, window, cx);
+                }
+            });
         }
 
         cx.focus_self(window);

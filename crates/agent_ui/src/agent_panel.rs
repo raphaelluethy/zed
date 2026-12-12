@@ -14623,6 +14623,23 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_agent_panel_tab_keeps_empty_dock_closed(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.dispatch_action(workspace::ToggleAllDocks);
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        cx.dispatch_action(workspace::ToggleAllDocks);
+        workspace.read_with(&cx, |workspace, cx| {
+            let dock = workspace.dock_at_position(agent_panel_dock_position(cx));
+            assert!(!dock.read(cx).is_open());
+            assert!(workspace.item_of_type::<AgentPanelTab>(cx).is_some());
+        });
+    }
+
+    #[gpui::test]
     async fn test_agent_panel_tab_close_during_turn(cx: &mut TestAppContext) {
         let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
         let connection = StubAgentConnection::new();
