@@ -1,8 +1,8 @@
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TaskExt,
-    TextStyle, WeakEntity, Window, relative,
+    App, Context, DismissEvent, Entity, HighlightStyle, ParentElement, StyledText, Task, TextStyle,
+    WeakEntity, Window, relative,
 };
 use ordered_float::OrderedFloat;
 use picker::{Picker, PickerDelegate, PreviewUpdate};
@@ -14,6 +14,7 @@ use theme_settings::ThemeSettings;
 use util::ResultExt;
 use workspace::{
     Workspace,
+    notifications::NotifyTaskExt as _,
     ui::{LabelLike, ListItem, ListItemSpacing, prelude::*},
 };
 
@@ -124,14 +125,14 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             let buffer = self.project.update(cx, |project, cx| {
                 project.open_buffer_for_symbol(&symbol, cx)
             });
-            let symbol = symbol.clone();
             let workspace = self.workspace.clone();
             cx.spawn_in(window, async move |_, cx| {
                 let buffer = buffer.await?;
+                let range = symbol
+                    .range()
+                    .ok_or_else(|| anyhow::anyhow!("missing symbol range"))?;
                 workspace.update_in(cx, |workspace, window, cx| {
-                    let position = buffer
-                        .read(cx)
-                        .clip_point_utf16(symbol.range.start, Bias::Left);
+                    let position = buffer.read(cx).clip_point_utf16(range.start, Bias::Left);
                     let pane = if secondary {
                         workspace.adjacent_pane(window, cx)
                     } else {
@@ -169,7 +170,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                 })?;
                 anyhow::Ok(())
             })
-            .detach_and_log_err(cx);
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
             cx.emit(DismissEvent);
         }
     }
@@ -281,7 +282,9 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             } => abs_path.to_string_lossy(),
         };
         let label = symbol.label.text.clone();
-        let line_number = symbol.range.start.0.row + 1;
+        let line_number = symbol
+            .range()
+            .map(|range| range.start.0.row.saturating_add(1));
         let path = path.into_owned();
 
         let settings = ThemeSettings::get_global(cx);
@@ -324,11 +327,13 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                         .child(
                             h_flex()
                                 .child(Label::new(path).size(LabelSize::Small).color(Color::Muted))
-                                .child(
-                                    Label::new(format!(":{}", line_number))
-                                        .size(LabelSize::Small)
-                                        .color(Color::Placeholder),
-                                ),
+                                .when_some(line_number, |row, line_number| {
+                                    row.child(
+                                        Label::new(format!(":{line_number}"))
+                                            .size(LabelSize::Small)
+                                            .color(Color::Placeholder),
+                                    )
+                                }),
                         ),
                 ),
         )

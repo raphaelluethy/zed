@@ -36,7 +36,7 @@ use util::ResultExt as _;
 use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use util::truncate_and_remove_front;
-use workspace::Workspace;
+use workspace::{Workspace, notifications::NotifyTaskExt as _};
 
 use crate::AgentPanel;
 use crate::mention_set::MentionSet;
@@ -734,18 +734,96 @@ impl<T: PromptCompletionProviderDelegate> PromptCompletionProvider<T> {
             ),
         };
 
+        let range = symbol.range();
         let label = build_code_label_for_path(
             &symbol.name,
             Some(&file_name),
-            Some(symbol.range.start.0.row + 1),
+            range
+                .as_ref()
+                .map(|range| range.start.0.row.saturating_add(1)),
             label_max_chars,
             cx,
         );
 
+        let Some(range) = range else {
+            // The mention link encodes the line numbers. Only replace the pending
+            // text if it survived edits while the server resolved the symbol.
+            let pending = format!("@{} ", symbol.name);
+            let start = source_range.start;
+            return Some(Completion {
+                replace_range: source_range,
+                new_text: pending.clone(),
+                label,
+                documentation: None,
+                source: project::CompletionSource::Custom,
+                icon_path: Some(IconName::Code.path().into()),
+                icon_color: None,
+                match_start: None,
+                snippet_deduplication_key: None,
+                insert_text_mode: None,
+                group: None,
+                confirm: Some(Arc::new(move |intent, window, cx| {
+                    let open = project.update(cx, |project, cx| {
+                        project.open_buffer_for_symbol(&symbol, cx)
+                    });
+                    let symbol = symbol.clone();
+                    let abs_path = abs_path.clone();
+                    let source = source.clone();
+                    let editor = editor.clone();
+                    let mention_set = mention_set.clone();
+                    let pending = pending.clone();
+                    let notify = workspace.downgrade();
+                    let workspace = workspace.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let _buffer = open.await?;
+                            let Some(range) = symbol.range() else {
+                                anyhow::bail!("missing symbol range");
+                            };
+                            let uri = MentionUri::Symbol {
+                                abs_path,
+                                name: symbol.name.clone(),
+                                line_range: range.start.0.row..=range.end.0.row,
+                            };
+                            let link = uri.as_link().to_string();
+                            editor.update_in(cx, |editor, window, cx| {
+                                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                                let Some(anchor) = snapshot.anchor_in_excerpt(start) else {
+                                    return;
+                                };
+                                let offset = anchor.to_offset(&snapshot);
+                                if editor.read_only(cx)
+                                    || !snapshot.contains_str_at(offset, &pending)
+                                {
+                                    return;
+                                }
+                                editor.edit(
+                                    [(offset..offset + pending.len(), format!("{link} "))],
+                                    cx,
+                                );
+                                confirm_completion_callback(
+                                    symbol.name.into(),
+                                    start,
+                                    link.len(),
+                                    uri,
+                                    source,
+                                    cx.entity().downgrade(),
+                                    mention_set,
+                                    workspace,
+                                )(intent, window, cx);
+                            })?;
+                            anyhow::Ok(())
+                        })
+                        .detach_and_notify_err(notify, window, cx);
+                    false
+                })),
+            });
+        };
+
         let uri = MentionUri::Symbol {
             abs_path,
             name: symbol.name.clone(),
-            line_range: symbol.range.start.0.row..=symbol.range.end.0.row,
+            line_range: range.start.0.row..=range.end.0.row,
         };
         let new_text = format!("{} ", uri.as_link());
         let new_text_len = new_text.len();

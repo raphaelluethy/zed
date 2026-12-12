@@ -24,7 +24,7 @@ use crate::{
     LanguageServerToQuery, LspStore, LspStoreEvent,
     lsp_command::{
         LspCommand, SemanticTokensDelta, SemanticTokensEdit, SemanticTokensFull,
-        SemanticTokensResponse,
+        SemanticTokensRange, SemanticTokensResponse,
     },
     lsp_store::{
         DocumentSelectorPath, LanguageServerState, document_selector_context_for_language,
@@ -86,15 +86,46 @@ impl SemanticTokenConfig {
     }
 }
 
+pub(super) struct SemanticTokenServers {
+    all: HashSet<LanguageServerId>,
+    range_only: HashSet<LanguageServerId>,
+}
+
 impl LspStore {
+    pub(crate) fn supports_semantic_tokens(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        let full = SemanticTokensFull { for_server: None };
+        self.check_if_any_relevant_text_document_server_matches(
+            buffer,
+            "textDocument/semanticTokens",
+            |_, capabilities| {
+                full.check_capabilities(capabilities)
+                    || SemanticTokensRange(full).check_capabilities(capabilities)
+            },
+            cx,
+        )
+    }
+
+    pub(super) fn semantic_token_servers_for_buffer(
+        &self,
+        buffer: &Entity<Buffer>,
+        cx: &mut App,
+    ) -> SemanticTokenServers {
+        let full = SemanticTokensFull { for_server: None };
+        let mut all = self.language_server_ids_for_request(buffer, &full, cx);
+        let mut range_only =
+            self.language_server_ids_for_request(buffer, &SemanticTokensRange(full), cx);
+        range_only.retain(|server_id| all.insert(*server_id));
+        SemanticTokenServers { all, range_only }
+    }
+
     pub fn semantic_tokens(
         &mut self,
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> SemanticTokensTask {
         let version_queried_for = buffer.read(cx).version();
-        let capability_probe = SemanticTokensFull { for_server: None };
-        let current_servers = self.language_server_ids_for_request(&buffer, &capability_probe, cx);
+        let servers = self.semantic_token_servers_for_buffer(&buffer, cx);
+        let current_servers = &servers.all;
         let empty_current_servers_are_authoritative = self.as_local().is_some();
         let latest_lsp_data = self.latest_lsp_data(&buffer, cx);
         let semantic_tokens_data = latest_lsp_data.semantic_tokens.get_or_insert_default();
@@ -137,7 +168,7 @@ impl LspStore {
             missing_servers_to_query(
                 &mut semantic_tokens_data.raw_tokens.servers,
                 &mut semantic_tokens_data.fetched_servers,
-                &current_servers,
+                current_servers,
             )
             .unwrap_or_default()
         };
@@ -164,17 +195,18 @@ impl LspStore {
             None
         };
         if !rebuild_from_cache_only {
-            semantic_tokens_data
-                .fetched_servers
-                .extend(match for_server {
-                    Some(server_id) => HashSet::from_iter([server_id]),
-                    None => current_servers,
-                });
+            if let Some(server_id) = for_server {
+                semantic_tokens_data.fetched_servers.insert(server_id);
+            } else {
+                semantic_tokens_data
+                    .fetched_servers
+                    .extend(current_servers.iter().copied());
+            }
         }
         let new_tokens = if rebuild_from_cache_only {
             Task::ready(None)
         } else {
-            self.fetch_semantic_tokens_for_buffer(&buffer, for_server, cx)
+            self.fetch_semantic_tokens_for_buffer(&buffer, servers, for_server, cx)
         };
 
         let task_buffer = buffer.clone();
@@ -285,14 +317,17 @@ impl LspStore {
     pub(super) fn fetch_semantic_tokens_for_buffer(
         &mut self,
         buffer: &Entity<Buffer>,
+        servers: SemanticTokenServers,
         for_server: Option<LanguageServerId>,
         cx: &mut Context<Self>,
     ) -> Task<Option<HashMap<LanguageServerId, SemanticTokensResponse>>> {
+        if servers.all.is_empty()
+            || for_server.is_some_and(|server_id| !servers.all.contains(&server_id))
+        {
+            return Task::ready(None);
+        }
         if let Some((client, upstream_project_id)) = self.upstream_client() {
             let request = SemanticTokensFull { for_server };
-            if !self.is_capable_for_proto_request(buffer, &request, cx) {
-                return Task::ready(None);
-            }
 
             let request_timeout = ProjectSettings::get_global(cx)
                 .global_lsp_settings
@@ -341,56 +376,31 @@ impl LspStore {
                 Some(tokens)
             })
         } else {
-            let full_request = SemanticTokensFull { for_server: None };
-            let token_tasks = self
-                .language_server_ids_for_request(buffer, &full_request, cx)
+            let token_tasks = servers
+                .all
                 .into_iter()
-                .filter(|&server_id| {
-                    for_server.is_none_or(|for_server_id| for_server_id == server_id)
-                })
+                .filter(|&server_id| for_server.is_none_or(|id| id == server_id))
                 .map(|server_id| {
-                    let request_task = match self.semantic_tokens_result_id(server_id, buffer, cx) {
-                        Some(result_id) => {
-                            let delta_request = SemanticTokensDelta {
-                                previous_result_id: result_id,
-                            };
-                            if self
-                                .language_server_ids_for_request(buffer, &delta_request, cx)
-                                .contains(&server_id)
-                            {
-                                self.request_lsp(
-                                    buffer.clone(),
-                                    LanguageServerToQuery::Other(server_id),
-                                    delta_request,
-                                    cx,
-                                )
-                            } else {
-                                self.request_lsp(
-                                    buffer.clone(),
-                                    LanguageServerToQuery::Other(server_id),
-                                    SemanticTokensFull {
-                                        for_server: Some(server_id),
-                                    },
-                                    cx,
-                                )
-                            }
-                        }
-                        None => self.request_lsp(
-                            buffer.clone(),
-                            LanguageServerToQuery::Other(server_id),
-                            SemanticTokensFull {
-                                for_server: Some(server_id),
-                            },
-                            cx,
-                        ),
+                    let server = LanguageServerToQuery::Other(server_id);
+                    let full = SemanticTokensFull {
+                        for_server: Some(server_id),
+                    };
+                    let request_task = if servers.range_only.contains(&server_id) {
+                        self.request_lsp(buffer.clone(), server, SemanticTokensRange(full), cx)
+                    } else if let Some(delta) = self
+                        .semantic_tokens_result_id(server_id, buffer, cx)
+                        .map(|previous_result_id| SemanticTokensDelta { previous_result_id })
+                        && self
+                            .language_server_ids_for_request(buffer, &delta, cx)
+                            .contains(&server_id)
+                    {
+                        self.request_lsp(buffer.clone(), server, delta, cx)
+                    } else {
+                        self.request_lsp(buffer.clone(), server, full, cx)
                     };
                     async move { (server_id, request_task.await) }
                 })
                 .collect::<Vec<_>>();
-            if token_tasks.is_empty() {
-                return Task::ready(None);
-            }
-
             cx.background_spawn(async move {
                 Some(
                     join_all(token_tasks)

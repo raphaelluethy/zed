@@ -921,8 +921,15 @@ pub struct Symbol {
     pub label: CodeLabel,
     pub name: String,
     pub kind: language::SymbolKind,
-    pub range: Range<Unclipped<PointUtf16>>,
+    pub(crate) range: lsp_store::SymbolRange,
     pub container_name: Option<String>,
+}
+
+impl Symbol {
+    /// The range may be unavailable until `Project::open_buffer_for_symbol` completes.
+    pub fn range(&self) -> Option<Range<Unclipped<PointUtf16>>> {
+        self.range.get()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -6768,28 +6775,10 @@ impl Project {
 
     pub fn any_language_server_supports_semantic_tokens(
         &self,
-        buffer: &Buffer,
-        cx: &mut App,
+        buffer: &Entity<Buffer>,
+        cx: &App,
     ) -> bool {
-        let Some(language) = buffer.language().cloned() else {
-            return false;
-        };
-        let lsp_store = self.lsp_store.read(cx);
-        let relevant_language_servers = lsp_store
-            .languages
-            .lsp_adapters(&language.name())
-            .into_iter()
-            .map(|lsp_adapter| lsp_adapter.name())
-            .collect::<HashSet<_>>();
-        lsp_store
-            .language_server_statuses()
-            .filter_map(|(server_id, server_status)| {
-                relevant_language_servers
-                    .contains(&server_status.name)
-                    .then_some(server_id)
-            })
-            .filter_map(|server_id| lsp_store.lsp_server_capabilities.get(&server_id))
-            .any(|capabilities| capabilities.semantic_tokens_provider.is_some())
+        self.lsp_store.read(cx).supports_semantic_tokens(buffer, cx)
     }
 
     pub fn language_server_id_for_name(

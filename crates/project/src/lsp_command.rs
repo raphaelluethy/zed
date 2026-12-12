@@ -264,6 +264,9 @@ pub(crate) struct SemanticTokensFull {
     pub for_server: Option<LanguageServerId>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SemanticTokensRange(pub SemanticTokensFull);
+
 #[derive(Debug, Clone)]
 pub(crate) struct SemanticTokensDelta {
     pub previous_result_id: SharedString,
@@ -4713,6 +4716,17 @@ impl LspCommand for InlayHints {
     }
 }
 
+fn semantic_tokens_options(
+    capabilities: &ServerCapabilities,
+) -> Option<&lsp::SemanticTokensOptions> {
+    match capabilities.semantic_tokens_provider.as_ref()? {
+        lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(options) => Some(options),
+        lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(options) => {
+            Some(&options.semantic_tokens_options)
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl LspCommand for SemanticTokensFull {
     type Response = SemanticTokensResponse;
@@ -4724,24 +4738,14 @@ impl LspCommand for SemanticTokensFull {
     }
 
     fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
-        capabilities
-            .server_capabilities
-            .semantic_tokens_provider
-            .as_ref()
-            .is_some_and(|semantic_tokens_provider| {
-                let options = match semantic_tokens_provider {
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => opts,
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(
-                        opts,
-                    ) => &opts.semantic_tokens_options,
-                };
-
-                match options.full {
-                    Some(lsp::SemanticTokensFullOptions::Bool(is_supported)) => is_supported,
-                    Some(lsp::SemanticTokensFullOptions::Delta { .. }) => true,
-                    None => false,
-                }
-            })
+        matches!(
+            semantic_tokens_options(capabilities.server_capabilities)
+                .and_then(|options| options.full.as_ref()),
+            Some(
+                lsp::SemanticTokensFullOptions::Bool(true)
+                    | lsp::SemanticTokensFullOptions::Delta { .. }
+            )
+        )
     }
 
     fn to_lsp(
@@ -4865,6 +4869,97 @@ impl LspCommand for SemanticTokensFull {
 }
 
 #[async_trait(?Send)]
+impl LspCommand for SemanticTokensRange {
+    type Response = SemanticTokensResponse;
+    type LspRequest = lsp::SemanticTokensRangeRequest;
+    type ProtoRequest = proto::SemanticTokens;
+
+    fn display_name(&self) -> &str {
+        "Semantic tokens range"
+    }
+
+    fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
+        semantic_tokens_options(capabilities.server_capabilities)
+            .is_some_and(|options| options.range == Some(true))
+    }
+
+    fn to_lsp(
+        &self,
+        path: &Path,
+        buffer: &Buffer,
+        _: &Arc<LanguageServer>,
+        _: &App,
+    ) -> Result<lsp::SemanticTokensRangeParams> {
+        // The cache and the guest protocol both store a complete buffer per version.
+        Ok(lsp::SemanticTokensRangeParams {
+            text_document: make_text_document_identifier(path)?,
+            range: range_to_lsp(PointUtf16::zero()..buffer.max_point_utf16())?,
+            partial_result_params: Default::default(),
+            work_done_progress_params: Default::default(),
+        })
+    }
+
+    async fn response_from_lsp(
+        self,
+        message: Option<lsp::SemanticTokensRangeResult>,
+        _: Entity<LspStore>,
+        _: Entity<Buffer>,
+        _: LanguageServerId,
+        _: AsyncApp,
+    ) -> Result<SemanticTokensResponse> {
+        let data = match message {
+            Some(lsp::SemanticTokensRangeResult::Tokens(tokens)) => tokens.data,
+            Some(lsp::SemanticTokensRangeResult::Partial(tokens)) => tokens.data,
+            None => Vec::new(),
+        };
+        // A range result ID cannot serve as the base of a full/delta request.
+        Ok(SemanticTokensResponse::Full {
+            data,
+            result_id: None,
+        })
+    }
+
+    fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::SemanticTokens {
+        self.0.to_proto(project_id, buffer)
+    }
+
+    async fn from_proto(
+        message: proto::SemanticTokens,
+        store: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        cx: AsyncApp,
+    ) -> Result<Self> {
+        SemanticTokensFull::from_proto(message, store, buffer, cx)
+            .await
+            .map(Self)
+    }
+
+    fn response_to_proto(
+        response: SemanticTokensResponse,
+        store: &mut LspStore,
+        peer_id: PeerId,
+        buffer_version: &clock::Global,
+        cx: &mut App,
+    ) -> proto::SemanticTokensResponse {
+        SemanticTokensFull::response_to_proto(response, store, peer_id, buffer_version, cx)
+    }
+
+    async fn response_from_proto(
+        self,
+        message: proto::SemanticTokensResponse,
+        store: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        cx: AsyncApp,
+    ) -> Result<SemanticTokensResponse> {
+        self.0.response_from_proto(message, store, buffer, cx).await
+    }
+
+    fn buffer_id_from_proto(message: &proto::SemanticTokens) -> Result<BufferId> {
+        SemanticTokensFull::buffer_id_from_proto(message)
+    }
+}
+
+#[async_trait(?Send)]
 impl LspCommand for SemanticTokensDelta {
     type Response = SemanticTokensResponse;
     type LspRequest = lsp::SemanticTokensFullDeltaRequest;
@@ -4875,24 +4970,11 @@ impl LspCommand for SemanticTokensDelta {
     }
 
     fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
-        capabilities
-            .server_capabilities
-            .semantic_tokens_provider
-            .as_ref()
-            .is_some_and(|semantic_tokens_provider| {
-                let options = match semantic_tokens_provider {
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => opts,
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(
-                        opts,
-                    ) => &opts.semantic_tokens_options,
-                };
-
-                match options.full {
-                    Some(lsp::SemanticTokensFullOptions::Delta { delta }) => delta.unwrap_or(false),
-                    // `full: true` (instead of `full: { delta: true }`) means no support for delta.
-                    _ => false,
-                }
-            })
+        matches!(
+            semantic_tokens_options(capabilities.server_capabilities)
+                .and_then(|options| options.full.as_ref()),
+            Some(lsp::SemanticTokensFullOptions::Delta { delta: Some(true) })
+        )
     }
 
     fn to_lsp(

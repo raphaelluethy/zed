@@ -6794,7 +6794,10 @@ async fn test_project_symbols(
         "Rust",
         FakeLspAdapter {
             capabilities: lsp::ServerCapabilities {
-                workspace_symbol_provider: Some(OneOf::Left(true)),
+                workspace_symbol_provider: Some(OneOf::Right(lsp::WorkspaceSymbolOptions {
+                    work_done_progress_options: Default::default(),
+                    resolve_provider: Some(true),
+                })),
                 ..Default::default()
             },
             ..Default::default()
@@ -6879,6 +6882,46 @@ async fn test_project_symbols(
             Path::new(path!("/code/crate-2/two.rs"))
         );
     });
+
+    let uri = lsp::Uri::from_file_path(path!("/code/crate-2/two.rs")).expect("file URI");
+    let partial = lsp::WorkspaceSymbol {
+        name: "THREE".into(),
+        location: OneOf::Right(lsp::WorkspaceLocation { uri: uri.clone() }),
+        kind: lsp::SymbolKind::CONSTANT,
+        tags: None,
+        container_name: None,
+        data: Some(json!({"server": [1, "opaque"]})),
+    };
+    fake_language_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>({
+        let partial = partial.clone();
+        move |_, _| {
+            let partial = partial.clone();
+            async move { Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![partial]))) }
+        }
+    });
+    let range = lsp::Range::new(lsp::Position::new(0, 28), lsp::Position::new(0, 33));
+    fake_language_server.set_request_handler::<lsp::WorkspaceSymbolResolve, _, _>(
+        move |mut symbol, _| {
+            assert_eq!(symbol, partial);
+            symbol.location = OneOf::Left(lsp::Location::new(uri.clone(), range));
+            async move { Ok(symbol) }
+        },
+    );
+    let deferred = project_b
+        .update(cx_b, |project, cx| project.symbols("three", cx))
+        .await
+        .expect("remote symbols")
+        .pop()
+        .expect("URI-only symbol");
+    assert!(deferred.range().is_none());
+    let resolved_buffer = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer_for_symbol(&deferred, cx)
+        })
+        .await
+        .expect("open resolved symbol");
+    assert_eq!(resolved_buffer, buffer_b_2);
+    assert_eq!(deferred.range(), Some(language::range_from_lsp(range)));
 
     // Attempt to craft a symbol and violate host's privacy by opening an arbitrary file.
     let mut fake_symbol = symbols[0].clone();

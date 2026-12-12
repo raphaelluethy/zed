@@ -1066,7 +1066,12 @@ impl LspStore {
                         parse_text_document_registration(reg.register_options.as_ref())?;
                     if let Some(caps) = reg
                         .register_options
-                        .map(serde_json::from_value::<lsp::SemanticTokensRegistrationOptions>)
+                        .map(|mut options| {
+                            lsp::normalize_semantic_tokens_options(&mut options);
+                            serde_json::from_value::<lsp::SemanticTokensRegistrationOptions>(
+                                options,
+                            )
+                        })
                         .transpose()?
                     {
                         if self.register_dynamic_text_document_capability(
