@@ -109,6 +109,7 @@ const TOKEN_THRESHOLD: u64 = 250;
 pub(crate) const DRAFT_PROMPT_PERSIST_DEBOUNCE: Duration = Duration::from_millis(250);
 
 mod a2ui;
+mod code_graph;
 pub(crate) mod elicitation;
 mod message_queue;
 mod subagent_card;
@@ -10411,6 +10412,230 @@ pub(crate) mod tests {
             cx.run_until_parked();
             assert!(cx.debug_bounds(selector).is_some());
         }
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_opens_existing_files_at_the_requested_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_depth = Some(1);
+            });
+        });
+        let connection = StubAgentConnection::new();
+        let graph = json!({
+            "title": "Request flow",
+            "nodes": [
+                {"id":"start","label":"Start","file":"missing.rs"},
+                {"id":"end","label":"Dispatch","file":"src/nested/main.rs","line":100}
+            ],
+            "edges": [{"from":"start","to":"end","label":"calls"}]
+        });
+        let response =
+            format!("The entry points\n\n```zed-graph\n{graph}\n```\n\nFollow the call.");
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(response.as_str().into()),
+        )]);
+        let (conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Map the entry points", cx).await;
+        let (project, workspace) = conversation.read_with(cx, |view, _| {
+            (
+                view.project.clone(),
+                view.workspace.upgrade().expect("workspace"),
+            )
+        });
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({"src": {"nested": {"main.rs": "source\n".repeat(110)}}}),
+        )
+        .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/project"), true, cx)
+            })
+            .await
+            .expect("open project");
+        project
+            .read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+            .await;
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("code-graph").is_some());
+        assert!(cx.debug_bounds("code-graph-error").is_none());
+        let original_buffers = project.read_with(cx, |project, cx| project.opened_buffers(cx));
+        let missing = cx
+            .debug_bounds("code-graph-node-0")
+            .expect("missing file link");
+        cx.simulate_click(missing.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-error").is_some());
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.opened_buffers(cx)),
+            original_buffers
+        );
+        assert!(
+            !fs.is_file(Path::new(util::path!("/project/missing.rs")))
+                .await
+        );
+        assert_eq!(cx.opened_url(), None);
+
+        worktree.read_with(cx, |worktree, _| {
+            let path = util::rel_path::RelPath::from_unix_str("src").expect("relative path");
+            assert!(
+                worktree
+                    .entry_for_path(path)
+                    .is_some_and(|entry| entry.kind.is_unloaded())
+            );
+        });
+        let expand = cx
+            .debug_bounds("code-graph-expand")
+            .expect("open graph in tab");
+        cx.simulate_click(expand.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-expand").is_none());
+        let graph_tab = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item(cx).expect("graph tab").item_id()
+        });
+        let target = cx
+            .debug_bounds("code-graph-node-1")
+            .expect("existing file link");
+        cx.simulate_click(target.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1, "reuse the graph pane");
+            let item = workspace.active_item(cx).expect("opened item");
+            let path = item.project_path(cx).expect("project file");
+            assert_eq!(
+                project.read(cx).absolute_path(&path, cx).as_deref(),
+                Some(Path::new(util::path!("/project/src/nested/main.rs")))
+            );
+            item.downcast::<Editor>().expect("opened editor")
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor.selections.newest::<Point>(&snapshot).head(),
+                Point::new(99, 0)
+            );
+        });
+        assert!(cx.debug_bounds("code-graph").is_none());
+        cx.dispatch_action(workspace::pane::GoBack);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item(cx).expect("graph").item_id(),
+                graph_tab
+            );
+        });
+        let target = cx
+            .debug_bounds("code-graph-node-1")
+            .expect("Back restores the graph");
+        cx.simulate_click(target.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            assert_eq!(workspace.active_item_as::<Editor>(cx), Some(editor));
+        });
+        cx.dispatch_action(workspace::pane::GoBack);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_bars_refuse_symlinks_and_open_project_files(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let graph = json!({
+            "kind": "bar",
+            "unit": "lines",
+            "nodes": [
+                {"id":"link","label":"External","value":1,"file":"link.rs"},
+                {"id":"local","label":"Local","value":2,"file":"local.rs","line":2}
+            ]
+        });
+        let response = format!("```zed-graph\n{graph}\n```");
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(response.as_str().into()),
+        )]);
+        let (conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Compare file sizes", cx).await;
+        let project = conversation.read_with(cx, |view, _| view.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({"local.rs": "first\nsecond\n"}),
+        )
+        .await;
+        fs.insert_tree(util::path!("/outside"), json!({"target.rs": "external\n"}))
+            .await;
+        fs.insert_symlink(
+            util::path!("/project/link.rs"),
+            PathBuf::from(util::path!("/outside/target.rs")),
+        )
+        .await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/project"), true, cx)
+            })
+            .await
+            .expect("open project");
+        project
+            .read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+            .await;
+        cx.run_until_parked();
+
+        assert!(cx.debug_bounds("code-graph-bars").is_some());
+        let original_buffers = project.read_with(cx, |project, cx| project.opened_buffers(cx));
+        let link = cx.debug_bounds("code-graph-node-0").expect("symlink bar");
+        cx.simulate_click(link.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-error").is_some());
+        assert_eq!(
+            project.read_with(cx, |project, cx| project.opened_buffers(cx)),
+            original_buffers
+        );
+        assert_eq!(cx.opened_url(), None);
+
+        let local = cx
+            .debug_bounds("code-graph-node-1")
+            .expect("project file bar");
+        cx.simulate_click(local.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let editor = conversation.read_with(cx, |view, cx| {
+            view.workspace
+                .upgrade()
+                .expect("workspace")
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .expect("opened local file in editor")
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "first\nsecond\n");
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor.selections.newest::<Point>(&snapshot).head(),
+                Point::new(1, 0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_invalid_json_keeps_markdown_code_block(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let response = "```zed-graph\n{\n```";
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new(response.into()),
+        )]);
+        let (_conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Show a graph", cx).await;
+        assert!(cx.debug_bounds("code-graph").is_none());
+        let message = cx.debug_bounds("message-content-1-0-0").expect("message");
+        cx.simulate_mouse_move(message.center(), None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        let selector = format!("markdown_code_block_buttons_{}", response.len()).leak();
+        assert!(cx.debug_bounds(selector).is_some());
     }
 
     #[gpui::test]

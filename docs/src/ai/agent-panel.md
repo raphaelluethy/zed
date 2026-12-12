@@ -73,6 +73,58 @@ By default, queued messages get sent once the agent finishes generating. If you 
 You can edit or remove (an individual or all) queued messages.
 You can also still interrupt the agent immediately if you want by either clicking on the stop button or by clicking the "Send Now" (double-enter) on a queued message.
 
+### Interactive code graphs {#code-graphs}
+
+Use a code graph to follow a request through your project. For example, ask “Where does the checkout decide whether delivery is free?” In the Agent Panel’s **…** menu, choose **Insert Code Graph Prompt**. Review the prompt and send it. The agent needs access to the relevant project files to identify the right lines.
+
+Hover over a node to highlight its connections. Drag the background to pan, use **−** and **+** to zoom, or click the percentage to fit the graph to the available width.
+
+Choose **Open Graph in Tab** to explore the map in the editor. From a graph or Agent tab, click a linked node to switch to its file and line in the same pane. Use the **Back** arrow to return to the map with your selection and zoom intact. The default editor shortcuts are Ctrl+Alt+Minus on Linux, Alt+Left on Windows and Ctrl+Minus on macOS. If the Agent Panel is docked, it stays visible while the file opens in the editor.
+
+The agent supplies the map and line numbers. Check the surrounding code if the file has changed. Links must resolve to an existing regular file in the project. Ambiguous paths and links through symlinks are rejected.
+
+Agents can include a `zed-graph` fenced block in an ordinary Markdown reply. For example, this graph shows how a Go program chooses a delivery fee.
+
+````markdown
+```zed-graph
+{
+  "title": "Delivery pricing",
+  "nodes": [
+    {"id":"cart","label":"Calculate shipping","file":"main.go","line":7},
+    {"id":"fee","label":"Check cart total","file":"delivery.go","line":10},
+    {"id":"free","label":"Free delivery","detail":"Return $0","file":"delivery.go","line":11},
+    {"id":"standard","label":"Standard fee","detail":"Return $5","file":"delivery.go","line":13}
+  ],
+  "edges": [
+    {"from":"cart","to":"fee","label":"calls"},
+    {"from":"fee","to":"free","label":"$50 or more"},
+    {"from":"fee","to":"standard","label":"Under $50"}
+  ]
+}
+```
+````
+
+Give each node a unique `id` and a `label`. An optional `detail` adds a short description. Use project-relative paths with forward slashes and count lines from 1. Omit `file` and `line` for conceptual steps. Edges connect node IDs and can have labels.
+
+For file metrics, ask for a bar chart. Use `"kind": "bar"`, supply a nonnegative numeric `value` per node and omit the edges. The optional `unit` applies to all bars. Click a bar to open its source. The agent supplies the measurements.
+
+````markdown
+```zed-graph
+{
+  "title": "Go source size",
+  "kind": "bar",
+  "unit": "lines",
+  "nodes": [
+    {"id":"tests","label":"Delivery tests","file":"delivery_test.go","line":5,"value":26},
+    {"id":"fee","label":"Delivery rules","file":"delivery.go","line":9,"value":14},
+    {"id":"cart","label":"Checkout","file":"main.go","line":5,"value":13}
+  ]
+}
+```
+````
+
+Each graph accepts up to 64 KiB of JSON, 64 nodes and 128 edges. Incomplete or invalid graphs remain visible as source code.
+
 ### Interactive agent responses {#a2ui}
 
 An agent can reply with a native [A2UI](https://a2ui.org/concepts/messages/) form. Checkboxes and short text fields update the form locally. A button puts a JSON `action` in the empty message editor for you to review and send. It includes the event's resolved context. Leave secrets out of forms.

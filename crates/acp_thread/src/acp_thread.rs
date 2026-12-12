@@ -2646,10 +2646,7 @@ impl ContentBlock {
 
     #[cfg(test)]
     fn plain_markdown(&self) -> Option<&Entity<Markdown>> {
-        match &self.render {
-            RenderBlock::Markdown { markdown } => Some(markdown),
-            _ => None,
-        }
+        self.as_view().plain_markdown()
     }
 
     #[cfg(test)]
@@ -2969,6 +2966,13 @@ impl ContentBlock {
 }
 
 impl<'a> ContentBlockView<'a> {
+    pub fn plain_markdown(&self) -> Option<&'a Entity<Markdown>> {
+        match self.render {
+            RenderBlock::Markdown { markdown } => Some(markdown),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     fn unsupported_content(&self) -> Option<&'a acp_v2::ContentBlock> {
         match self.render {

@@ -39,6 +39,7 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
+use crate::message_editor::MessageEditor;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     normalize_terminal_custom_title, terminal_title_without_prefix,
@@ -98,12 +99,28 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    CollaboratorId, DraggedSelection, DraggedTab, MultiWorkspace, PathList, SerializedPathList,
-    ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace, WorkspaceId,
+    CollaboratorId, DraggedSelection, DraggedTab, ItemNavHistory, MultiWorkspace, PathList,
+    SerializedPathList, ToggleWorkspaceSidebar, ToggleZoom, ToolbarItemView, Workspace,
+    WorkspaceId,
     dock::{DockPosition, Panel, PanelEvent},
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
 };
+
+gpui::actions!(
+    agent,
+    [
+        /// Appends a request for an interactive code graph to the current draft.
+        InsertCodeGraphPrompt,
+    ]
+);
+
+const CODE_GRAPH_PROMPT: &str = "Include an interactive code graph in a fenced `zed-graph` block. \
+    Use a JSON object with `title`, `nodes` and `edges`. Each node needs a unique string `id`, \
+    `label`, a real project-relative `file` path and a verified one-based `line` number. \
+    Each edge links node IDs via `from` and `to`. Node `detail` and edge `label` are optional. \
+    For a bar chart, set `kind` to `bar`, give a shared `unit` and a measured nonnegative \
+    `value` for each node, and omit `edges`. Use only these fields, up to 64 nodes and 128 edges.";
 
 struct AgentAccountLabels {
     status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
@@ -1225,6 +1242,7 @@ impl BaseView {
 
 struct AgentPanelTab {
     panel: Entity<AgentPanel>,
+    nav_history: Option<ItemNavHistory>,
     focus_handle: FocusHandle,
 }
 
@@ -1245,6 +1263,16 @@ impl workspace::item::Item for AgentPanelTab {
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::ZedAssistant).color(Color::Muted))
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(history) = &mut self.nav_history {
+            history.push::<()>(None, None, cx);
+        }
     }
 
     fn show_toolbar(&self) -> bool {
@@ -1779,6 +1807,7 @@ impl AgentPanel {
             .detach();
             AgentPanelTab {
                 panel: panel.clone(),
+                nav_history: None,
                 focus_handle,
             }
         });
@@ -3863,6 +3892,34 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
+    fn editable_message_editor(&self, cx: &App) -> Option<Entity<MessageEditor>> {
+        let conversation = self.visible_conversation_view()?.read(cx);
+        let thread = conversation.active_thread()?.read(cx);
+        let editor = &thread.message_editor;
+        if thread.parent_session_id.is_some() || editor.read(cx).editor().read(cx).read_only(cx) {
+            return None;
+        }
+        Some(editor.clone())
+    }
+
+    fn insert_code_graph_prompt(
+        &mut self,
+        _: &InsertCodeGraphPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message_editor) = self.editable_message_editor(cx) else {
+            return;
+        };
+        window.focus(&message_editor.focus_handle(cx), cx);
+        message_editor.update(cx, |editor, cx| {
+            let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
+            editor.set_cursor_offset(end, window, cx);
+            let separator = if end == 0 { "" } else { "\n\n" };
+            editor.insert_text(&format!("{separator}{CODE_GRAPH_PROMPT}"), window, cx);
+        });
+    }
+
     fn expand_message_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conversation_view) = self.active_conversation_view() else {
             return;
@@ -5932,6 +5989,7 @@ impl AgentPanel {
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
+        let can_insert_code_graph_prompt = self.editable_message_editor(cx).is_some();
 
         let has_auth_methods = match &self.base_view {
             BaseView::AgentThread { conversation_view } => {
@@ -5971,10 +6029,19 @@ impl AgentPanel {
                     Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                         menu = menu.context(menu_action_context.clone());
 
-                        if has_thread_messages {
+                        if has_thread_messages || can_insert_code_graph_prompt {
                             menu = menu.header("Current Thread");
 
-                            if let Some(conversation_view) = conversation_view.as_ref() {
+                            if can_insert_code_graph_prompt {
+                                menu = menu.action(
+                                    "Insert Code Graph Prompt",
+                                    Box::new(InsertCodeGraphPrompt),
+                                );
+                            }
+
+                            if has_thread_messages
+                                && let Some(conversation_view) = conversation_view.as_ref()
+                            {
                                 if can_regenerate_thread_title {
                                     menu = menu.entry("Regenerate Thread Title", None, {
                                         let conversation_view = conversation_view.clone();
@@ -6007,9 +6074,8 @@ impl AgentPanel {
                                         }
                                     });
                                 }
-
-                                menu = menu.separator();
                             }
+                            menu = menu.separator();
                         }
 
                         if !showing_terminal {
@@ -6914,6 +6980,9 @@ impl Render for AgentPanel {
                 this.open_configuration(window, cx);
             }))
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
+            .when(self.editable_message_editor(cx).is_some(), |this| {
+                this.on_action(cx.listener(Self::insert_code_graph_prompt))
+            })
             .on_action(cx.listener(Self::manage_skills))
             .on_action(cx.listener(Self::toggle_options_menu))
             .on_action(cx.listener(Self::increase_font_size))
@@ -10459,6 +10528,57 @@ mod tests {
             assert_eq!(panel.active_terminal_id(), None);
             assert!(panel.has_terminal(terminal_id));
             assert!(!panel.should_create_terminal_for_new_entry(cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_insert_code_graph_prompt_preserves_draft_and_mentions(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        crate::test_support::open_draft_with_connection(
+            &panel,
+            StubAgentConnection::new(),
+            &mut cx,
+        );
+        let message_editor = panel.read_with(&cx, |panel, cx| {
+            panel.editable_message_editor(cx).expect("editable draft")
+        });
+        let file = MentionUri::File {
+            abs_path: util::path!("/project/file.txt").into(),
+        };
+        let draft = message_editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_message(
+                vec![
+                    "What uses ".into(),
+                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
+                        file.name(),
+                        file.to_uri().to_string(),
+                    )),
+                    "?".into(),
+                ],
+                window,
+                cx,
+            );
+            editor.set_cursor_offset(0, window, cx);
+            editor.text(cx)
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_options_menu(&ToggleOptionsMenu, window, cx);
+        });
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-Insert Code Graph Prompt")
+            .expect("graph prompt should be available before the first message");
+        cx.simulate_click(entry.center(), Modifiers::default());
+        cx.run_until_parked();
+
+        message_editor.update_in(&mut cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), format!("{draft}\n\n{CODE_GRAPH_PROMPT}"));
+            assert!(editor.mention_set().read(cx).mentions().contains(&file));
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert!(!panel.active_thread_has_messages(cx));
         });
     }
 
@@ -14568,6 +14688,40 @@ mod tests {
         });
 
         (workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_back_returns_to_agent_tab(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let graph = json!({"nodes": [{"id":"a", "label":"A", "file":"file.txt"}]});
+        let response = format!("```zed-graph\n{graph}\n```");
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(response.as_str().into()),
+        )]);
+        open_thread_with_connection(&panel, connection, &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        send_message(&panel, &mut cx);
+        let node = cx.debug_bounds("code-graph-node-0").expect("linked node");
+        cx.simulate_click(node.center(), Modifiers::default());
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 1);
+            assert!(workspace.active_item_as::<Editor>(cx).is_some());
+        });
+
+        cx.dispatch_action(workspace::pane::GoBack);
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            let tab = workspace
+                .active_item_as::<AgentPanelTab>(cx)
+                .expect("agent tab");
+            assert_eq!(tab.read(cx).panel, panel);
+        });
+        assert!(cx.debug_bounds("code-graph-node-0").is_some());
     }
 
     #[gpui::test]

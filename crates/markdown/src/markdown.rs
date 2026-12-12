@@ -69,6 +69,7 @@ pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> +
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
+type FenceRenderer = Box<dyn Fn(&str, &str, usize, &mut Window, &mut App) -> Option<AnyElement>>;
 /// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
 /// the reset button), so a scroll container can keep the diagram anchored.
 pub type MermaidZoomCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -1850,6 +1851,7 @@ pub struct MarkdownElement {
     markdown: Entity<Markdown>,
     style: MarkdownStyle,
     code_block_renderer: CodeBlockRenderer,
+    fence_renderer: Option<FenceRenderer>,
     input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
@@ -1884,6 +1886,7 @@ impl MarkdownElement {
             on_source_click: None,
             on_checkbox_toggle: None,
             on_mermaid_zoom: None,
+            fence_renderer: None,
             image_resolver: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
@@ -1915,6 +1918,16 @@ impl MarkdownElement {
 
     pub fn code_block_renderer(mut self, variant: CodeBlockRenderer) -> Self {
         self.code_block_renderer = variant;
+        self
+    }
+
+    /// Render a closed fence from its language, contents and source offset.
+    /// Returning `None` keeps the normal code block and its copy and wrap controls.
+    pub fn render_fence(
+        mut self,
+        render: impl Fn(&str, &str, usize, &mut Window, &mut App) -> Option<AnyElement> + 'static,
+    ) -> Self {
+        self.fence_renderer = Some(Box::new(render));
         self
     }
 
@@ -2768,7 +2781,7 @@ impl Element for MarkdownElement {
         let mut current_img_block_range: Option<Range<usize>> = None;
         let mut link_destination = None;
         let mut handled_html_block = false;
-        let mut rendered_mermaid_block = false;
+        let mut rendered_code_block = false;
         let mut rendered_metadata_block = false;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
             let event_index = MarkdownEventIndex(index);
@@ -2787,9 +2800,9 @@ impl Element for MarkdownElement {
                 }
             }
 
-            if rendered_mermaid_block {
+            if rendered_code_block {
                 if matches!(event, MarkdownEvent::End(MarkdownTagEnd::CodeBlock)) {
-                    rendered_mermaid_block = false;
+                    rendered_code_block = false;
                 }
                 continue;
             }
@@ -2885,7 +2898,20 @@ impl Element for MarkdownElement {
                                 markdown_end,
                             );
                         }
-                        MarkdownTag::CodeBlock { kind, .. } => {
+                        MarkdownTag::CodeBlock { kind, metadata } => {
+                            if let Some(render) = &self.fence_renderer
+                                && metadata.is_fenced_closed
+                                && let CodeBlockKind::FencedLang(language) = kind
+                                && let Some(contents) =
+                                    parsed_markdown.source().get(metadata.content_range.clone())
+                                && let Some(element) =
+                                    render(language, contents, range.start, window, cx)
+                            {
+                                builder
+                                    .push_sourced_element(metadata.content_range.clone(), element);
+                                rendered_code_block = true;
+                                continue;
+                            }
                             if render_mermaid_diagrams
                                 && let Some(mermaid_diagram) =
                                     parsed_markdown.mermaid_diagrams.get(&range.start)
@@ -2920,7 +2946,7 @@ impl Element for MarkdownElement {
                                         cx,
                                     ),
                                 );
-                                rendered_mermaid_block = true;
+                                rendered_code_block = true;
                                 continue;
                             }
 

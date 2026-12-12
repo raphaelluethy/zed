@@ -12,6 +12,14 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 [Agent tabs and A2UI forms with a scripted agent (31s, MP4)](./.github/assets/agent-tabs-and-forms.mp4?raw=1)
 
+### Interactive code graphs
+
+Ask the agent to map the dependencies behind a feature. Choose **Insert Code Graph Prompt** from the Agent Panel’s **…** menu, review the prompt and send it. Hover over a step to highlight its connections.
+
+Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also ask for a bar chart and click a bar to inspect the file behind a measurement.
+
+[Watch the agent reply pipeline walkthrough with a scripted agent (30s, MP4)](./.github/assets/interactive-code-graphs.mp4?raw=1) · [Try the graph and bar chart examples](./docs/src/ai/agent-panel.md#interactive-code-graphs-code-graphs)
+
 ### Agent tabs and interactive forms
 
 Choose **Open Agent Panel in Tab** from the Agent Panel’s **…** menu to move the current thread into an editor tab. Drag the tab to another pane or close it to return to the dock. Your draft and any running turn stay with the thread.

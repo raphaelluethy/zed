@@ -780,6 +780,7 @@ pub struct ThreadView {
     pub new_server_version_available: Option<SharedString>,
     pub resumed_without_history: bool,
     pub(super) a2ui: std::cell::OnceCell<Box<a2ui::Transcript>>,
+    pub(super) last_code_graph: Option<Entity<code_graph::CodeGraph>>,
     elicitation_form_states: HashMap<ElicitationEntryId, ElicitationFormState>,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
@@ -1330,6 +1331,7 @@ impl ThreadView {
             is_loading_contents: false,
             new_server_version_available: None,
             a2ui: Default::default(),
+            last_code_graph: None,
             elicitation_form_states: HashMap::default(),
             _cancel_task: None,
             _save_task: None,
@@ -8972,7 +8974,7 @@ impl ThreadView {
         entry_ix: usize,
         chunk_ix: usize,
         content: &acp_thread::MessageContent,
-        allow_a2ui: bool,
+        allow_agent_ui: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -8987,8 +8989,20 @@ impl ThreadView {
                             entry_ix, block_ix, block, None, false, window, cx,
                         )
                     };
-                    let content = if allow_a2ui && a2ui::payload(block, cx).is_some() {
+                    let content = if allow_agent_ui && a2ui::payload(block, cx).is_some() {
                         self.render_a2ui((entry_ix, chunk_ix, block_ix), block, default_content, cx)
+                    } else if allow_agent_ui && let Some(markdown) = block.plain_markdown() {
+                        let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+                        let thread = cx.weak_entity();
+                        let message = markdown.entity_id();
+                        self.render_markdown(markdown.clone(), style, cx)
+                            .render_fence(move |language, source, offset, window, cx| {
+                                if language != "zed-graph" {
+                                    return None;
+                                }
+                                code_graph::render(source, message, offset, &thread, window, cx)
+                            })
+                            .into_any()
                     } else {
                         default_content()
                     };
