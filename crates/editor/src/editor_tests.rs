@@ -11971,6 +11971,8 @@ async fn test_copy_symbol_id(cx: &mut TestAppContext) {
         cx,
     )
     .await;
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     cx.set_state("fn aˇ() {}\n/*😀*/ fn fˇoo() {}");
     cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|uri, params, _| async move {
         let position = params.text_document_position_params;
@@ -11991,24 +11993,14 @@ async fn test_copy_symbol_id(cx: &mut TestAppContext) {
         ]))
     });
     cx.dispatch_action(CopySymbolId);
-    let expected = Some("rust:crate::foo\nother:crate::foo".to_string());
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
-        expected
-    );
-
-    let mut requests =
-        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, _| async { Ok(None) });
-    cx.dispatch_action(CopySymbolId);
-    assert_eq!(requests.next().now_or_never(), Some(Some(())));
-    assert_eq!(
-        cx.read_from_clipboard().and_then(|item| item.text()),
-        expected
+        Some("rust:crate::foo\nother:crate::foo".into()),
     );
 }
 
 #[gpui::test]
-async fn test_copy_symbol_id_ignores_stale_reply(cx: &mut TestAppContext) {
+async fn test_copy_symbol_id_ignores_stale_replies(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
         lsp::ServerCapabilities {
@@ -12018,13 +12010,18 @@ async fn test_copy_symbol_id_ignores_stale_reply(cx: &mut TestAppContext) {
         cx,
     )
     .await;
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     cx.set_state("fn fˇoo() {}");
     cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+    let delay = Duration::from_millis(10);
+    let finish_request = |cx: &mut EditorLspTestContext| {
+        cx.executor().advance_clock(delay);
+        cx.run_until_parked();
+    };
     let mut requests =
-        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, cx| async move {
-            cx.background_executor()
-                .timer(Duration::from_millis(10))
-                .await;
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(move |_, _, cx| async move {
+            cx.background_executor().timer(delay).await;
             Ok(Some(vec![lsp::Moniker {
                 scheme: "rust".into(),
                 identifier: "crate::foo".into(),
@@ -12034,13 +12031,45 @@ async fn test_copy_symbol_id_ignores_stale_reply(cx: &mut TestAppContext) {
         });
     cx.dispatch_action(CopySymbolId);
     cx.set_selections_state("fn fooˇ() {}");
-    cx.executor().advance_clock(Duration::from_millis(10));
-    cx.run_until_parked();
+    finish_request(&mut cx);
     assert_eq!(requests.next().now_or_never(), Some(Some(())));
     assert_eq!(
         cx.read_from_clipboard().and_then(|item| item.text()),
         Some("keep".into()),
     );
+
+    cx.dispatch_action(CopySymbolId);
+    cx.dispatch_action(Copy);
+    let copied_line = cx.read_from_clipboard();
+    finish_request(&mut cx);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(cx.read_from_clipboard(), copied_line);
+
+    cx.dispatch_action(CopySymbolId);
+    cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, _| async { Ok(None) });
+    cx.dispatch_action(CopySymbolId);
+    finish_request(&mut cx);
+    cx.update_workspace(|workspace, _, _| {
+        assert!(workspace.has_notification(&NotificationId::unique::<CopySymbolId>()));
+    });
+    assert_eq!(cx.read_from_clipboard(), copied_line);
+
+    let notifications = cx.update_workspace(|workspace, _, _| workspace.notification_ids());
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(move |_, _, cx| async move {
+            cx.background_executor().timer(delay).await;
+            anyhow::bail!("Document changed")
+        });
+    cx.dispatch_action(CopySymbolId);
+    cx.update_buffer(|buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, "\n")], None, cx);
+    });
+    finish_request(&mut cx);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    cx.update_workspace(|workspace, _, _| {
+        assert_eq!(workspace.notification_ids(), notifications);
+    });
 }
 
 #[gpui::test]
