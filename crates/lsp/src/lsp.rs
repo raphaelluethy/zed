@@ -124,6 +124,7 @@ pub struct LanguageServer {
     process_name: Arc<str>,
     binary: LanguageServerBinary,
     capabilities: RwLock<ServerCapabilities>,
+    supports_type_hierarchy: bool,
     /// Configuration sent to the server, stored for display in the language server logs
     /// buffer. This is represented as the message sent to the LSP in order to avoid cloning it (can
     /// be large in cases like sending schemas to the json server).
@@ -141,6 +142,74 @@ pub struct LanguageServer {
     server: Arc<Mutex<Option<Child>>>,
     workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
     root_uri: Uri,
+}
+
+enum InitializeWithTypeHierarchy {}
+
+impl request::Request for InitializeWithTypeHierarchy {
+    type Params = InitializeParams;
+    type Result = InitializeWithTypeHierarchyResult;
+    const METHOD: &'static str = <request::Initialize as request::Request>::METHOD;
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeWithTypeHierarchyResult {
+    capabilities: InitializeCapabilities,
+    server_info: Option<ServerInfo>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InitializeCapabilities {
+    #[serde(flatten)]
+    capabilities: ServerCapabilities,
+    // The pinned lsp-types lacks typeHierarchyProvider in ServerCapabilities.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    type_hierarchy_provider: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TypeHierarchyDirection {
+    Supertypes,
+    Subtypes,
+}
+
+// The pinned TypeHierarchyItem expects a single tag instead of an array.
+// Keep prepared items opaque so even server-specific fields survive the round trip.
+enum PrepareTypeHierarchy {}
+
+impl request::Request for PrepareTypeHierarchy {
+    type Params = TypeHierarchyPrepareParams;
+    type Result = Option<Vec<Box<RawValue>>>;
+    const METHOD: &'static str = <TypeHierarchyPrepare as request::Request>::METHOD;
+}
+
+#[derive(Serialize, Deserialize)]
+struct TypeHierarchyLookupParams {
+    item: Box<RawValue>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TypeHierarchyTarget {
+    uri: Uri,
+    selection_range: Range,
+}
+
+enum GetSupertypes {}
+enum GetSubtypes {}
+
+impl request::Request for GetSupertypes {
+    type Params = TypeHierarchyLookupParams;
+    type Result = Option<Vec<TypeHierarchyTarget>>;
+    const METHOD: &'static str = <TypeHierarchySupertypes as request::Request>::METHOD;
+}
+
+impl request::Request for GetSubtypes {
+    type Params = TypeHierarchyLookupParams;
+    type Result = Option<Vec<TypeHierarchyTarget>>;
+    const METHOD: &'static str = <TypeHierarchySubtypes as request::Request>::METHOD;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -709,6 +778,7 @@ impl LanguageServer {
                 .unwrap_or_default(),
             binary,
             capabilities: Default::default(),
+            supports_type_hierarchy: false,
             configuration,
             code_action_kinds,
             next_id: Default::default(),
@@ -1179,7 +1249,7 @@ impl LanguageServer {
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
             let response = self
-                .request::<request::Initialize>(params, timeout)
+                .request::<InitializeWithTypeHierarchy>(params, timeout)
                 .await
                 .into_response()
                 .with_context(|| {
@@ -1193,7 +1263,11 @@ impl LanguageServer {
                 self.version = info.version.map(SharedString::from);
                 self.process_name = info.name.into();
             }
-            self.capabilities = RwLock::new(response.capabilities);
+            self.supports_type_hierarchy = matches!(
+                response.capabilities.type_hierarchy_provider,
+                Some(Value::Bool(true) | Value::Object(_)),
+            );
+            self.capabilities = RwLock::new(response.capabilities.capabilities);
             self.configuration = configuration;
 
             self.notify::<notification::Initialized>(InitializedParams {})?;
@@ -1472,6 +1546,61 @@ impl LanguageServer {
     /// Get the reported capabilities of the running language server.
     pub fn capabilities(&self) -> ServerCapabilities {
         self.capabilities.read().clone()
+    }
+
+    pub fn supports_type_hierarchy(&self) -> bool {
+        self.supports_type_hierarchy
+    }
+
+    pub async fn type_hierarchy_locations(
+        &self,
+        at: TextDocumentPositionParams,
+        direction: TypeHierarchyDirection,
+        timeout: Duration,
+    ) -> Vec<Result<Location>> {
+        let items = match self
+            .request::<PrepareTypeHierarchy>(
+                TypeHierarchyPrepareParams {
+                    text_document_position_params: at,
+                    work_done_progress_params: WorkDoneProgressParams::default(),
+                },
+                timeout,
+            )
+            .await
+            .into_response()
+        {
+            Ok(Some(items)) => items,
+            Ok(None) => return Vec::new(),
+            Err(error) => return vec![Err(error)],
+        };
+
+        let responses = future::join_all(items.into_iter().map(|item| async move {
+            let params = TypeHierarchyLookupParams { item };
+            match direction {
+                TypeHierarchyDirection::Supertypes => {
+                    self.request::<GetSupertypes>(params, timeout).await
+                }
+                TypeHierarchyDirection::Subtypes => {
+                    self.request::<GetSubtypes>(params, timeout).await
+                }
+            }
+            .into_response()
+        }))
+        .await;
+
+        let mut locations = Vec::new();
+        for response in responses {
+            match response {
+                Ok(targets) => locations.extend(targets.into_iter().flatten().map(|target| {
+                    Ok(Location {
+                        uri: target.uri,
+                        range: target.selection_range,
+                    })
+                })),
+                Err(error) => locations.push(Err(error)),
+            }
+        }
+        locations
     }
 
     /// Update the capabilities of the running language server.

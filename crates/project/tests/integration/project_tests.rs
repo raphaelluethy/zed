@@ -12210,6 +12210,140 @@ async fn test_lsp_rename_notifications(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_type_hierarchy_returns_prepared_items_to_their_server(cx: &mut TestAppContext) {
+    use lsp::{TypeHierarchyDirection, request};
+    use serde_json::Value;
+
+    struct JsonRequest<R>(std::marker::PhantomData<R>);
+    impl<R: request::Request> request::Request for JsonRequest<R> {
+        type Params = Value;
+        type Result = Value;
+        const METHOD: &'static str = R::METHOD;
+    }
+
+    fn item(server: &str, name: &str, row: u32) -> Value {
+        json!({
+            "name": name,
+            "kind": 11,
+            "uri": uri!("file:///dir/types.rs"),
+            "range": lsp::Range::new(lsp::Position::new(row, 0), lsp::Position::new(row, 10)),
+            "selectionRange": lsp::Range::new(lsp::Position::new(row, 6), lsp::Position::new(row, 7)),
+            "tags": [1],
+            "data": {"symbol": [server, 42]}
+        })
+    }
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({"types.rs": "trait C {}\ntrait A {}\ntrait B {}\ntrait D {}\ntrait E {}"}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let targets = [("first", 1, "A", "D"), ("second", 2, "B", "E")];
+    let servers = targets.map(|(name, _, _, _)| {
+        languages.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                name,
+                initializer: Some(Box::new(move |server| {
+                    server.set_request_handler::<JsonRequest<request::Initialize>, _, _>(
+                        move |params, _| async move {
+                            let document = &params["capabilities"]["textDocument"];
+                            assert_eq!(document["typeHierarchy"]["dynamicRegistration"], false);
+                            let provider = if name == "first" {
+                                json!(true)
+                            } else {
+                                json!({})
+                            };
+                            Ok(json!({"capabilities": {"typeHierarchyProvider": provider}}))
+                        },
+                    );
+                })),
+                ..Default::default()
+            },
+        )
+    });
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/dir/types.rs"), cx)
+        })
+        .await
+        .expect("open types");
+    let mut fake_servers = Vec::new();
+    for (mut receiver, (name, row, parent, child)) in servers.into_iter().zip(targets) {
+        let server = receiver.next().await.expect("start language server");
+        server.set_request_handler::<JsonRequest<request::TypeHierarchyPrepare>, _, _>(
+            move |params, _| async move {
+                assert_eq!(params["position"], json!({"line": 0, "character": 6}));
+                Ok(json!([item(name, "C", 0)]))
+            },
+        );
+        server.set_request_handler::<JsonRequest<request::TypeHierarchySupertypes>, _, _>(
+            move |params, _| async move {
+                assert_eq!(params["item"], item(name, "C", 0));
+                Ok(json!([item(name, parent, row)]))
+            },
+        );
+        server.set_request_handler::<JsonRequest<request::TypeHierarchySubtypes>, _, _>(
+            move |params, _| async move {
+                assert_eq!(params["item"], item(name, "C", 0));
+                Ok(json!([item(name, child, row + 2)]))
+            },
+        );
+        fake_servers.push(server);
+    }
+    cx.executor().run_until_parked();
+
+    for (direction, expected) in [
+        (TypeHierarchyDirection::Supertypes, ["A", "B"]),
+        (TypeHierarchyDirection::Subtypes, ["D", "E"]),
+    ] {
+        let links = project
+            .update(cx, |project, cx| {
+                project.type_hierarchy_locations(&buffer, 6, direction, cx)
+            })
+            .await
+            .expect("query type hierarchy")
+            .expect("type hierarchy supported");
+        let mut names = links
+            .into_iter()
+            .map(|link| {
+                link.target.buffer.read_with(cx, |buffer, _| {
+                    buffer.text_for_range(link.target.range).collect::<String>()
+                })
+            })
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, expected);
+    }
+
+    for server in &fake_servers {
+        server.set_request_handler::<JsonRequest<request::TypeHierarchyPrepare>, _, _>(
+            |_, _| async { Ok(json!([item("failed", "C", 0), item("cancelled", "C", 0)])) },
+        );
+        server.set_request_handler::<JsonRequest<request::TypeHierarchySupertypes>, _, _>(
+            |params, _| async move {
+                if params["item"] == item("failed", "C", 0) {
+                    anyhow::bail!("could not resolve parent");
+                }
+                Err(lsp::ResponseError::server_cancelled().into())
+            },
+        );
+    }
+    let error = project
+        .update(cx, |project, cx| {
+            project.type_hierarchy_locations(&buffer, 6, TypeHierarchyDirection::Supertypes, cx)
+        })
+        .await
+        .expect_err("a cancelled follow-up must not hide a failed lookup");
+    assert_eq!(error.root_cause().to_string(), "could not resolve parent");
+}
+
+#[gpui::test]
 async fn test_dynamic_call_hierarchy_followups_use_prepared_server(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

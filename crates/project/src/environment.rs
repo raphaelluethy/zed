@@ -66,6 +66,10 @@ impl ProjectEnvironment {
         }
     }
 
+    pub(crate) fn is_remote_project(&self) -> bool {
+        self.is_remote_project
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn inherited_cli_environment(&self) -> Option<&HashMap<String, String>> {
         self.cli_environment.as_ref()

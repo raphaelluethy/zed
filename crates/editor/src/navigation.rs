@@ -1108,6 +1108,24 @@ impl Editor {
         self.go_to_definition_of_kind(GotoDefinitionKind::Type, false, window, cx)
     }
 
+    pub fn go_to_subtype(
+        &mut self,
+        _: &GoToSubtype,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Navigated>> {
+        self.go_to_definition_of_kind(GotoDefinitionKind::Subtype, false, window, cx)
+    }
+
+    pub fn go_to_supertype(
+        &mut self,
+        _: &GoToSupertype,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Navigated>> {
+        self.go_to_definition_of_kind(GotoDefinitionKind::Supertype, false, window, cx)
+    }
+
     pub fn go_to_definition_split(
         &mut self,
         _: &GoToDefinitionSplit,
@@ -1781,9 +1799,17 @@ impl Editor {
                     Some(GotoDefinitionKind::Symbol) | None => "Definitions",
                     Some(GotoDefinitionKind::Declaration) => "Declarations",
                     Some(GotoDefinitionKind::Type) => "Types",
+                    Some(GotoDefinitionKind::Subtype) => "Subtypes",
+                    Some(GotoDefinitionKind::Supertype) => "Supertypes",
                 };
                 let title = editor
                     .update_in(cx, |_, _, cx| {
+                        if matches!(
+                            kind,
+                            Some(GotoDefinitionKind::Subtype | GotoDefinitionKind::Supertype)
+                        ) {
+                            return tab_kind.to_owned();
+                        }
                         let target = locations
                             .iter()
                             .flat_map(|(k, v)| iter::repeat(k.clone()).zip(v))

@@ -1660,6 +1660,8 @@ pub enum GotoDefinitionKind {
     Declaration,
     Type,
     Implementation,
+    Subtype,
+    Supertype,
 }
 
 pub enum FormatTarget {
@@ -11410,6 +11412,13 @@ impl Editor {
         self.enable_lsp_data && self.mode().is_full()
     }
 
+    pub fn type_hierarchy_enabled(&self, cx: &App) -> bool {
+        self.lsp_data_enabled()
+            && self
+                .project()
+                .is_some_and(|project| project.read(cx).is_local())
+    }
+
     fn update_lsp_data(
         &mut self,
         for_buffer: Option<BufferId>,
@@ -12103,6 +12112,18 @@ impl SemanticsProvider for WeakEntity<Project> {
             GotoDefinitionKind::Declaration => project.declarations(buffer, position, cx),
             GotoDefinitionKind::Type => project.type_definitions(buffer, position, cx),
             GotoDefinitionKind::Implementation => project.implementations(buffer, position, cx),
+            GotoDefinitionKind::Subtype => project.type_hierarchy_locations(
+                buffer,
+                position,
+                lsp::TypeHierarchyDirection::Subtypes,
+                cx,
+            ),
+            GotoDefinitionKind::Supertype => project.type_hierarchy_locations(
+                buffer,
+                position,
+                lsp::TypeHierarchyDirection::Supertypes,
+                cx,
+            ),
         })
         .ok()
     }

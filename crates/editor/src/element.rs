@@ -571,6 +571,16 @@ impl EditorElement {
                 .go_to_type_definition_split(action, window, cx)
                 .detach_and_log_err(cx);
         });
+        if editor.read(cx).type_hierarchy_enabled(cx) {
+            register_action(editor, window, |editor, action, window, cx| {
+                let task = editor.go_to_subtype(action, window, cx);
+                editor.detach_and_notify_err(task, window, cx);
+            });
+            register_action(editor, window, |editor, action, window, cx| {
+                let task = editor.go_to_supertype(action, window, cx);
+                editor.detach_and_notify_err(task, window, cx);
+            });
+        }
         register_action(editor, window, Editor::open_url);
         register_action(editor, window, Editor::open_selected_filename);
         register_action(editor, window, Editor::fold);

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use collections::HashMap;
 use editor::actions::{
-    FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToTypeDefinition,
+    FindAllReferences, GoToDeclaration, GoToDefinition, GoToImplementation, GoToSubtype,
+    GoToSupertype, GoToTypeDefinition,
 };
 use editor::hover_links::{HoverLink, OpenDefinitionLocations};
 use editor::{Editor, EditorSettings, GotoDefinitionKind, OpenResultsIn};
@@ -42,7 +43,7 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
         return;
     }
     editor
-        .register_action_renderer(|editor, window, _| {
+        .register_action_renderer(|editor, window, cx| {
             if editor.lsp_data_enabled() {
                 window.on_action(
                     TypeId::of::<OpenDefinitionLocations>(),
@@ -50,6 +51,42 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
                         if phase == DispatchPhase::Bubble {
                             handle_definition_locations(
                                 action.downcast_ref().expect("definition action"),
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                );
+            }
+            if editor.type_hierarchy_enabled(cx) {
+                let handle = cx.weak_entity();
+                window.on_action(
+                    TypeId::of::<GoToSubtype>(),
+                    move |action, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && let Some(action) = action.downcast_ref::<GoToSubtype>()
+                        {
+                            handle_nav_action(
+                                action.open_results_in,
+                                LspPickerKind::Subtype,
+                                &handle,
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                );
+                let handle = cx.weak_entity();
+                window.on_action(
+                    TypeId::of::<GoToSupertype>(),
+                    move |action, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && let Some(action) = action.downcast_ref::<GoToSupertype>()
+                        {
+                            handle_nav_action(
+                                action.open_results_in,
+                                LspPickerKind::Supertype,
+                                &handle,
                                 window,
                                 cx,
                             );
@@ -190,6 +227,8 @@ fn handle_definition_locations(
         GotoDefinitionKind::Type => LspPickerKind::TypeDefinition,
         GotoDefinitionKind::Declaration => LspPickerKind::Declaration,
         GotoDefinitionKind::Implementation => LspPickerKind::Implementation,
+        GotoDefinitionKind::Subtype => LspPickerKind::Subtype,
+        GotoDefinitionKind::Supertype => LspPickerKind::Supertype,
     };
     workspace.update(cx, |workspace, cx| {
         let project = workspace.project().clone();
@@ -275,6 +314,8 @@ pub enum LspPickerKind {
     Declaration,
     Implementation,
     TypeDefinition,
+    Subtype,
+    Supertype,
 }
 
 impl LspPickerKind {
@@ -285,6 +326,8 @@ impl LspPickerKind {
             LspPickerKind::Declaration => "Filter declarations…",
             LspPickerKind::Implementation => "Filter implementations…",
             LspPickerKind::TypeDefinition => "Filter type definitions…",
+            LspPickerKind::Subtype => "Filter subtypes…",
+            LspPickerKind::Supertype => "Filter supertypes…",
         }
     }
 
@@ -297,6 +340,8 @@ impl LspPickerKind {
             LspPickerKind::Declaration => "No declarations found",
             LspPickerKind::Implementation => "No implementations found",
             LspPickerKind::TypeDefinition => "No type definitions found",
+            LspPickerKind::Subtype => "No subtypes found",
+            LspPickerKind::Supertype => "No supertypes found",
         }
     }
 
@@ -321,6 +366,12 @@ impl LspPickerKind {
             }
             LspPickerKind::TypeDefinition => {
                 editor.definition_locations_of_kind(GotoDefinitionKind::Type, cx)
+            }
+            LspPickerKind::Subtype => {
+                editor.definition_locations_of_kind(GotoDefinitionKind::Subtype, cx)
+            }
+            LspPickerKind::Supertype => {
+                editor.definition_locations_of_kind(GotoDefinitionKind::Supertype, cx)
             }
         }
     }

@@ -101,8 +101,8 @@ use lsp::{
     FileOperationRegistrationOptions, FileRename, FileSystemWatcher, LanguageServer,
     LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerId, LanguageServerName,
     LanguageServerSelector, LspRequestFuture, MessageActionItem, MessageType, OneOf,
-    RenameFilesParams, TextEdit, Uri, WillRenameFiles, WorkDoneProgressCancelParams,
-    notification::DidRenameFiles,
+    RenameFilesParams, TextEdit, TypeHierarchyDirection, Uri, WillRenameFiles,
+    WorkDoneProgressCancelParams, notification::DidRenameFiles,
 };
 use node_runtime::read_package_installed_version;
 use parking_lot::Mutex;
@@ -620,6 +620,7 @@ impl LocalLspStore {
             let adapter = adapter.clone();
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
+            let is_remote_project = self.environment.read(cx).is_remote_project();
             let pull_diagnostics = ProjectSettings::get_global(cx)
                 .diagnostics
                 .lsp_pull_diagnostics
@@ -667,6 +668,13 @@ impl LocalLspStore {
                             cx,
                         );
                         params.initialization_options = initialization_options;
+                        if !is_remote_project
+                            && let Some(document) = &mut params.capabilities.text_document
+                        {
+                            document.type_hierarchy = Some(lsp::TypeHierarchyClientCapabilities {
+                                dynamic_registration: Some(false),
+                            });
+                        }
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
 
@@ -8059,6 +8067,106 @@ impl LspStore {
                 ))
             })
         }
+    }
+
+    pub(super) fn type_hierarchy_locations(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        direction: TypeHierarchyDirection,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<LocationLink>>>> {
+        let Some(local) = self.as_local() else {
+            return Task::ready(Ok(None));
+        };
+        let Some(file) = File::from_dyn(buffer.read(cx).file()).and_then(File::as_local) else {
+            return Task::ready(Ok(None));
+        };
+        let at = match make_lsp_text_document_position(&file.abs_path(cx), position) {
+            Ok(at) => at,
+            Err(error) => return Task::ready(Err(error)),
+        };
+        let Some(open_servers) = local
+            .buffers_opened_in_servers
+            .get(&buffer.read(cx).remote_id())
+        else {
+            return Task::ready(Ok(None));
+        };
+        let scope = buffer.read(cx).snapshot().language_scope_at(position);
+        let servers = buffer.update(cx, |buffer, cx| {
+            local
+                .language_servers_for_buffer(buffer, cx)
+                .filter(|(adapter, server)| {
+                    server.supports_type_hierarchy()
+                        && open_servers.contains(&server.server_id())
+                        && scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.language_allowed(&adapter.name))
+                })
+                .map(|(_, server)| server.clone())
+                .collect::<Vec<_>>()
+        });
+        if servers.is_empty() {
+            return Task::ready(Ok(None));
+        }
+
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        let buffer = buffer.clone();
+        cx.spawn(async move |store, cx| {
+            let responses = join_all(
+                servers
+                    .iter()
+                    .map(|server| server.type_hierarchy_locations(at.clone(), direction, timeout)),
+            )
+            .await;
+            let store = store.upgrade().context("LSP store was released")?;
+            let mut links = Vec::new();
+            let mut first_error = None;
+            for (server, locations) in servers.into_iter().zip(responses) {
+                for location in locations {
+                    let result = match location {
+                        Ok(location) => {
+                            location_links_from_lsp(
+                                Some(lsp::GotoDefinitionResponse::Scalar(location)),
+                                store.clone(),
+                                buffer.clone(),
+                                server.server_id(),
+                                cx.clone(),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(target_links) => links.extend(target_links),
+                        Err(error)
+                            if !should_log_lsp_response_error(&error)
+                                || !should_log_lsp_request_failure(&format!("{error:#}")) => {}
+                        Err(error) => {
+                            let error = error.context(format!(
+                                "Type hierarchy lookup via {} failed",
+                                server.name()
+                            ));
+                            log::warn!("{error:#}");
+                            first_error.get_or_insert(error);
+                        }
+                    }
+                }
+            }
+            if links.is_empty()
+                && let Some(error) = first_error
+            {
+                return Err(error);
+            }
+            Ok(Some(
+                links
+                    .into_iter()
+                    .unique_by(|link| link.target.clone())
+                    .collect(),
+            ))
+        })
     }
 
     pub fn prepare_call_hierarchy(
