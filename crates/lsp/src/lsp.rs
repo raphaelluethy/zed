@@ -125,6 +125,9 @@ pub struct LanguageServer {
     binary: LanguageServerBinary,
     capabilities: RwLock<ServerCapabilities>,
     supports_type_hierarchy: bool,
+    text_document_content: Option<TextDocumentContentOptions>,
+    notebook_sync_enabled: bool,
+    notebook_document_sync: Option<Value>,
     /// Configuration sent to the server, stored for display in the language server logs
     /// buffer. This is represented as the message sent to the LSP in order to avoid cloning it (can
     /// be large in cases like sending schemas to the json server).
@@ -147,7 +150,7 @@ pub struct LanguageServer {
 enum InitializeWithTypeHierarchy {}
 
 impl request::Request for InitializeWithTypeHierarchy {
-    type Params = InitializeParams;
+    type Params = Value;
     type Result = InitializeWithTypeHierarchyResult;
     const METHOD: &'static str = <request::Initialize as request::Request>::METHOD;
 }
@@ -155,18 +158,42 @@ impl request::Request for InitializeWithTypeHierarchy {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InitializeWithTypeHierarchyResult {
-    capabilities: InitializeCapabilities,
+    capabilities: Value,
     server_info: Option<ServerInfo>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct TextDocumentContentOptions {
+    schemes: Vec<String>,
+}
+
+impl TextDocumentContentOptions {
+    pub fn matches(&self, uri: &Uri) -> bool {
+        self.schemes
+            .iter()
+            .any(|scheme| scheme.eq_ignore_ascii_case(uri.scheme()))
+    }
+}
+
+pub enum TextDocumentContent {}
+
+impl request::Request for TextDocumentContent {
+    type Params = TextDocumentIdentifier;
+    type Result = TextDocumentContentResult;
+    const METHOD: &'static str = "workspace/textDocumentContent";
+}
+
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct InitializeCapabilities {
-    #[serde(flatten)]
-    capabilities: ServerCapabilities,
-    // The pinned lsp-types lacks typeHierarchyProvider in ServerCapabilities.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    type_hierarchy_provider: Option<Value>,
+pub struct TextDocumentContentResult {
+    pub text: String,
+}
+
+pub enum TextDocumentContentRefresh {}
+
+impl request::Request for TextDocumentContentRefresh {
+    type Params = TextDocumentIdentifier;
+    type Result = ();
+    const METHOD: &'static str = "workspace/textDocumentContent/refresh";
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -777,6 +804,9 @@ impl LanguageServer {
             binary,
             capabilities: Default::default(),
             supports_type_hierarchy: false,
+            text_document_content: None,
+            notebook_sync_enabled: false,
+            notebook_document_sync: None,
             configuration,
             code_action_kinds,
             next_id: Default::default(),
@@ -1236,6 +1266,42 @@ impl LanguageServer {
         }
     }
 
+    fn extend_document_capabilities(&self, params: &mut Value) {
+        let handlers = self.notification_handlers.lock();
+        if handlers.contains_key(TextDocumentContentRefresh::METHOD)
+            && let Some(workspace) = params
+                .pointer_mut("/capabilities/workspace")
+                .and_then(Value::as_object_mut)
+        {
+            let dynamic = handlers.contains_key(RegisterCapability::METHOD)
+                && handlers.contains_key(UnregisterCapability::METHOD);
+            workspace.insert(
+                "textDocumentContent".into(),
+                json!({"dynamicRegistration": dynamic}),
+            );
+        }
+        if self.notebook_sync_enabled {
+            params["capabilities"]["notebookDocument"] = json!({
+                "synchronization": {"dynamicRegistration": false, "executionSummarySupport": false}
+            });
+        }
+    }
+
+    fn read_document_capabilities(&mut self, capabilities: &Value) {
+        self.text_document_content = capabilities
+            .pointer("/workspace/textDocumentContent")
+            .and_then(|options| serde_json::from_value(options.clone()).ok());
+        if self.notebook_sync_enabled {
+            self.notebook_document_sync = capabilities.get("notebookDocumentSync").cloned();
+        }
+    }
+
+    pub fn provides_text_document_content(&self, uri: &Uri) -> bool {
+        self.text_document_content
+            .as_ref()
+            .is_some_and(|options| options.matches(uri))
+    }
+
     /// Initializes a language server by sending the `Initialize` request.
     /// Note that `options` is used directly to construct [`InitializeParams`], which is why it is owned.
     ///
@@ -1248,6 +1314,8 @@ impl LanguageServer {
         cx: &App,
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
+            let mut params = serde_json::to_value(params)?;
+            self.extend_document_capabilities(&mut params);
             let response = self
                 .request::<InitializeWithTypeHierarchy>(params, timeout)
                 .await
@@ -1264,10 +1332,11 @@ impl LanguageServer {
                 self.process_name = info.name.into();
             }
             self.supports_type_hierarchy = matches!(
-                response.capabilities.type_hierarchy_provider,
+                response.capabilities.get("typeHierarchyProvider"),
                 Some(Value::Bool(true) | Value::Object(_)),
             );
-            self.capabilities = RwLock::new(response.capabilities.capabilities);
+            self.read_document_capabilities(&response.capabilities);
+            self.capabilities = RwLock::new(serde_json::from_value(response.capabilities)?);
             self.configuration = configuration;
 
             self.notify::<notification::Initialized>(InitializedParams {})?;
@@ -1546,6 +1615,14 @@ impl LanguageServer {
     /// Get the reported capabilities of the running language server.
     pub fn capabilities(&self) -> ServerCapabilities {
         self.capabilities.read().clone()
+    }
+
+    pub fn enable_notebook_sync(&mut self) {
+        self.notebook_sync_enabled = true;
+    }
+
+    pub fn notebook_document_sync(&self) -> Option<&Value> {
+        self.notebook_document_sync.as_ref()
     }
 
     pub fn supports_type_hierarchy(&self) -> bool {

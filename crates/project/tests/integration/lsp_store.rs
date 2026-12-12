@@ -1248,3 +1248,179 @@ fn worktree_entries(project: &Entity<Project>, cx: &TestAppContext) -> Vec<Strin
             .collect()
     })
 }
+
+#[gpui::test]
+async fn test_virtual_document_navigation_and_refresh(cx: &mut TestAppContext) {
+    use language::OffsetRangeExt as _;
+    use lsp::{DEFAULT_LSP_REQUEST_TIMEOUT, TextDocumentIdentifier};
+
+    enum Initialize {}
+    impl lsp::request::Request for Initialize {
+        type Params = serde_json::Value;
+        type Result = serde_json::Value;
+        const METHOD: &'static str = "initialize";
+    }
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"main.rs": "Library"}))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            initializer: Some(Box::new(|server| {
+                server.set_request_handler::<Initialize, _, _>(|params, _| async move {
+                    assert_eq!(
+                        params["capabilities"]["workspace"]["textDocumentContent"],
+                        json!({"dynamicRegistration": true})
+                    );
+                    assert!(params["capabilities"].get("notebookDocument").is_none());
+                    Ok(json!({"capabilities": {
+                        "definitionProvider": true,
+                        "textDocumentSync": 1,
+                        "workspace": {
+                            "textDocumentContent": {"schemes": ["jar", "jrt"]},
+                            "workspaceFolders": {"supported": true}
+                        }
+                    }}))
+                });
+            })),
+            ..FakeLspAdapter::default()
+        },
+    );
+    let (source, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/project/main.rs"), cx)
+        })
+        .await
+        .expect("open source");
+    let server = servers.next().await.expect("language server");
+    let server_id = server.server.server_id();
+    cx.run_until_parked();
+
+    let jar: Uri = "jar:file:///libs/a%20b.jar!/src/Library.java?version=2#source"
+        .parse()
+        .expect("jar URI");
+    let jrt: Uri = "jrt:/java.base/java/lang/String.java"
+        .parse()
+        .expect("jrt URI");
+    server.set_request_handler::<lsp::request::GotoDefinition, _, _>({
+        let jar = jar.clone();
+        move |_, _| {
+            let jar = jar.clone();
+            async move {
+                Ok(Some(lsp::GotoDefinitionResponse::Scalar(
+                    lsp::Location::new(
+                        jar,
+                        lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 13)),
+                    ),
+                )))
+            }
+        }
+    });
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    server.set_request_handler::<lsp::TextDocumentContent, _, _>({
+        let requests = requests.clone();
+        move |params, _| {
+            let mut requests = requests.lock();
+            requests.push(params.uri);
+            let text = format!("class Library {{}} // {}", requests.len());
+            async move { Ok(lsp::TextDocumentContentResult { text }) }
+        }
+    });
+    let definitions = project
+        .update(cx, |project, cx| project.definitions(&source, 0, cx))
+        .await
+        .expect("definition request")
+        .expect("definition results");
+    let target = &definitions.first().expect("virtual definition").target;
+    target.buffer.read_with(cx, |buffer, cx| {
+        assert!(buffer.file().is_none());
+        assert!(buffer.read_only());
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.virtual_document_name(), Some("Library.java"));
+        assert_eq!(
+            buffer.to_proto(cx).virtual_document_name.as_deref(),
+            Some("Library.java")
+        );
+        assert_eq!(buffer.text(), "class Library {} // 1");
+        assert_eq!(target.range.to_offset(buffer), 6..13);
+    });
+    let open = |uri: Uri, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.open_local_buffer_via_lsp(uri, server_id, cx)
+        })
+    };
+    assert_eq!(
+        open(jar.clone(), cx).await.expect("cached document"),
+        target.buffer
+    );
+    server
+        .request::<lsp::TextDocumentContentRefresh>(
+            TextDocumentIdentifier::new(jrt.clone()),
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("ignore unopened document");
+    server
+        .request::<lsp::TextDocumentContentRefresh>(
+            TextDocumentIdentifier::new(jar.clone()),
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("refresh document");
+    cx.run_until_parked();
+    target.buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.text(), "class Library {} // 2");
+        assert_eq!(target.range.to_offset(buffer), 6..13);
+        assert!(buffer.read_only());
+        assert!(!buffer.has_unsaved_edits());
+    });
+
+    let first = open(jrt.clone(), cx);
+    let second = open(jrt.clone(), cx);
+    assert_eq!(
+        first.await.expect("open jrt"),
+        second.await.expect("coalesced jrt")
+    );
+    assert_eq!(*requests.lock(), [jar.clone(), jar, jrt]);
+
+    let custom: Uri = "library:/project/main.rs".parse().expect("custom URI");
+    assert!(open(custom.clone(), cx).await.is_err());
+    server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "libraries".into(),
+                    method: "workspace/textDocumentContent".into(),
+                    register_options: Some(json!({"schemes": ["Library"]})),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register custom provider");
+    let library = open(custom.clone(), cx).await.expect("dynamic provider");
+    assert_ne!(library, source);
+    server
+        .request::<lsp::request::UnregisterCapability>(
+            lsp::UnregistrationParams {
+                unregisterations: vec![lsp::Unregistration {
+                    id: "libraries".into(),
+                    method: "workspace/textDocumentContent".into(),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("unregister custom provider");
+    assert!(open(custom, cx).await.is_err());
+    assert_eq!(requests.lock().len(), 4);
+}

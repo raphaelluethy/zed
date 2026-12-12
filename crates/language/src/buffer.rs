@@ -106,6 +106,7 @@ pub struct Buffer {
     branch_state: Option<BufferBranchState>,
     /// Filesystem state, `None` when there is no path.
     file: Option<Arc<dyn File>>,
+    virtual_document_name: Option<String>,
     /// The mtime of the file when this buffer was last loaded from
     /// or saved to disk.
     saved_mtime: Option<MTime>,
@@ -1039,6 +1040,9 @@ impl Buffer {
                 .ok()
                 .context("missing line_ending")?,
         ));
+        if let Some(name) = message.virtual_document_name {
+            this.set_virtual_document_name(name, cx);
+        }
         this.saved_version = proto::deserialize_version(&message.saved_version);
         this.saved_mtime = message.saved_mtime.map(|time| time.into());
         Ok(this)
@@ -1049,6 +1053,7 @@ impl Buffer {
         proto::BufferState {
             id: self.remote_id().into(),
             file: self.file.as_ref().map(|f| f.to_proto(cx)),
+            virtual_document_name: self.virtual_document_name.clone(),
             base_text: self.base_text().to_string(),
             line_ending: proto::serialize_line_ending(self.line_ending()) as i32,
             saved_version: proto::serialize_version(&self.saved_version),
@@ -1152,6 +1157,7 @@ impl Buffer {
             text: buffer,
             branch_state: None,
             file,
+            virtual_document_name: None,
             capability,
             syntax_map,
             reparse: None,
@@ -1564,8 +1570,21 @@ impl Buffer {
         self.modeline.as_ref()
     }
 
+    pub fn virtual_document_name(&self) -> Option<&str> {
+        self.virtual_document_name.as_deref()
+    }
+
+    pub fn set_virtual_document_name(&mut self, name: String, cx: &mut Context<Self>) {
+        self.virtual_document_name = Some(name);
+        self.set_capability(Capability::ReadOnly, cx);
+    }
+
     /// Assign the buffer a new [`Capability`].
     pub fn set_capability(&mut self, capability: Capability, cx: &mut Context<Self>) {
+        // Changes to a collaborator's permissions cannot make a server-owned document writable.
+        if self.virtual_document_name.is_some() && capability != Capability::ReadOnly {
+            return;
+        }
         if self.capability != capability {
             self.capability = capability;
             self.was_changed();
