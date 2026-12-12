@@ -1141,7 +1141,6 @@ impl LanguageServer {
                     semantic_tokens: Some(SemanticTokensWorkspaceClientCapabilities {
                         refresh_support: Some(true),
                     }),
-                    ..WorkspaceClientCapabilities::default()
                 }),
                 text_document: Some(TextDocumentClientCapabilities {
                     inline_completion: Some(InlineCompletionClientCapabilities {
@@ -1364,7 +1363,6 @@ impl LanguageServer {
                     filters: Some(TextDocumentFilterClientCapabilities {
                         relative_pattern_support: Some(true),
                     }),
-                    ..TextDocumentClientCapabilities::default()
                 }),
                 experimental: Some(json!({
                     "serverStatusNotification": true,
