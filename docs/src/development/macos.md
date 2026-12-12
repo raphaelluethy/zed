@@ -63,6 +63,10 @@ cargo test --workspace
 
 To use the fork alongside Zed Nightly, keep `crates/zed/RELEASE_CHANNEL` set to `dev` and build the app with `script/bundle-mac -i`. Open **Zed Dev** and choose **Install CLI** to add `zed-fork` to your PATH without replacing Nightly's `zed` command.
 
+Local Dev builds skip the separate remote server archive. Add `-r` to build that archive too. The optimized Dev app downloads the official Nightly server pinned in [transport.rs](../../../crates/remote/src/transport.rs). When updating the fork, match `UPSTREAM_NIGHTLY` to the upstream commit you merged.
+
+In remote projects, selection expansion uses the syntax tree. Copy Symbol ID, Go to Supertype and Go to Subtype require a local project.
+
 ## Visual Regression Tests
 
 Zed includes visual regression tests that capture screenshots of real Zed windows and compare them against baseline images. These tests require macOS with Screen Recording permission.

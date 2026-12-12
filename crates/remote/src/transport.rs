@@ -11,7 +11,9 @@ use futures::{
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
 };
 use gpui::{AppContext as _, AsyncApp, Task};
+use release_channel::ReleaseChannel;
 use rpc::proto::Envelope;
+use semver::Version;
 use util::command::Child;
 
 pub mod docker;
@@ -19,6 +21,44 @@ pub mod docker;
 pub mod mock;
 pub mod ssh;
 pub mod wsl;
+
+// Keep this aligned with the upstream revision merged into the fork. A floating
+// Nightly can introduce incompatible RPCs even when the package version is unchanged.
+const UPSTREAM_NIGHTLY: &str = "1.34.0+nightly.3581.7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586";
+
+struct ServerRelease {
+    channel: ReleaseChannel,
+    cache_version: String,
+    download_version: Option<Version>,
+}
+
+impl ServerRelease {
+    fn for_client(channel: ReleaseChannel, version: Version) -> Result<Self> {
+        if channel == ReleaseChannel::Dev
+            && !cfg!(any(
+                debug_assertions,
+                feature = "build-remote-server-binary"
+            ))
+        {
+            return Ok(Self {
+                channel: ReleaseChannel::Nightly,
+                cache_version: UPSTREAM_NIGHTLY.to_owned(),
+                download_version: Some(Version::parse(UPSTREAM_NIGHTLY)?),
+            });
+        }
+        Ok(Self {
+            channel,
+            cache_version: match channel {
+                ReleaseChannel::Dev => "build".to_owned(),
+                _ => version.to_string(),
+            },
+            download_version: match channel {
+                ReleaseChannel::Dev | ReleaseChannel::Nightly => None,
+                _ => Some(version),
+            },
+        })
+    }
+}
 
 /// Parses the output of `uname -sm` to determine the remote platform.
 /// Takes the last line to skip possible shell initialization output.

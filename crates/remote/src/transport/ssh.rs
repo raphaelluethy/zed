@@ -1022,14 +1022,11 @@ impl SshRemoteConnection {
         version: Version,
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
-        let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
-            _ => version.to_string(),
-        };
+        let release = super::ServerRelease::for_client(release_channel, version)?;
         let binary_name = format!(
             "zed-remote-server-{}-{}{}",
-            release_channel.dev_name(),
-            version_str,
+            release.channel.dev_name(),
+            release.cache_version,
             if self.ssh_platform.os.is_windows() {
                 ".exe"
             } else {
@@ -1078,16 +1075,14 @@ impl SshRemoteConnection {
             return Ok(dst_path.into());
         }
 
-        let wanted_version = cx.update(|cx| match release_channel {
-            ReleaseChannel::Nightly => Ok(None),
-            ReleaseChannel::Dev => {
-                anyhow::bail!(
-                    "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
-                    dst_path
-                )
-            }
-            _ => Ok(Some(AppVersion::global(cx))),
-        })?;
+        if release.channel == ReleaseChannel::Dev {
+            anyhow::bail!(
+                "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
+                dst_path
+            );
+        }
+        let release_channel = release.channel;
+        let wanted_version = release.download_version;
 
         let tmp_path_compressed = remote_server_dir_relative().join(
             RelPath::from_unix_str(&format!(

@@ -219,15 +219,11 @@ impl WslRemoteConnection {
         version: Version,
         cx: &mut AsyncApp,
     ) -> Result<Arc<RelPath>> {
-        let version_str = match release_channel {
-            ReleaseChannel::Dev => "build".to_string(),
-            _ => version.to_string(),
-        };
-
+        let release = super::ServerRelease::for_client(release_channel, version)?;
         let binary_name = format!(
             "zed-remote-server-{}-{}",
-            release_channel.dev_name(),
-            version_str
+            release.channel.dev_name(),
+            release.cache_version
         );
 
         let dst_path =
@@ -274,10 +270,8 @@ impl WslRemoteConnection {
             return Ok(dst_path.into());
         }
 
-        let wanted_version = match release_channel {
-            ReleaseChannel::Nightly | ReleaseChannel::Dev => None,
-            _ => Some(cx.update(|cx| AppVersion::global(cx))),
-        };
+        let release_channel = release.channel;
+        let wanted_version = release.download_version;
 
         let src_path = delegate
             .download_server_binary_locally(self.platform, release_channel, wanted_version, cx)

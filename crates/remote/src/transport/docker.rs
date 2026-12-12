@@ -229,17 +229,16 @@ impl DockerExecConnection {
             .remote_platform
             .context("No remote platform defined; cannot proceed.")?;
 
-        let version_str = match release_channel {
-            ReleaseChannel::Nightly => {
-                let commit = commit.map(|s| s.full()).unwrap_or_default();
-                format!("{}-{}", version, commit)
-            }
-            ReleaseChannel::Dev => "build".to_string(),
-            _ => version.to_string(),
+        let release = super::ServerRelease::for_client(release_channel, version)?;
+        let version_str = if release_channel == ReleaseChannel::Nightly {
+            let commit = commit.map(|s| s.full()).unwrap_or_default();
+            format!("{}-{}", release.cache_version, commit)
+        } else {
+            release.cache_version
         };
         let binary_name = format!(
             "zed-remote-server-{}-{}",
-            release_channel.dev_name(),
+            release.channel.dev_name(),
             version_str
         );
         let dst_path =
@@ -288,16 +287,14 @@ impl DockerExecConnection {
             return Ok(dst_path.into());
         }
 
-        let wanted_version = cx.update(|cx| match release_channel {
-            ReleaseChannel::Nightly => Ok(None),
-            ReleaseChannel::Dev => {
-                anyhow::bail!(
-                    "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
-                    dst_path
-                )
-            }
-            _ => Ok(Some(AppVersion::global(cx))),
-        })?;
+        if release.channel == ReleaseChannel::Dev {
+            anyhow::bail!(
+                "ZED_BUILD_REMOTE_SERVER is not set and no remote server exists at ({:?})",
+                dst_path
+            );
+        }
+        let release_channel = release.channel;
+        let wanted_version = release.download_version;
 
         let tmp_path_gz = paths::remote_server_dir_relative().join(
             RelPath::from_unix_str(&format!(

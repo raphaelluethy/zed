@@ -9,6 +9,7 @@ remote_server_features=""
 target_dir="release"
 open_result=false
 local_install=false
+build_remote_server=false
 can_code_sign=false
 
 # This must match the team in the provisioning profile.
@@ -25,11 +26,12 @@ Options:
   -d    Compile in debug mode
   -o    Open dir with the resulting DMG or launch the app itself in local mode.
   -i    Install the resulting DMG into /Applications.
+  -r    Also package the remote server (skipped by default for local Dev builds).
   -h    Display this help and exit.
   "
 }
 
-while getopts 'dloih' flag
+while getopts 'dloirh' flag
 do
     case "${flag}" in
         o) open_result=true;;
@@ -41,6 +43,7 @@ do
             target_dir="debug"
             ;;
         i) local_install=true;;
+        r) build_remote_server=true;;
         h)
            help_info
            exit 0
@@ -71,6 +74,10 @@ pushd crates/zed
 channel=$(<RELEASE_CHANNEL)
 export ZED_RELEASE_CHANNEL="${channel}"
 popd
+
+if [[ "$channel" != dev || -n "${CI:-}" ]]; then
+    build_remote_server=true
+fi
 
 export ZED_BUNDLE=true
 export CARGO_BUNDLE_SKIP_BUILD=true
@@ -112,9 +119,12 @@ if [[ "$target_dir" = "release" ]]; then
 else
     cargo --config .cargo/bundle-config.toml build ${build_flag} ${zed_features} --package zed --package cli --target $target_triple
 fi
-# Build remote_server in separate invocation to prevent feature unification from other crates
-# from influencing dynamic libraries required by it.
-cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+debug_symbols=("target/$target_triple/$target_dir/zed.dwarf")
+if [[ "$build_remote_server" == true ]]; then
+    # Build separately so feature unification doesn't change the server's required dynamic libraries.
+    cargo --config .cargo/bundle-config.toml build ${build_flag} ${remote_server_features} --package remote_server --target $target_triple
+    debug_symbols+=("target/$target_triple/$target_dir/remote-server.dwarf")
+fi
 
 echo "Creating application bundle"
 pushd crates/zed
@@ -337,16 +347,14 @@ function extract_debug_symbols() {
         return
     fi
     debug_symbols_extracted=true
-    if ! dsymutil --flat "target/${target_triple}/${target_dir}/zed" 2> target/dsymutil.log; then
-        echo "dsymutil failed"
-        cat target/dsymutil.log
-        exit 1
-    fi
-    if ! dsymutil --flat "target/${target_triple}/${target_dir}/remote-server" 2> target/dsymutil.log; then
-        echo "dsymutil failed"
-        cat target/dsymutil.log
-        exit 1
-    fi
+    local symbols
+    for symbols in "${debug_symbols[@]}"; do
+        if ! dsymutil --flat "${symbols%.dwarf}" 2> target/dsymutil.log; then
+            echo "dsymutil failed"
+            cat target/dsymutil.log
+            exit 1
+        fi
+    done
 }
 
 function upload_debug_symbols() {
@@ -359,8 +367,7 @@ function upload_debug_symbols() {
         for attempt in 1 2 3; do
             echo "Sentry upload attempt $attempt..."
             if sentry-cli debug-files upload --include-sources --wait -p zed -o zed-dev \
-                "target/${target_triple}/${target_dir}/zed.dwarf" \
-                "target/${target_triple}/${target_dir}/remote-server.dwarf"; then
+                "${debug_symbols[@]}"; then
                 break
             else
                 echo "Sentry upload failed on attempt $attempt"
@@ -384,12 +391,16 @@ if [[ "$target_dir" == "release" && "$local_install" != true ]]; then
     extract_debug_symbols
     strip -x "target/${target_triple}/${target_dir}/zed"
     strip -x "target/${target_triple}/${target_dir}/cli"
-    strip -x "target/${target_triple}/${target_dir}/remote-server"
+    if [[ "$build_remote_server" == true ]]; then
+        strip -x "target/${target_triple}/${target_dir}/remote-server"
+    fi
 fi
 
 cp target/${target_triple}/${target_dir}/zed "${app_path}/Contents/MacOS/zed"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 sign_app_binaries
 
-sign_binary "target/$target_triple/release/remote-server"
-gzip -f --stdout --best target/$target_triple/release/remote-server > target/zed-remote-server-macos-$arch_suffix.gz
+if [[ "$build_remote_server" == true ]]; then
+    sign_binary "target/$target_triple/$target_dir/remote-server"
+    gzip -f --stdout --best "target/$target_triple/$target_dir/remote-server" > "target/zed-remote-server-macos-$arch_suffix.gz"
+fi

@@ -695,8 +695,10 @@ impl AutoUpdater {
         };
 
         let version = if let Some(mut version) = version {
-            version.pre = semver::Prerelease::EMPTY;
-            version.build = semver::BuildMetadata::EMPTY;
+            if release_channel != ReleaseChannel::Nightly {
+                version.pre = semver::Prerelease::EMPTY;
+                version.build = semver::BuildMetadata::EMPTY;
+            }
             version.to_string()
         } else {
             "latest".to_string()
@@ -728,12 +730,20 @@ impl AutoUpdater {
             String::from_utf8_lossy(&body),
         );
 
-        serde_json::from_slice(body.as_slice()).with_context(|| {
+        let release: ReleaseAsset = serde_json::from_slice(body.as_slice()).with_context(|| {
             format!(
                 "error deserializing release {:?}",
                 String::from_utf8_lossy(&body),
             )
-        })
+        })?;
+        if release_channel == ReleaseChannel::Nightly && version != "latest" {
+            anyhow::ensure!(
+                release.version == version,
+                "Requested Nightly {version}, received {}",
+                release.version
+            );
+        }
+        Ok(release)
     }
 
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
@@ -1395,6 +1405,40 @@ mod tests {
             cx.set_global(store);
             assert!(AutoUpdateSetting::get_global(cx).0);
         });
+    }
+
+    #[gpui::test]
+    async fn test_pinned_nightly_server_download(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            release_channel::init_test(Version::new(1, 0, 0), ReleaseChannel::Dev, cx);
+            let http = FakeHttpClient::create(|request| async move {
+                assert_eq!(
+                    request.uri().path(),
+                    "/releases/nightly/1.0.0+nightly.12.abc/asset"
+                );
+                Ok(Response::builder().status(200).body(
+                    r#"{"version":"1.0.0+nightly.12.abc","url":"https://test.example/server.gz"}"#
+                        .into(),
+                )?)
+            });
+            crate::init(Client::new(Arc::new(FakeSystemClock::new()), http, cx), cx);
+        });
+
+        let url = AutoUpdater::get_remote_server_release_url(
+            ReleaseChannel::Nightly,
+            Some(
+                "1.0.0+nightly.12.abc"
+                    .parse()
+                    .expect("valid nightly version"),
+            ),
+            "linux",
+            "aarch64",
+            &mut cx.to_async(),
+        )
+        .await
+        .expect("pinned server");
+        assert_eq!(url.as_deref(), Some("https://test.example/server.gz"));
     }
 
     #[gpui::test]
