@@ -155,6 +155,7 @@ impl request::Request for InitializeWithTypeHierarchy {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InitializeWithTypeHierarchyResult {
+    #[serde(deserialize_with = "deserialize_initialize_capabilities")]
     capabilities: InitializeCapabilities,
     server_info: Option<ServerInfo>,
 }
@@ -167,6 +168,26 @@ struct InitializeCapabilities {
     // The pinned lsp-types lacks typeHierarchyProvider in ServerCapabilities.
     #[serde(skip_serializing_if = "Option::is_none")]
     type_hierarchy_provider: Option<Value>,
+}
+
+fn deserialize_initialize_capabilities<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<InitializeCapabilities, D::Error> {
+    let mut capabilities = Value::deserialize(deserializer)?;
+    if let Some(options) = capabilities.get_mut("semanticTokensProvider") {
+        normalize_semantic_tokens_options(options);
+    }
+    serde_json::from_value(capabilities).map_err(serde::de::Error::custom)
+}
+
+// LSP allows an options object as well as a boolean, but the pinned lsp-types
+// represents range support as Option<bool>.
+pub fn normalize_semantic_tokens_options(options: &mut Value) {
+    if let Some(range) = options.get_mut("range")
+        && range.is_object()
+    {
+        *range = Value::Bool(true);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -971,7 +992,9 @@ impl LanguageServer {
                     }),
                     workspace_folders: Some(true),
                     symbol: Some(WorkspaceSymbolClientCapabilities {
-                        resolve_support: None,
+                        resolve_support: Some(WorkspaceSymbolResolveSupportCapability {
+                            properties: vec!["location.range".into()],
+                        }),
                         dynamic_registration: Some(true),
                         ..WorkspaceSymbolClientCapabilities::default()
                     }),
@@ -1115,15 +1138,15 @@ impl LanguageServer {
                     semantic_tokens: Some(SemanticTokensClientCapabilities {
                         dynamic_registration: Some(true),
                         requests: SemanticTokensClientCapabilitiesRequests {
-                            range: None,
+                            range: Some(true),
                             full: Some(SemanticTokensFullOptions::Delta { delta: Some(true) }),
                         },
                         token_types: SEMANTIC_TOKEN_TYPES.to_vec(),
                         token_modifiers: SEMANTIC_TOKEN_MODIFIERS.to_vec(),
                         formats: vec![TokenFormat::RELATIVE],
-                        overlapping_token_support: Some(true),
+                        overlapping_token_support: Some(false),
                         multiline_token_support: Some(true),
-                        server_cancel_support: Some(true),
+                        server_cancel_support: Some(false),
                         augments_syntax_tokens: Some(augments_syntax_tokens),
                     }),
                     publish_diagnostics: Some(PublishDiagnosticsClientCapabilities {
@@ -2881,6 +2904,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn semantic_tokens_range_options_accept_booleans_and_objects() -> Result<()> {
+        for (range, expected) in [
+            (json!(true), true),
+            (json!(false), false),
+            (json!({}), true),
+        ] {
+            let reply: InitializeWithTypeHierarchyResult = serde_json::from_value(json!({
+                "capabilities": {
+                    "semanticTokensProvider": {
+                        "legend": { "tokenTypes": ["function"], "tokenModifiers": [] },
+                        "range": range
+                    }
+                }
+            }))?;
+            let Some(SemanticTokensServerCapabilities::SemanticTokensOptions(options)) =
+                reply.capabilities.capabilities.semantic_tokens_provider
+            else {
+                anyhow::bail!("missing semantic tokens options");
+            };
+            assert_eq!(options.range, Some(expected));
+        }
+        Ok(())
+    }
+
     #[gpui::test]
     async fn test_default_initialize_params(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -2912,6 +2960,27 @@ mod tests {
                 .and_then(|capabilities| capabilities.dynamic_registration),
             Some(true)
         );
+
+        assert_eq!(
+            params
+                .capabilities
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.symbol.as_ref())
+                .and_then(|symbol| symbol.resolve_support.as_ref())
+                .map(|support| &support.properties),
+            Some(&vec!["location.range".to_string()])
+        );
+
+        let semantic_tokens = params
+            .capabilities
+            .text_document
+            .as_ref()
+            .and_then(|capabilities| capabilities.semantic_tokens.as_ref())
+            .expect("semantic tokens capabilities");
+        assert_eq!(semantic_tokens.requests.range, Some(true));
+        assert_eq!(semantic_tokens.overlapping_token_support, Some(false));
+        assert_eq!(semantic_tokens.server_cancel_support, Some(false));
 
         #[allow(deprecated)]
         let root_uri = params.root_uri.expect("root_uri should be set");

@@ -24,6 +24,9 @@ pub mod lsp_ext_command;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
 pub mod vue_language_server_ext;
+mod workspace_symbols;
+
+pub(crate) use workspace_symbols::SymbolRange;
 
 use self::code_lens::CodeLensData;
 use self::document_colors::DocumentColorData;
@@ -4799,7 +4802,7 @@ struct CoreSymbol {
     pub path: SymbolLocation,
     pub name: String,
     pub kind: language::SymbolKind,
-    pub range: Range<Unclipped<PointUtf16>>,
+    pub range: SymbolRange,
     pub container_name: Option<String>,
 }
 
@@ -9533,7 +9536,7 @@ impl LspStore {
                 server_id: LanguageServerId,
                 lsp_adapter: Arc<CachedLspAdapter>,
                 worktree: WeakEntity<Worktree>,
-                lsp_symbols: Vec<(String, language::SymbolKind, lsp::Location, Option<String>)>,
+                lsp_symbols: Vec<lsp::WorkspaceSymbol>,
             }
 
             let mut requests = Vec::new();
@@ -9583,7 +9586,7 @@ impl LspStore {
                 let server_id = server.server_id();
                 requests.push(
                     server
-                        .request::<lsp::request::WorkspaceSymbolRequest>(
+                        .request::<workspace_symbols::WorkspaceSymbols>(
                             lsp::WorkspaceSymbolParams {
                                 query: query.to_string(),
                                 ..Default::default()
@@ -9596,45 +9599,6 @@ impl LspStore {
                                 .context("workspace symbols request")
                                 .log_err()
                                 .flatten()
-                                .map(|symbol_response| match symbol_response {
-                                    lsp::WorkspaceSymbolResponse::Flat(flat_responses) => {
-                                        flat_responses
-                                            .into_iter()
-                                            .map(|lsp_symbol| {
-                                                (
-                                                    lsp_symbol.name,
-                                                    lsp_to_symbol_kind(lsp_symbol.kind),
-                                                    lsp_symbol.location,
-                                                    lsp_symbol.container_name,
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    }
-                                    lsp::WorkspaceSymbolResponse::Nested(nested_responses) => {
-                                        nested_responses
-                                            .into_iter()
-                                            .filter_map(|lsp_symbol| {
-                                                let location = match lsp_symbol.location {
-                                                    OneOf::Left(location) => location,
-                                                    OneOf::Right(_) => {
-                                                        log::error!(
-                                                            "Unexpected: client capabilities \
-                                                            forbid symbol resolutions in \
-                                                            workspace.symbol.resolveSupport"
-                                                        );
-                                                        return None;
-                                                    }
-                                                };
-                                                Some((
-                                                    lsp_symbol.name,
-                                                    lsp_to_symbol_kind(lsp_symbol.kind),
-                                                    location,
-                                                    lsp_symbol.container_name,
-                                                ))
-                                            })
-                                            .collect::<Vec<_>>()
-                                    }
-                                })
                                 .unwrap_or_default();
 
                             WorkspaceSymbolsResult {
@@ -9660,40 +9624,44 @@ impl LspStore {
                         result
                             .lsp_symbols
                             .into_iter()
-                            .filter_map(
-                                |(symbol_name, symbol_kind, symbol_location, container_name)| {
-                                    let abs_path = symbol_location.uri.to_file_path().ok()?;
-                                    let source_worktree = result.worktree.upgrade()?;
-                                    let source_worktree_id = source_worktree.read(cx).id();
+                            .filter_map(|symbol| {
+                                let uri = match &symbol.location {
+                                    OneOf::Left(location) => &location.uri,
+                                    OneOf::Right(location) => &location.uri,
+                                };
+                                let abs_path = uri.to_file_path().ok()?;
+                                let source_worktree = result.worktree.upgrade()?;
+                                let source_worktree_id = source_worktree.read(cx).id();
 
-                                    let path = if let Some((tree, rel_path)) =
-                                        this.worktree_store.read(cx).find_worktree(&abs_path, cx)
-                                    {
-                                        let worktree_id = tree.read(cx).id();
-                                        SymbolLocation::InProject(ProjectPath {
-                                            worktree_id,
-                                            path: rel_path,
-                                        })
-                                    } else {
-                                        SymbolLocation::OutsideProject {
-                                            signature: this.symbol_signature(&abs_path),
-                                            abs_path: abs_path.into(),
-                                        }
-                                    };
-
-                                    Some(CoreSymbol {
-                                        source_language_server_id: result.server_id,
-                                        language_server_name: result.lsp_adapter.name.clone(),
-                                        source_worktree_id,
-                                        path,
-                                        kind: symbol_kind,
-                                        name: collapse_newlines(&symbol_name, "↵ "),
-                                        range: range_from_lsp(symbol_location.range),
-                                        container_name: container_name
-                                            .map(|c| collapse_newlines(&c, "↵ ")),
+                                let path = if let Some((tree, rel_path)) =
+                                    this.worktree_store.read(cx).find_worktree(&abs_path, cx)
+                                {
+                                    let worktree_id = tree.read(cx).id();
+                                    SymbolLocation::InProject(ProjectPath {
+                                        worktree_id,
+                                        path: rel_path,
                                     })
-                                },
-                            )
+                                } else {
+                                    SymbolLocation::OutsideProject {
+                                        signature: this.symbol_signature(&abs_path),
+                                        abs_path: abs_path.into(),
+                                    }
+                                };
+
+                                Some(CoreSymbol {
+                                    source_language_server_id: result.server_id,
+                                    language_server_name: result.lsp_adapter.name.clone(),
+                                    source_worktree_id,
+                                    path,
+                                    kind: lsp_to_symbol_kind(symbol.kind),
+                                    name: collapse_newlines(&symbol.name, "↵ "),
+                                    container_name: symbol
+                                        .container_name
+                                        .as_deref()
+                                        .map(|name| collapse_newlines(name, "↵ ")),
+                                    range: SymbolRange::from_lsp(symbol),
+                                })
+                            })
                             .collect::<Vec<_>>()
                     });
 
@@ -10623,13 +10591,19 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         if let Some((client, project_id)) = self.upstream_client() {
+            let serialized = match self.serialize_symbol(symbol) {
+                Ok(serialized) => serialized,
+                Err(error) => return Task::ready(Err(error)),
+            };
+            let range = symbol.range.clone();
             let request = client.request(proto::OpenBufferForSymbol {
                 project_id,
-                symbol: Some(Self::serialize_symbol(symbol)),
+                symbol: Some(serialized),
             });
             cx.spawn(async move |this, cx| {
                 let response = request.await?;
                 let buffer_id = BufferId::new(response.buffer_id)?;
+                range.apply_remote_resolution(response)?;
                 this.update(cx, |this, cx| this.wait_for_remote_buffer(buffer_id, cx))?
                     .await
             })
@@ -10666,7 +10640,18 @@ impl LspStore {
                 return Task::ready(Err(anyhow!("invalid symbol path")));
             };
 
-            self.open_local_buffer_via_lsp(symbol_uri, symbol.source_language_server_id, cx)
+            let server_id = symbol.source_language_server_id;
+            if symbol.range().is_some() {
+                return self.open_local_buffer_via_lsp(symbol_uri, server_id, cx);
+            }
+            let resolve = self.resolve_workspace_symbol(symbol, &symbol_uri, cx);
+            cx.spawn(async move |this, cx| {
+                resolve?.await?;
+                this.update(cx, |this, cx| {
+                    this.open_local_buffer_via_lsp(symbol_uri, server_id, cx)
+                })?
+                .await
+            })
         } else {
             Task::ready(Err(anyhow!("no upstream client or local store")))
         }
@@ -11380,8 +11365,9 @@ impl LspStore {
                 .await?;
                 let for_server = semantic_tokens.for_server.map(LanguageServerId::from_proto);
                 lsp_store.update(&mut cx, |lsp_store, cx| {
-                    let semantic_tokens_task =
-                        lsp_store.fetch_semantic_tokens_for_buffer(&buffer, for_server, cx);
+                    let servers = lsp_store.semantic_token_servers_for_buffer(&buffer, cx);
+                    let semantic_tokens_task = lsp_store
+                        .fetch_semantic_tokens_for_buffer(&buffer, servers, for_server, cx);
                     lsp_store.serve_lsp_query::<SemanticTokensFull>(
                         server_id,
                         sender_id,
@@ -12576,23 +12562,20 @@ impl LspStore {
             }
             Ok(())
         })?;
+        let symbol = Symbol {
+            language_server_name: symbol.language_server_name,
+            source_worktree_id: symbol.source_worktree_id,
+            source_language_server_id: symbol.source_language_server_id,
+            path: symbol.path,
+            name: symbol.name,
+            kind: symbol.kind,
+            range: symbol.range,
+            label: CodeLabel::default(),
+            container_name: symbol.container_name,
+        };
+        let needs_range = symbol.range().is_none();
         let buffer = this
-            .update(&mut cx, |this, cx| {
-                this.open_buffer_for_symbol(
-                    &Symbol {
-                        language_server_name: symbol.language_server_name,
-                        source_worktree_id: symbol.source_worktree_id,
-                        source_language_server_id: symbol.source_language_server_id,
-                        path: symbol.path,
-                        name: symbol.name,
-                        kind: symbol.kind,
-                        range: symbol.range,
-                        label: CodeLabel::default(),
-                        container_name: symbol.container_name,
-                    },
-                    cx,
-                )
-            })
+            .update(&mut cx, |this, cx| this.open_buffer_for_symbol(&symbol, cx))
             .await?;
 
         this.update(&mut cx, |this, cx| {
@@ -12610,7 +12593,16 @@ impl LspStore {
                     })
                     .detach_and_log_err(cx);
                 let buffer_id = buffer.read(cx).remote_id().to_proto();
-                Ok(proto::OpenBufferForSymbolResponse { buffer_id })
+                let (start, end) = if needs_range {
+                    symbol.range.to_proto_points()
+                } else {
+                    (None, None)
+                };
+                Ok(proto::OpenBufferForSymbolResponse {
+                    buffer_id,
+                    start,
+                    end,
+                })
             }
         })
     }
@@ -12634,7 +12626,12 @@ impl LspStore {
             .await?;
 
         Ok(proto::GetProjectSymbolsResponse {
-            symbols: symbols.iter().map(Self::serialize_symbol).collect(),
+            symbols: this.read_with(&cx, |this, _| {
+                symbols
+                    .iter()
+                    .map(|symbol| this.serialize_symbol(symbol))
+                    .collect::<Result<_>>()
+            })?,
         })
     }
 
@@ -14204,21 +14201,17 @@ impl LspStore {
         })
     }
 
-    fn serialize_symbol(symbol: &Symbol) -> proto::Symbol {
+    fn serialize_symbol(&self, symbol: &Symbol) -> Result<proto::Symbol> {
+        let (start, end) = symbol.range.to_proto_points();
         let mut result = proto::Symbol {
             language_server_name: symbol.language_server_name.0.to_string(),
             source_worktree_id: symbol.source_worktree_id.to_proto(),
             language_server_id: symbol.source_language_server_id.to_proto(),
             name: symbol.name.clone(),
             kind: symbol.kind.to_proto(),
-            start: Some(proto::PointUtf16 {
-                row: symbol.range.start.0.row,
-                column: symbol.range.start.0.column,
-            }),
-            end: Some(proto::PointUtf16 {
-                row: symbol.range.end.0.row,
-                column: symbol.range.end.0.column,
-            }),
+            start,
+            end,
+            resolve_data: self.workspace_symbol_resolve_data(symbol)?,
             worktree_id: Default::default(),
             path: Default::default(),
             signature: Default::default(),
@@ -14237,7 +14230,7 @@ impl LspStore {
                 result.signature = signature.to_vec();
             }
         }
-        result
+        Ok(result)
     }
 
     fn deserialize_symbol(serialized_symbol: proto::Symbol) -> Result<CoreSymbol> {
@@ -14262,8 +14255,11 @@ impl LspStore {
             }
         };
 
-        let start = serialized_symbol.start.context("invalid start")?;
-        let end = serialized_symbol.end.context("invalid end")?;
+        let range = SymbolRange::from_proto(
+            serialized_symbol.start,
+            serialized_symbol.end,
+            serialized_symbol.resolve_data,
+        )?;
         Ok(CoreSymbol {
             language_server_name: LanguageServerName(serialized_symbol.language_server_name.into()),
             source_worktree_id,
@@ -14272,8 +14268,7 @@ impl LspStore {
             ),
             path,
             name: serialized_symbol.name,
-            range: Unclipped(PointUtf16::new(start.row, start.column))
-                ..Unclipped(PointUtf16::new(end.row, end.column)),
+            range,
             kind,
             container_name: serialized_symbol.container_name,
         })

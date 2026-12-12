@@ -9,6 +9,99 @@ use project::lsp_store::TokenType;
 use super::*;
 
 #[gpui::test]
+async fn test_workspace_symbol_resolves_only_on_navigation(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(
+        cx,
+        lsp::ServerCapabilities {
+            workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let method = "workspace/symbol";
+    register_capability(
+        &server,
+        method,
+        "symbols",
+        Some(json!({"resolveProvider": true})),
+    )
+    .await;
+    let uri = Uri::from_file_path(path!("/the-root/a.rs")).expect("file URI");
+    let partial = lsp::WorkspaceSymbol {
+        name: "foo\nbar".into(),
+        kind: lsp::SymbolKind::FUNCTION,
+        tags: Some(vec![lsp::SymbolTag::DEPRECATED]),
+        container_name: Some("module\nname".into()),
+        location: lsp::OneOf::Right(lsp::WorkspaceLocation { uri: uri.clone() }),
+        data: Some(json!({"id": [17, null, {"nested": true}]})),
+    };
+    let range = lsp::Range::new(lsp::Position::new(3, 7), lsp::Position::new(3, 10));
+    let complete = lsp::WorkspaceSymbol {
+        name: "foo".into(),
+        location: lsp::OneOf::Left(lsp::Location::new(uri.clone(), range)),
+        ..partial.clone()
+    };
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>({
+        let partial = partial.clone();
+        move |_, _| {
+            let symbols = vec![complete.clone(), partial.clone()];
+            async move { Ok(Some(lsp::WorkspaceSymbolResponse::Nested(symbols))) }
+        }
+    });
+    let resolutions = Arc::new(atomic::AtomicUsize::new(0));
+    server.set_request_handler::<lsp::WorkspaceSymbolResolve, _, _>({
+        let resolutions = resolutions.clone();
+        move |mut symbol, _| {
+            assert_eq!(symbol, partial);
+            resolutions.fetch_add(1, atomic::Ordering::SeqCst);
+            symbol.location = lsp::OneOf::Left(lsp::Location::new(uri.clone(), range));
+            async move { Ok(symbol) }
+        }
+    });
+
+    let search = |cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| project.symbols("foo", cx))
+    };
+    let open = |symbol: &project::Symbol, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| project.open_buffer_for_symbol(symbol, cx))
+    };
+    let symbols = search(cx).await.expect("workspace symbols");
+    let [complete, partial] = symbols.as_slice() else {
+        panic!("expected two symbols")
+    };
+    assert_eq!(partial.range(), None);
+    assert_eq!(complete.range(), Some(language::range_from_lsp(range)));
+    open(complete, cx).await.expect("open complete symbol");
+    assert_eq!(resolutions.load(atomic::Ordering::SeqCst), 0);
+    open(&partial.clone(), cx)
+        .await
+        .expect("preview partial symbol");
+    assert_eq!(partial.range(), Some(language::range_from_lsp(range)));
+    open(partial, cx).await.expect("confirm preview");
+    assert_eq!(resolutions.load(atomic::Ordering::SeqCst), 1);
+
+    let symbols = search(cx).await.expect("workspace symbols");
+    let partial = symbols
+        .iter()
+        .find(|symbol| symbol.range().is_none())
+        .expect("unresolved symbol");
+    server.set_request_handler::<lsp::WorkspaceSymbolResolve, _, _>({
+        let resolutions = resolutions.clone();
+        move |symbol, _| {
+            resolutions.fetch_add(1, atomic::Ordering::SeqCst);
+            async move { Ok(symbol) }
+        }
+    });
+    assert!(open(partial, cx).await.is_err());
+    assert_eq!(partial.range(), None);
+    assert_eq!(resolutions.load(atomic::Ordering::SeqCst), 2);
+    unregister_capabilities(&server, method, &["symbols"]).await;
+    assert!(open(partial, cx).await.is_err());
+    assert_eq!(resolutions.load(atomic::Ordering::SeqCst), 2);
+}
+
+#[gpui::test]
 async fn test_dynamic_semantic_tokens_registration(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -134,6 +227,118 @@ async fn test_dynamic_semantic_tokens_registration(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
+async fn test_range_only_semantic_tokens_use_utf16_and_cache_by_version(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let (project, fake_server) = setup_dynamic_registration_test(
+        cx,
+        lsp::ServerCapabilities {
+            semantic_tokens_provider: Some(
+                lsp::SemanticTokensOptions {
+                    full: Some(lsp::SemanticTokensFullOptions::Bool(false)),
+                    range: Some(false),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (buffer, _lsp_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open test buffer");
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "fn main() {}\n//🦀")], None, cx)
+    });
+
+    let method = "textDocument/semanticTokens";
+    let supports_tokens = |cx: &gpui::TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            project.any_language_server_supports_semantic_tokens(&buffer, cx)
+        })
+    };
+    register_capability(
+        &fake_server,
+        method,
+        "untitled",
+        Some(json!({
+            "documentSelector": [{"scheme": "untitled"}],
+            "legend": {"tokenTypes": ["function"], "tokenModifiers": []},
+            "full": true,
+        })),
+    )
+    .await;
+    assert!(!supports_tokens(cx));
+    register_capability(
+        &fake_server,
+        method,
+        "range",
+        Some(json!({
+            "documentSelector": [{"scheme": "file"}],
+            "legend": {"tokenTypes": ["function"], "tokenModifiers": []},
+            "range": {},
+        })),
+    )
+    .await;
+    assert!(supports_tokens(cx));
+
+    let requests = Arc::new(atomic::AtomicUsize::new(0));
+    fake_server.set_request_handler::<lsp::SemanticTokensRangeRequest, _, _>({
+        let requests = requests.clone();
+        move |params, _| {
+            assert_eq!(
+                params.text_document.uri,
+                lsp::Uri::from_file_path(path!("/the-root/a.rs")).expect("valid file URI")
+            );
+            assert_eq!(params.range.start, lsp::Position::new(0, 0));
+            assert_eq!(params.range.end, lsp::Position::new(1, 4));
+            let first = requests.fetch_add(1, atomic::Ordering::SeqCst) == 0;
+            async move {
+                Ok(first.then(|| {
+                    lsp::SemanticTokensRangeResult::Tokens(lsp::SemanticTokens {
+                        result_id: Some("range".into()),
+                        data: vec![0, 3, 4, 0, 0],
+                    })
+                }))
+            }
+        }
+    });
+    let server_id = fake_server.server.server_id();
+    let store = project.read_with(cx, |project, _| project.lsp_store());
+    let fetch = |cx: &mut gpui::TestAppContext| {
+        store.update(cx, |store, cx| store.semantic_tokens(buffer.clone(), cx))
+    };
+    for _ in 0..2 {
+        let response = fetch(cx).await.expect("range tokens");
+        let tokens = response
+            .tokens
+            .as_ref()
+            .and_then(|tokens| tokens.get(&server_id))
+            .expect("range provider");
+        assert_eq!(tokens.len(), 1);
+    }
+    assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, " ")], None, cx));
+    let updated = fetch(cx).await.expect("empty range response");
+    assert!(
+        updated
+            .tokens
+            .as_ref()
+            .and_then(|tokens| tokens.get(&server_id))
+            .is_none_or(|tokens| tokens.is_empty())
+    );
+    assert_eq!(requests.load(atomic::Ordering::SeqCst), 2);
+    unregister_capabilities(&fake_server, method, &["range"]).await;
+    assert!(!supports_tokens(cx));
+}
+
+#[gpui::test]
 async fn test_local_semantic_tokens_request_uses_matching_dynamic_registration(
     cx: &mut gpui::TestAppContext,
 ) {
@@ -163,6 +368,7 @@ async fn test_local_semantic_tokens_request_uses_matching_dynamic_registration(
                 token_types: vec!["keyword".into()],
                 token_modifiers: Vec::new(),
             },
+            range: Some(true),
             full: Some(lsp::SemanticTokensFullOptions::Delta { delta: Some(true) }),
             ..lsp::SemanticTokensOptions::default()
         },

@@ -197,6 +197,12 @@ message Symbol {
   bytes signature = 9;
   uint64 language_server_id = 10;
   optional string container_name = 11;
+  WorkspaceSymbolResolveData resolve_data = 12;
+}
+
+message WorkspaceSymbolResolveData {
+  bytes symbol = 1;
+  bytes signature = 2;
 }
 
 message GetDocumentSymbols {
@@ -912,6 +918,8 @@ message OpenBufferForSymbol {
 
 message OpenBufferForSymbolResponse {
   uint64 buffer_id = 1;
+  PointUtf16 start = 2;
+  PointUtf16 end = 3;
 }
 
 message BufferFormatRanges {

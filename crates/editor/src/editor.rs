@@ -12135,10 +12135,8 @@ impl SemanticsProvider for WeakEntity<Project> {
     }
 
     fn supports_semantic_tokens(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool {
-        self.update(cx, |project, cx| {
-            buffer.update(cx, |buffer, cx| {
-                project.any_language_server_supports_semantic_tokens(buffer, cx)
-            })
+        self.read_with(cx, |project, cx| {
+            project.any_language_server_supports_semantic_tokens(buffer, cx)
         })
         .unwrap_or(false)
     }
