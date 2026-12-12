@@ -3941,7 +3941,7 @@ impl LocalLspStore {
                 });
             }
             if let Some(previous) = previous {
-                previous.merge_in(transaction);
+                previous.edit_ids.extend(transaction.edit_ids);
             } else {
                 project_transaction.0.insert(buffer, transaction);
             }

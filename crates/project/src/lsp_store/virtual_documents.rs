@@ -25,8 +25,8 @@ impl LocalLspStore {
         &self,
         server_id: LanguageServerId,
         uri: &Uri,
-    ) -> Option<&Arc<LanguageServer>> {
-        let server = self.running_language_server_for_id(server_id)?;
+    ) -> Option<Arc<LanguageServer>> {
+        let server = self.language_server_for_id(server_id)?;
         let registered = self
             .language_server_dynamic_registrations
             .get(&server_id)
@@ -174,7 +174,7 @@ impl LspStore {
         let Some(local) = self.as_local_mut() else {
             return;
         };
-        let Some(server) = local.content_provider(server_id, &uri).cloned() else {
+        let Some(server) = local.content_provider(server_id, &uri) else {
             return;
         };
         match local.virtual_documents.get_mut(&(server_id, uri.clone())) {
