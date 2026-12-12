@@ -178,6 +178,7 @@ pub use worktree::{
     Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, ProjectEntryId,
     UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
 };
+use worktree::{FileOperation, FileOperationTask};
 
 const SERVER_LAUNCHING_BEFORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SERVER_PROGRESS_THROTTLE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -4170,11 +4171,10 @@ impl LocalLspStore {
                         buffer.read(cx).is_dirty().then_some(buffer)
                     });
                     if let Some(buffer) = dirty_buffer {
-                        this.update(cx, |this, cx| {
-                            this.buffer_store()
-                                .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
-                        })
-                        .await?;
+                        let buffers = this.read_with(cx, |this, _| this.buffer_store());
+                        buffers
+                            .update(cx, |store, cx| store.save_buffer(buffer, cx))
+                            .await?;
                     }
 
                     let options = fs::RenameOptions {
@@ -4465,6 +4465,11 @@ impl LocalLspStore {
         language_server_id: LanguageServerId,
         cx: &mut Context<LspStore>,
     ) {
+        let kind = watcher.kind.unwrap_or_else(lsp::WatchKind::all);
+        if kind.is_empty() {
+            return;
+        }
+
         let watched = self
             .language_server_watched_paths
             .entry(language_server_id)
@@ -4476,11 +4481,11 @@ impl LocalLspStore {
             if worktree.read(cx).as_local().is_some() {
                 if let Some(glob) = Glob::new(&pattern).log_err() {
                     let worktree_id = worktree.read(cx).id();
-                    watched
-                        .worktree_paths
-                        .entry(worktree_id)
-                        .or_default()
-                        .add(registration_id, glob);
+                    watched.worktree_paths.entry(worktree_id).or_default().add(
+                        registration_id,
+                        glob,
+                        kind,
+                    );
                     worktree.update(cx, |worktree, _| {
                         if let Some(tree) = worktree.as_local_mut() {
                             tree.add_path_prefix_to_scan(literal_prefix);
@@ -4550,7 +4555,7 @@ impl LocalLspStore {
                         .worktree_paths
                         .entry(worktree.read(cx).id())
                         .or_default()
-                        .add(registration_id, glob.clone());
+                        .add(registration_id, glob.clone(), kind);
                 }
             } else {
                 let abs_path: Arc<Path> = path.into();
@@ -4567,7 +4572,7 @@ impl LocalLspStore {
                         );
                         (LazyGlobSet::default(), task)
                     });
-                entry.0.add(registration_id, glob);
+                entry.0.add(registration_id, glob, kind);
             }
         }
     }
@@ -5276,6 +5281,8 @@ impl LspStore {
         fs: Arc<dyn Fs>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = cx.weak_entity();
+        worktree_store.update(cx, |trees, cx| trees.set_lsp_store(store, cx));
         let yarn = YarnPathStore::new(fs.clone(), cx);
         cx.subscribe(&buffer_store, Self::on_buffer_store_event)
             .detach();
@@ -5508,6 +5515,7 @@ impl LspStore {
             WorktreeStoreEvent::WorktreeReleased(..)
             | WorktreeStoreEvent::WorktreeOrderChanged
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
+            | WorktreeStoreEvent::EntryRenamed { .. }
             | WorktreeStoreEvent::WorktreeDeletedEntry(..)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(..) => {}
         }
@@ -10239,12 +10247,25 @@ impl LspStore {
         None
     }
 
+    fn file_operation_timeout(cx: &App) -> Duration {
+        // Disabling general request timeouts must not allow a server to block a user action.
+        let budget = Duration::from_millis(1500);
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        if timeout.is_zero() {
+            budget
+        } else {
+            timeout.min(budget)
+        }
+    }
+
     pub(super) fn will_save_buffer(
         &self,
         buffer: &Entity<Buffer>,
         reason: lsp::TextDocumentSaveReason,
         cx: &mut Context<Self>,
-    ) -> Option<Task<Result<()>>> {
+    ) -> Option<Task<()>> {
         let local = self.as_local()?;
         let document = buffer.read(cx);
         let file = File::from_dyn(document.file())?;
@@ -10289,16 +10310,7 @@ impl LspStore {
             reason,
         };
         let buffer = buffer.clone();
-        // Save must remain available when a server is slow or fails to respond.
-        let save_budget = Duration::from_millis(1500);
-        let request_timeout = ProjectSettings::get_global(cx)
-            .global_lsp_settings
-            .get_request_timeout();
-        let timeout = if request_timeout.is_zero() {
-            save_budget
-        } else {
-            request_timeout.min(save_budget)
-        };
+        let timeout = Self::file_operation_timeout(cx);
         Some(cx.spawn(async move |store, cx| {
             let start = Instant::now();
             for (server, notify, wait) in providers {
@@ -10326,7 +10338,11 @@ impl LspStore {
                 {
                     continue;
                 }
-                let edits = store
+                if edits.iter().any(|edit| edit.range.start > edit.range.end) {
+                    log::warn!("Ignoring reversed edit range in willSaveWaitUntil response");
+                    continue;
+                }
+                let Some(edits) = store
                     .update(cx, |store, cx| {
                         let local = store.as_local_mut().context("Expected a local LSP store")?;
                         anyhow::Ok(local.edits_from_lsp(
@@ -10336,8 +10352,16 @@ impl LspStore {
                             None,
                             cx,
                         ))
-                    })??
-                    .await?;
+                    })
+                    .and_then(|result| result)
+                    .log_err()
+                else {
+                    continue;
+                };
+                let Some(edits) = edits.await.context("mapping edits before saving").log_err()
+                else {
+                    continue;
+                };
                 buffer.update(cx, |buffer, cx| {
                     if buffer.version() == version
                         && !buffer.read_only()
@@ -10349,7 +10373,6 @@ impl LspStore {
                     }
                 });
             }
-            Ok(())
         }))
     }
 
@@ -10370,6 +10393,7 @@ impl LspStore {
         // so every server of the worktree is a candidate.
         let servers_to_notify = local
             .language_servers_for_worktree(worktree_id)
+            .unique_by(|server| server.server_id())
             .filter_map(|server| {
                 let LanguageServerState::Running { adapter, .. } =
                     local.language_servers.get(&server.server_id())?
@@ -12058,61 +12082,10 @@ impl LspStore {
     async fn handle_rename_project_entry(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::RenameProjectEntry>,
-        mut cx: AsyncApp,
+        cx: AsyncApp,
     ) -> Result<proto::ProjectEntryResponse> {
-        let entry_id = ProjectEntryId::from_proto(envelope.payload.entry_id);
-        let new_worktree_id = WorktreeId::from_proto(envelope.payload.new_worktree_id);
-        let new_path =
-            RelPath::from_unix_str(&envelope.payload.new_path).context("invalid relative path")?;
-
-        let (worktree_store, old_worktree, new_worktree, old_entry) = this
-            .update(&mut cx, |this, cx| {
-                let (worktree, entry) = this
-                    .worktree_store
-                    .read(cx)
-                    .worktree_and_entry_for_id(entry_id, cx)?;
-                let new_worktree = this
-                    .worktree_store
-                    .read(cx)
-                    .worktree_for_id(new_worktree_id, cx)?;
-                Some((
-                    this.worktree_store.clone(),
-                    worktree,
-                    new_worktree,
-                    entry.clone(),
-                ))
-            })
-            .context("worktree not found")?;
-        let (old_abs_path, old_worktree_id) = old_worktree.read_with(&cx, |worktree, _| {
-            (worktree.absolutize(&old_entry.path), worktree.id())
-        });
-        let new_abs_path =
-            new_worktree.read_with(&cx, |worktree, _| worktree.absolutize(&new_path));
-
-        let _transaction = Self::will_rename_entry(
-            this.downgrade(),
-            old_worktree_id,
-            &old_abs_path,
-            &new_abs_path,
-            old_entry.is_dir(),
-            cx.clone(),
-        )
-        .await;
-        let response = WorktreeStore::handle_rename_project_entry(
-            worktree_store,
-            envelope.payload,
-            cx.clone(),
-        )
-        .await;
-        this.read_with(&cx, |this, _| {
-            this.did_rename_entry(
-                old_worktree_id,
-                &old_abs_path,
-                &new_abs_path,
-                old_entry.is_dir(),
-            );
-        });
-        response
+        let worktrees = this.read_with(&cx, |store, _| store.worktree_store.clone());
+        WorktreeStore::handle_rename_project_entry(worktrees, envelope.payload, cx).await
     }
 
     async fn handle_update_diagnostic_summary(
@@ -12591,18 +12564,15 @@ impl LspStore {
         })
     }
 
-    pub(super) fn run_file_operation<T: 'static>(
+    pub(super) fn file_operation(
         &self,
         operation: FileOperation,
         worktree_id: WorktreeId,
         path: &Path,
         is_dir: bool,
-        cx: &mut Context<Self>,
-        perform: impl 'static + FnOnce(&mut App) -> Task<Result<T>>,
-    ) -> Task<Result<T>> {
-        let Some(local) = self.as_local() else {
-            return perform(cx);
-        };
+        cx: &App,
+    ) -> Option<FileOperationTask> {
+        let local = self.as_local()?;
         let mut before = Vec::new();
         let mut after = Vec::new();
         for server in local
@@ -12624,212 +12594,181 @@ impl LspStore {
             }
         }
         if before.is_empty() && after.is_empty() {
-            return perform(cx);
+            return None;
         }
-        let Some(uri) = file_path_to_lsp_url(path)
-            .log_err()
-            .map(|uri| uri.to_string())
-        else {
-            return perform(cx);
-        };
-        let timeout = ProjectSettings::get_global(cx)
-            .global_lsp_settings
-            .get_request_timeout();
-        cx.spawn(async move |store, cx| {
-            let create_params = || lsp::CreateFilesParams {
-                files: vec![lsp::FileCreate { uri: uri.clone() }],
-            };
-            let delete_params = || lsp::DeleteFilesParams {
-                files: vec![lsp::FileDelete { uri: uri.clone() }],
-            };
-            for server in before {
-                let edit = match operation {
-                    FileOperation::Create => {
-                        server
-                            .request::<lsp::WillCreateFiles>(create_params(), timeout)
-                            .await
-                    }
-                    FileOperation::Delete => {
-                        server
-                            .request::<lsp::WillDeleteFiles>(delete_params(), timeout)
-                            .await
+        let uri = file_path_to_lsp_url(path).log_err()?.to_string();
+        let timeout = Self::file_operation_timeout(cx);
+        let store = local.weak.clone();
+        let mut cx = cx.to_async();
+        Some(
+            async move {
+                let create_params = {
+                    let uri = uri.clone();
+                    move || lsp::CreateFilesParams {
+                        files: vec![lsp::FileCreate { uri: uri.clone() }],
                     }
                 };
-                if let Some(edit) = edit
-                    .into_response()
-                    .context("requesting workspace edits before a file operation")
-                    .log_err()
-                    .flatten()
-                {
-                    let transaction = LocalLspStore::deserialize_workspace_edit(
-                        store.upgrade().context("LSP store released")?,
-                        edit,
-                        true,
-                        server,
-                        cx,
-                    )
-                    .await?;
-                    store.update(cx, |_, cx| {
-                        cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction))
-                    })?;
-                }
-            }
-            let result = cx.update(perform).await?;
-            for server in after {
-                match operation {
-                    FileOperation::Create => {
-                        server.notify::<lsp::notification::DidCreateFiles>(create_params())
+                let delete_params = move || lsp::DeleteFilesParams {
+                    files: vec![lsp::FileDelete { uri: uri.clone() }],
+                };
+                let start = Instant::now();
+                for server in before {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break;
                     }
-                    FileOperation::Delete => {
-                        server.notify::<lsp::notification::DidDeleteFiles>(delete_params())
+                    let edit = match operation {
+                        FileOperation::Create => {
+                            server
+                                .request::<lsp::WillCreateFiles>(create_params(), remaining)
+                                .await
+                        }
+                        FileOperation::Delete => {
+                            server
+                                .request::<lsp::WillDeleteFiles>(delete_params(), remaining)
+                                .await
+                        }
+                    };
+                    if let Some(edit) = edit
+                        .into_response()
+                        .context("requesting workspace edits before a file operation")
+                        .log_err()
+                        .flatten()
+                    {
+                        let Some(store) = store.upgrade() else { break };
+                        let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
+                            store.clone(),
+                            edit,
+                            true,
+                            server,
+                            &mut cx,
+                        )
+                        .await
+                        .context("applying edits before a file operation")
+                        .log_err() else {
+                            continue;
+                        };
+                        store.update(&mut cx, |_, cx| {
+                            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction))
+                        });
                     }
                 }
-                .log_err();
+                Ok(Box::new(move || {
+                    for server in after {
+                        match operation {
+                            FileOperation::Create => {
+                                server.notify::<lsp::notification::DidCreateFiles>(create_params())
+                            }
+                            FileOperation::Delete => {
+                                server.notify::<lsp::notification::DidDeleteFiles>(delete_params())
+                            }
+                        }
+                        .log_err();
+                    }
+                }) as Box<dyn FnOnce()>)
             }
-            Ok(result)
-        })
+            .boxed_local(),
+        )
     }
 
-    pub(super) fn did_rename_entry(
+    pub(super) fn rename_operation(
         &self,
-        worktree_id: WorktreeId,
+        old_worktree_id: WorktreeId,
+        new_worktree_id: WorktreeId,
         old_path: &Path,
         new_path: &Path,
         is_dir: bool,
-    ) {
-        maybe!({
-            let local_store = self.as_local()?;
-
-            let old_uri = lsp::Uri::from_file_path(old_path)
-                .ok()
-                .map(|uri| uri.to_string())?;
-            let new_uri = lsp::Uri::from_file_path(new_path)
-                .ok()
-                .map(|uri| uri.to_string())?;
-
-            for language_server in local_store.language_servers_for_worktree(worktree_id) {
-                let Some(filter) = local_store
-                    .file_operation_filters
-                    .get(&language_server.server_id())
-                else {
-                    continue;
-                };
-
-                if filter
-                    .did_rename
-                    .iter()
-                    .any(|predicate| predicate.eval(old_path, is_dir))
-                {
-                    language_server
-                        .notify::<DidRenameFiles>(RenameFilesParams {
-                            files: vec![FileRename {
-                                old_uri: old_uri.clone(),
-                                new_uri: new_uri.clone(),
-                            }],
-                        })
-                        .ok();
-                }
+        cx: &App,
+    ) -> Option<FileOperationTask<ProjectTransaction>> {
+        let local = self.as_local()?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let matches = |predicate: &FileOperationPredicate| {
+            predicate.eval(old_path, is_dir) || predicate.eval(new_path, is_dir)
+        };
+        for server in local
+            .language_servers_for_worktree(old_worktree_id)
+            .chain(local.language_servers_for_worktree(new_worktree_id))
+            .unique_by(|server| server.server_id())
+        {
+            let Some(filters) = local.file_operation_filters.get(&server.server_id()) else {
+                continue;
+            };
+            if filters.will_rename.iter().any(matches) {
+                before.push(server.clone());
             }
-            Some(())
-        });
-    }
-
-    pub(super) fn will_rename_entry(
-        this: WeakEntity<Self>,
-        worktree_id: WorktreeId,
-        old_path: &Path,
-        new_path: &Path,
-        is_dir: bool,
-        cx: AsyncApp,
-    ) -> Task<ProjectTransaction> {
-        let old_path = old_path.to_path_buf();
-        let old_uri = lsp::Uri::from_file_path(&old_path)
-            .ok()
-            .map(|uri| uri.to_string());
-        let new_uri = lsp::Uri::from_file_path(new_path)
-            .ok()
-            .map(|uri| uri.to_string());
-        cx.spawn(async move |cx| {
-            let mut tasks = vec![];
-            this.update(cx, |this, cx| {
-                let local_store = this.as_local()?;
-                let old_uri = old_uri?;
-                let new_uri = new_uri?;
-                for language_server in local_store.language_servers_for_worktree(worktree_id) {
-                    let Some(filter) = local_store
-                        .file_operation_filters
-                        .get(&language_server.server_id())
+            if filters.did_rename.iter().any(matches) {
+                after.push(server.clone());
+            }
+        }
+        if before.is_empty() && after.is_empty() {
+            return None;
+        }
+        let params = RenameFilesParams {
+            files: vec![FileRename {
+                old_uri: file_path_to_lsp_url(old_path).log_err()?.to_string(),
+                new_uri: file_path_to_lsp_url(new_path).log_err()?.to_string(),
+            }],
+        };
+        let store = local.weak.clone();
+        let timeout = Self::file_operation_timeout(cx);
+        let mut cx = cx.to_async();
+        Some(
+            async move {
+                let mut merged = ProjectTransaction::default();
+                let start = Instant::now();
+                for server in before {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Some(edit) = server
+                        .request::<WillRenameFiles>(params.clone(), remaining)
+                        .await
+                        .into_response()
+                        .context("requesting edits before rename")
+                        .log_err()
+                        .flatten()
                     else {
                         continue;
                     };
-
-                    if !filter
-                        .will_rename
-                        .iter()
-                        .any(|predicate| predicate.eval(&old_path, is_dir))
+                    let Some(store) = store.upgrade() else { break };
+                    if let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
+                        store, edit, false, server, &mut cx,
+                    )
+                    .await
+                    .context("applying edits before rename")
+                    .log_err()
                     {
-                        continue;
-                    }
-                    let request_timeout = ProjectSettings::get_global(cx)
-                        .global_lsp_settings
-                        .get_request_timeout();
-
-                    let apply_edit = cx.spawn({
-                        let old_uri = old_uri.clone();
-                        let new_uri = new_uri.clone();
-                        let language_server = language_server.clone();
-                        async move |this, cx| {
-                            let edit = language_server
-                                .request::<WillRenameFiles>(
-                                    RenameFilesParams {
-                                        files: vec![FileRename { old_uri, new_uri }],
-                                    },
-                                    request_timeout,
-                                )
-                                .await
-                                .into_response()
-                                .context("will rename files")
-                                .log_err()
-                                .flatten()?;
-
-                            LocalLspStore::deserialize_workspace_edit(
-                                this.upgrade()?,
-                                edit,
-                                false,
-                                language_server.clone(),
-                                cx,
-                            )
-                            .await
-                            .ok()
-                        }
-                    });
-                    tasks.push(apply_edit);
-                }
-                Some(())
-            })
-            .ok()
-            .flatten();
-            let mut merged_transaction = ProjectTransaction::default();
-            for task in tasks {
-                // Await on tasks sequentially so that the order of application of edits is deterministic
-                // (at least with regards to the order of registration of language servers)
-                if let Some(transaction) = task.await {
-                    for (buffer, buffer_transaction) in transaction.0 {
-                        merged_transaction.0.insert(buffer, buffer_transaction);
+                        merged.0.extend(transaction.0);
                     }
                 }
+                Ok(Box::new(move || {
+                    for server in after {
+                        server.notify::<DidRenameFiles>(params.clone()).log_err();
+                    }
+                    merged
+                })
+                    as Box<dyn FnOnce() -> ProjectTransaction>)
             }
-            merged_transaction
-        })
+            .boxed_local(),
+        )
     }
 
     fn lsp_notify_abs_paths_changed(
         &mut self,
         server_id: LanguageServerId,
+        abs_path: &Path,
         changes: Vec<PathEvent>,
-    ) {
-        maybe!({
-            let server = self.language_server_for_id(server_id)?;
+    ) -> Option<()> {
+        let local = self.as_local_mut()?;
+        let server = local.language_server_for_id(server_id);
+        let (globs, _) = local
+            .language_server_watched_paths
+            .get_mut(&server_id)?
+            .abs_paths
+            .get_mut(abs_path)?;
+        if let Some(server) = server {
             let changes = changes
                 .into_iter()
                 .filter_map(|event| {
@@ -12840,6 +12779,9 @@ impl LspStore {
                             lsp::FileChangeType::CHANGED
                         }
                     };
+                    if !globs.is_match(event.path.strip_prefix(abs_path).ok()?, typ) {
+                        return None;
+                    }
                     Some(lsp::FileEvent {
                         uri: file_path_to_lsp_url(&event.path).log_err()?,
                         typ,
@@ -12851,10 +12793,10 @@ impl LspStore {
                     .notify::<lsp::notification::DidChangeWatchedFiles>(
                         lsp::DidChangeWatchedFilesParams { changes },
                     )
-                    .ok();
+                    .log_err();
             }
-            Some(())
-        });
+        }
+        Some(())
     }
 
     pub fn language_server_for_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
@@ -14803,7 +14745,7 @@ impl LspStore {
                                 PathChange::Updated => lsp::FileChangeType::CHANGED,
                                 PathChange::AddedOrUpdated => lsp::FileChangeType::CHANGED,
                             };
-                            if !watched_paths.is_match(path.as_std_path()) {
+                            if !watched_paths.is_match(path.as_std_path(), typ) {
                                 return None;
                             }
                             let uri = lsp::Uri::from_file_path(
@@ -17128,12 +17070,6 @@ enum LanguageServerQueryOutcome<T> {
     Respond(T),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum FileOperation {
-    Create,
-    Delete,
-}
-
 #[derive(Default)]
 struct FileOperationFilters {
     will_create: Vec<FileOperationPredicate>,
@@ -17217,23 +17153,22 @@ struct LanguageServerWatchedPaths {
 #[derive(Default)]
 struct LazyGlobSet {
     /// Globs keyed by registration ID.
-    globs: HashMap<String, Vec<Glob>>,
-    /// Compiled from `globs`, lazily on `is_match`. `None` when stale.
-    compiled: Option<GlobSet>,
+    globs: HashMap<String, Vec<(Glob, lsp::WatchKind)>>,
+    compiled: HashMap<lsp::WatchKind, GlobSet>,
 }
 
 impl LazyGlobSet {
-    fn add(&mut self, registration_id: &str, glob: Glob) {
+    fn add(&mut self, registration_id: &str, glob: Glob, kind: lsp::WatchKind) {
         self.globs
             .entry(registration_id.to_string())
             .or_default()
-            .push(glob);
-        self.compiled = None;
+            .push((glob, kind));
+        self.compiled.clear();
     }
 
     fn remove(&mut self, registration_id: &str) {
         if self.globs.remove(registration_id).is_some() {
-            self.compiled = None;
+            self.compiled.clear();
         }
     }
 
@@ -17241,11 +17176,19 @@ impl LazyGlobSet {
         self.globs.is_empty()
     }
 
-    fn is_match<P: AsRef<Path>>(&mut self, path: P) -> bool {
-        let compiled = self.compiled.get_or_insert_with(|| {
+    fn is_match(&mut self, path: &Path, change: lsp::FileChangeType) -> bool {
+        let kind = match change {
+            lsp::FileChangeType::CREATED => lsp::WatchKind::Create,
+            lsp::FileChangeType::CHANGED => lsp::WatchKind::Change,
+            lsp::FileChangeType::DELETED => lsp::WatchKind::Delete,
+            _ => return false,
+        };
+        let compiled = self.compiled.entry(kind).or_insert_with(|| {
             let mut builder = GlobSetBuilder::new();
-            for glob in self.globs.values().flatten() {
-                builder.add(glob.clone());
+            for (glob, kinds) in self.globs.values().flatten() {
+                if kinds.contains(kind) {
+                    builder.add(glob.clone());
+                }
             }
             builder.build().log_err().unwrap_or_default()
         });
@@ -17273,35 +17216,15 @@ impl LanguageServerWatchedPaths {
                         })
                         .await;
                     while let Some(update) = push_updates.0.next().await {
-                        let action = lsp_store
+                        lsp_store
                             .update(cx, |this, _| {
-                                let Some(local) = this.as_local_mut() else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some(watcher) = local
-                                    .language_server_watched_paths
-                                    .get_mut(&language_server_id)
-                                else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some((globs, _)) = watcher.abs_paths.get_mut(&abs_path) else {
-                                    return ControlFlow::Break(());
-                                };
-                                let matching_entries = update
-                                    .into_iter()
-                                    .filter(|event| globs.is_match(&event.path))
-                                    .collect::<Vec<_>>();
                                 this.lsp_notify_abs_paths_changed(
                                     language_server_id,
-                                    matching_entries,
-                                );
-                                ControlFlow::Continue(())
+                                    &abs_path,
+                                    update,
+                                )
                             })
-                            .ok()?;
-
-                        if action.is_break() {
-                            break;
-                        }
+                            .ok()??;
                     }
                     Some(())
                 })

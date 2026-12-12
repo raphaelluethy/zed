@@ -138,7 +138,28 @@ impl fmt::Debug for LoadedBinaryFile {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum FileOperation {
+    Create,
+    Delete,
+}
+
+pub type FileOperationHook = dyn Fn(FileOperation, &Path, bool, &App) -> Option<FileOperationTask>;
+// Only run the returned completion after the filesystem mutation succeeds.
+pub type FileOperationTask<T = ()> =
+    futures::future::LocalBoxFuture<'static, Result<Box<dyn FnOnce() -> T>>>;
+
+pub async fn prepare_file_operation<T: Default + 'static>(
+    hook: Option<FileOperationTask<T>>,
+) -> Result<Box<dyn FnOnce() -> T>> {
+    match hook {
+        Some(hook) => hook.await,
+        None => Ok(Box::new(T::default)),
+    }
+}
+
 pub struct LocalWorktree {
+    file_operation_hook: Option<Box<FileOperationHook>>,
     snapshot: LocalSnapshot,
     scan_requests_tx: async_channel::Sender<ScanRequest>,
     path_prefixes_to_scan_tx: async_channel::Sender<PathPrefixScanRequest>,
@@ -604,6 +625,7 @@ impl Worktree {
             let (scan_requests_tx, scan_requests_rx) = async_channel::unbounded();
             let (path_prefixes_to_scan_tx, path_prefixes_to_scan_rx) = async_channel::unbounded();
             let mut worktree = LocalWorktree {
+                file_operation_hook: None,
                 share_private_files,
                 next_entry_id,
                 snapshot,
@@ -1025,24 +1047,12 @@ impl Worktree {
         entry_id: ProjectEntryId,
         cx: &mut Context<Worktree>,
     ) -> Option<Task<Result<TrashId>>> {
-        let entry = match self {
-            Worktree::Local(this) => this.entry_for_id(entry_id),
-            Worktree::Remote(this) => this.entry_for_id(entry_id),
-        }?
-        .clone();
-
+        let entry = self.entry_for_id(entry_id)?.clone();
         let task = match self {
             Worktree::Local(this) => this.trash_entry(entry.clone(), cx),
             Worktree::Remote(this) => this.trash_entry(entry_id, cx),
         };
-
-        let mut ids = vec![entry_id];
-        self.get_children_ids_recursive(&entry.path, &mut ids);
-
-        for id in ids {
-            cx.emit(Event::DeletedEntry(id));
-        }
-        Some(task)
+        Some(self.notify_after_removal(entry, task, cx))
     }
 
     pub fn delete_entry(
@@ -1050,26 +1060,31 @@ impl Worktree {
         entry_id: ProjectEntryId,
         cx: &mut Context<Worktree>,
     ) -> Option<Task<Result<()>>> {
-        let entry = match self {
-            Worktree::Local(this) => this.entry_for_id(entry_id),
-            Worktree::Remote(this) => this.entry_for_id(entry_id),
-        }?
-        .clone();
-
+        let entry = self.entry_for_id(entry_id)?.clone();
         let task = match self {
             Worktree::Local(this) => this.delete_entry(entry.clone(), cx),
             Worktree::Remote(this) => this.delete_entry(entry_id, cx),
         };
+        Some(self.notify_after_removal(entry, task, cx))
+    }
 
-        let mut ids = vec![entry_id];
-        let path = entry.path;
-
-        self.get_children_ids_recursive(&path, &mut ids);
-
-        for id in ids {
-            cx.emit(Event::DeletedEntry(id));
-        }
-        Some(task)
+    fn notify_after_removal<T: 'static>(
+        &self,
+        entry: Entry,
+        task: Task<Result<T>>,
+        cx: &Context<Self>,
+    ) -> Task<Result<T>> {
+        let mut ids = vec![entry.id];
+        self.get_children_ids_recursive(&entry.path, &mut ids);
+        cx.spawn(async move |tree, cx| {
+            let result = task.await?;
+            tree.update(cx, |_, cx| {
+                for id in ids {
+                    cx.emit(Event::DeletedEntry(id));
+                }
+            })?;
+            Ok(result)
+        })
     }
 
     pub fn restore_entry(
@@ -1807,6 +1822,72 @@ impl LocalWorktree {
         lowest_ancestor.unwrap_or_else(|| RelPath::empty_arc())
     }
 
+    pub fn set_file_operation_hook(&mut self, hook: Box<FileOperationHook>) {
+        self.file_operation_hook = Some(hook);
+    }
+
+    pub fn will_create_entry(
+        &self,
+        path: &Path,
+        is_dir: bool,
+        cx: &App,
+    ) -> Option<FileOperationTask> {
+        let hook = self.file_operation_hook.as_ref()?(FileOperation::Create, path, is_dir, cx)?;
+        let fs = self.fs.clone();
+        let path = path.to_path_buf();
+        Some(
+            async move {
+                // Save As and external copies can replace existing files, including unscanned ones.
+                if fs.metadata(&path).await?.is_some() {
+                    return Ok(Box::new(|| {}) as Box<dyn FnOnce()>);
+                }
+                let did_create = hook.await?;
+                anyhow::ensure!(
+                    fs.metadata(&path).await?.is_none(),
+                    "Destination appeared during creation: {path:?}"
+                );
+                Ok(did_create)
+            }
+            .boxed_local(),
+        )
+    }
+
+    fn will_remove_entry(
+        &self,
+        entry: &Entry,
+        cx: &Context<Worktree>,
+    ) -> Option<FileOperationTask> {
+        let path = self.absolutize(&entry.path);
+        let hook =
+            self.file_operation_hook.as_ref()?(FileOperation::Delete, &path, entry.is_dir(), cx)?;
+        let worktree = cx.weak_entity();
+        let fs = self.fs.clone();
+        let entry = entry.clone();
+        let cx = cx.to_async();
+        Some(
+            async move {
+                let did_delete = hook.await?;
+                // A server edit or another client may have moved or replaced the entry while we waited.
+                let metadata = fs
+                    .metadata(&path)
+                    .await?
+                    .context("Entry no longer exists")?;
+                anyhow::ensure!(
+                    metadata.inode == entry.inode
+                        && metadata.is_dir == entry.is_dir()
+                        && worktree.read_with(&cx, |tree, _| {
+                            tree.entry_for_id(entry.id).is_some_and(|current| {
+                                current.path == entry.path && tree.absolutize(&current.path) == path
+                            })
+                        })?,
+                    "Entry changed before deletion: {path:?}"
+                );
+                Ok(did_delete)
+            }
+            .boxed_local(),
+        )
+    }
+
     pub fn create_entry(
         &self,
         path: Arc<RelPath>,
@@ -1817,22 +1898,31 @@ impl LocalWorktree {
         let abs_path = self.absolutize(&path);
         let path_excluded = self.settings.is_path_excluded(&path);
         let fs = self.fs.clone();
-        let task_abs_path = abs_path.clone();
-        let write = cx.background_spawn(async move {
-            if is_dir {
-                fs.create_dir(&task_abs_path)
-                    .await
-                    .with_context(|| format!("creating directory {task_abs_path:?}"))
-            } else {
-                fs.write(&task_abs_path, content.as_deref().unwrap_or(&[]))
-                    .await
-                    .with_context(|| format!("creating file {task_abs_path:?}"))
-            }
-        });
-
+        let hook = self.will_create_entry(&abs_path, is_dir, cx);
         let lowest_ancestor = self.lowest_ancestor(&path);
         cx.spawn(async move |this, cx| {
-            write.await?;
+            let did_create = prepare_file_operation(hook).await?;
+            cx.background_spawn({
+                let abs_path = abs_path.clone();
+                async move {
+                    if is_dir {
+                        fs.create_dir(&abs_path)
+                            .await
+                            .with_context(|| format!("creating directory {abs_path:?}"))
+                    } else if let Some(content) = content {
+                        fs.write(&abs_path, &content)
+                            .await
+                            .with_context(|| format!("creating file {abs_path:?}"))
+                    } else {
+                        if let Some(parent) = abs_path.parent() {
+                            fs.create_dir(parent).await?;
+                        }
+                        fs.create_file(&abs_path, Default::default()).await
+                    }
+                }
+            })
+            .await?;
+            did_create();
             if path_excluded {
                 return Ok(CreatedEntry::Excluded { abs_path });
             }
@@ -1949,7 +2039,9 @@ impl LocalWorktree {
         let abs_path = self.absolutize(&entry.path);
         let fs = self.fs.clone();
 
+        let hook = self.will_remove_entry(&entry, cx);
         cx.spawn(async move |this, cx| {
+            let did_delete = prepare_file_operation(hook).await?;
             let trash_id = if entry.is_file() {
                 fs.trash(&abs_path, Default::default()).await?
             } else {
@@ -1963,6 +2055,7 @@ impl LocalWorktree {
                 .await?
             };
 
+            did_delete();
             this.update(cx, |this, _| {
                 this.as_local_mut()
                     .unwrap()
@@ -1979,7 +2072,9 @@ impl LocalWorktree {
         let abs_path = self.absolutize(&entry.path);
         let fs = self.fs.clone();
 
+        let hook = self.will_remove_entry(&entry, cx);
         cx.spawn(async move |this, cx| {
+            let did_delete = prepare_file_operation(hook).await?;
             if entry.is_file() {
                 fs.remove_file(&abs_path, Default::default()).await?
             } else {
@@ -1993,6 +2088,7 @@ impl LocalWorktree {
                 .await?
             };
 
+            did_delete();
             this.update(cx, |this, _| {
                 this.as_local_mut()
                     .unwrap()
@@ -2014,8 +2110,17 @@ impl LocalWorktree {
         let worktree_abs_path = self.abs_path().clone();
         let path_style = self.path_style();
 
+        let Some((original_path, is_dir)) = fs.trashed_entry(trash_id) else {
+            return Task::ready(Err(fs::TrashRestoreError::AlreadyRestored.into()));
+        };
+        if !original_path.starts_with(&worktree_abs_path) {
+            return Task::ready(Err(anyhow!("Trashed entry is outside the worktree")));
+        }
+        let hook = self.will_create_entry(&original_path, is_dir, cx);
         cx.spawn(async move |this, cx| {
+            let did_create = prepare_file_operation(hook).await?;
             let path_buf = fs.restore(trash_id).await?;
+            did_create();
             let path = path_buf
                 .strip_prefix(worktree_abs_path)
                 .context("Could not strip prefix")?;
@@ -2048,8 +2153,8 @@ impl LocalWorktree {
                 let mut target = target_directory.clone();
                 target.push(file_name);
 
-                // Do not allow copying the same file to itself.
-                if source.as_ref() != target.as_path() {
+                // Replacing an ancestor of the source would delete the source before copying it.
+                if !source.starts_with(&target) {
                     Some((source, target))
                 } else {
                     None
@@ -2070,26 +2175,37 @@ impl LocalWorktree {
             .collect::<Vec<_>>();
 
         cx.spawn(async move |this, cx| {
-            cx.background_spawn(async move {
-                for (source, target) in paths {
-                    copy_recursive(
-                        fs.as_ref(),
-                        &source,
-                        &target,
-                        fs::CopyOptions {
-                            overwrite: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .with_context(|| {
-                        format!("Failed to copy file from {source:?} to {target:?}")
-                    })?;
-                }
-                anyhow::Ok(())
-            })
-            .await
-            .log_err();
+            for (source, target) in paths {
+                let is_dir = fs
+                    .metadata(&source)
+                    .await?
+                    .context("Copy source no longer exists")?
+                    .is_dir;
+                let hook = this.read_with(cx, |worktree, cx| {
+                    worktree.as_local()?.will_create_entry(&target, is_dir, cx)
+                })?;
+                let did_create = prepare_file_operation(hook).await?;
+                cx.background_spawn({
+                    let fs = fs.clone();
+                    async move {
+                        copy_recursive(
+                            fs.as_ref(),
+                            &source,
+                            &target,
+                            fs::CopyOptions {
+                                overwrite: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .with_context(|| {
+                            format!("Failed to copy file from {source:?} to {target:?}")
+                        })
+                    }
+                })
+                .await?;
+                did_create();
+            }
             let mut refresh = cx.read_entity(
                 &this.upgrade().with_context(|| "Dropped worktree")?,
                 |this, _| {

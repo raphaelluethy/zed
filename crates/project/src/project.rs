@@ -2722,20 +2722,8 @@ impl Project {
                 "No worktree for path {project_path:?}"
             ))));
         };
-        let path = worktree.read(cx).absolutize(&project_path.path);
-        self.lsp_store().update(cx, |store, cx| {
-            store.run_file_operation(
-                lsp_store::FileOperation::Create,
-                project_path.worktree_id,
-                &path,
-                is_directory,
-                cx,
-                move |cx| {
-                    worktree.update(cx, |worktree, cx| {
-                        worktree.create_entry(project_path.path, is_directory, None, cx)
-                    })
-                },
-            )
+        worktree.update(cx, |worktree, cx| {
+            worktree.create_entry(project_path.path, is_directory, None, cx)
         })
     }
 
@@ -2761,66 +2749,8 @@ impl Project {
         new_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<CreatedEntry>> {
-        let worktree_store = self.worktree_store.clone();
-        let Some((worktree, old_path, is_dir)) = worktree_store
-            .read(cx)
-            .worktree_and_entry_for_id(entry_id, cx)
-            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir()))
-        else {
-            return Task::ready(Err(anyhow!(format!("No worktree for entry {entry_id:?}"))));
-        };
-
-        let worktree_id = worktree.read(cx).id();
-        let is_root_entry = self.entry_is_worktree_root(entry_id, cx);
-
-        let lsp_store = self.lsp_store().downgrade();
-        cx.spawn(async move |project, cx| {
-            let (old_abs_path, new_abs_path) = {
-                let root_path = worktree.read_with(cx, |this, _| this.abs_path());
-                let new_abs_path = if is_root_entry {
-                    root_path
-                        .parent()
-                        .unwrap()
-                        .join(new_path.path.as_std_path())
-                } else {
-                    root_path.join(&new_path.path.as_std_path())
-                };
-                (root_path.join(old_path.as_std_path()), new_abs_path)
-            };
-            let transaction = LspStore::will_rename_entry(
-                lsp_store.clone(),
-                worktree_id,
-                &old_abs_path,
-                &new_abs_path,
-                is_dir,
-                cx.clone(),
-            )
-            .await;
-
-            let entry = worktree_store
-                .update(cx, |worktree_store, cx| {
-                    worktree_store.rename_entry(entry_id, new_path.clone(), cx)
-                })
-                .await?;
-
-            project
-                .update(cx, |_, cx| {
-                    cx.emit(Event::EntryRenamed {
-                        transaction,
-                        new_project_path: new_path.clone(),
-                        old_abs_path: old_abs_path.clone(),
-                        new_abs_path: new_abs_path.clone(),
-                    });
-                })
-                .ok();
-
-            lsp_store
-                .read_with(cx, |this, _| {
-                    this.did_rename_entry(worktree_id, &old_abs_path, &new_abs_path, is_dir);
-                })
-                .ok();
-            Ok(entry)
-        })
+        self.worktree_store
+            .update(cx, |store, cx| store.rename_entry(entry_id, new_path, cx))
     }
 
     #[inline]
@@ -2849,9 +2779,8 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<TrashId>>> {
-        self.remove_entry(entry_id, cx, |worktree, entry_id, cx| {
-            worktree.trash_entry(entry_id, cx)
-        })
+        self.worktree_for_entry(entry_id, cx)?
+            .update(cx, |tree, cx| tree.trash_entry(entry_id, cx))
     }
 
     #[inline]
@@ -2860,51 +2789,8 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        self.remove_entry(entry_id, cx, |worktree, entry_id, cx| {
-            worktree.delete_entry(entry_id, cx)
-        })
-    }
-
-    fn remove_entry<T: 'static>(
-        &mut self,
-        entry_id: ProjectEntryId,
-        cx: &mut Context<Self>,
-        remove: impl 'static
-        + FnOnce(
-            &mut Worktree,
-            ProjectEntryId,
-            &mut Context<Worktree>,
-        ) -> Option<Task<Result<T>>>,
-    ) -> Option<Task<Result<T>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        let snapshot = worktree.read(cx);
-        let entry = snapshot.entry_for_id(entry_id)?;
-        let path = snapshot.absolutize(&entry.path);
-        let expected_path = entry.path.clone();
-        let is_dir = entry.is_dir();
-        let worktree_id = snapshot.id();
-        cx.emit(Event::DeletedEntry(worktree_id, entry_id));
-        Some(self.lsp_store().update(cx, |store, cx| {
-            store.run_file_operation(
-                lsp_store::FileOperation::Delete,
-                worktree_id,
-                &path,
-                is_dir,
-                cx,
-                move |cx| {
-                    worktree.update(cx, |worktree, cx| {
-                        if !worktree
-                            .entry_for_id(entry_id)
-                            .is_some_and(|entry| entry.path == expected_path)
-                        {
-                            return Task::ready(Err(anyhow!("Entry changed before deletion")));
-                        }
-                        remove(worktree, entry_id, cx)
-                            .unwrap_or_else(|| Task::ready(Err(anyhow!("Entry no longer exists"))))
-                    })
-                },
-            )
-        }))
+        self.worktree_for_entry(entry_id, cx)?
+            .update(cx, |tree, cx| tree.delete_entry(entry_id, cx))
     }
 
     #[inline]
@@ -3626,20 +3512,9 @@ impl Project {
         reason: lsp::TextDocumentSaveReason,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        if let Some(will_save) = self
-            .lsp_store
-            .update(cx, |store, cx| store.will_save_buffer(&buffer, reason, cx))
-        {
-            let buffer_store = self.buffer_store.clone();
-            return cx.spawn(async move |_, cx| {
-                will_save.await?;
-                buffer_store
-                    .update(cx, |store, cx| store.save_buffer(buffer, cx))
-                    .await
-            });
-        }
-        self.buffer_store
-            .update(cx, |store, cx| store.save_buffer(buffer, cx))
+        self.buffer_store.update(cx, |store, cx| {
+            store.save_buffer_with_reason(buffer, reason, cx)
+        })
     }
 
     pub fn save_buffer_as(
@@ -4183,6 +4058,19 @@ impl Project {
                     .telemetry()
                     .report_discovered_project_type_events(*worktree_id, changes);
                 cx.emit(Event::WorktreeUpdatedEntries(*worktree_id, changes.clone()))
+            }
+            WorktreeStoreEvent::EntryRenamed {
+                transaction,
+                new_project_path,
+                old_abs_path,
+                new_abs_path,
+            } => {
+                cx.emit(Event::EntryRenamed {
+                    transaction: transaction.clone(),
+                    new_project_path: new_project_path.clone(),
+                    old_abs_path: old_abs_path.clone(),
+                    new_abs_path: new_abs_path.clone(),
+                });
             }
             WorktreeStoreEvent::WorktreeDeletedEntry(worktree_id, id) => {
                 cx.emit(Event::DeletedEntry(*worktree_id, *id))

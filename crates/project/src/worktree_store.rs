@@ -36,7 +36,9 @@ use worktree::{
     WorktreeId,
 };
 
-use crate::{ProjectPath, trusted_worktrees::TrustedWorktrees};
+use crate::{
+    ProjectPath, ProjectTransaction, lsp_store::LspStore, trusted_worktrees::TrustedWorktrees,
+};
 
 /// The current paths for a project's worktrees. Each folder path has a corresponding
 /// main worktree path at the same position. The two lists are always the
@@ -278,6 +280,7 @@ pub struct LargestWorktreeDiagnostics {
 }
 
 pub struct WorktreeStore {
+    lsp_store: Option<WeakEntity<LspStore>>,
     next_entry_id: Arc<AtomicUsize>,
     next_worktree_id: WorktreeIdCounter,
     downstream_client: Option<(AnyProtoClient, u64)>,
@@ -300,6 +303,12 @@ pub enum WorktreeStoreEvent {
     WorktreeUpdatedEntries(WorktreeId, UpdatedEntriesSet),
     WorktreeUpdatedGitRepositories(WorktreeId, UpdatedGitRepositoriesSet),
     WorktreeDeletedEntry(WorktreeId, ProjectEntryId),
+    EntryRenamed {
+        transaction: ProjectTransaction,
+        new_project_path: ProjectPath,
+        old_abs_path: PathBuf,
+        new_abs_path: PathBuf,
+    },
     WorktreeUpdatedRootRepoCommonDir(WorktreeId),
 }
 
@@ -326,6 +335,7 @@ impl WorktreeStore {
         next_worktree_id: WorktreeIdCounter,
     ) -> Self {
         Self {
+            lsp_store: None,
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
@@ -346,6 +356,7 @@ impl WorktreeStore {
         next_worktree_id: WorktreeIdCounter,
     ) -> Self {
         Self {
+            lsp_store: None,
             next_entry_id: Default::default(),
             next_worktree_id,
             loading_worktrees: Default::default(),
@@ -631,18 +642,23 @@ impl WorktreeStore {
                 let old_abs_path = old_worktree.read(cx).absolutize(&old_entry.path);
                 let new_abs_path = new_worktree.read(cx).absolutize(&new_project_path.path);
                 let fs = fs.clone();
-                let copy = cx.background_spawn(async move {
-                    copy_recursive(
-                        fs.as_ref(),
-                        &old_abs_path,
-                        &new_abs_path,
-                        Default::default(),
-                    )
-                    .await
-                });
-
+                let hook = new_worktree
+                    .read(cx)
+                    .as_local()
+                    .and_then(|tree| tree.will_create_entry(&new_abs_path, old_entry.is_dir(), cx));
                 cx.spawn(async move |_, cx| {
-                    copy.await?;
+                    let did_create = worktree::prepare_file_operation(hook).await?;
+                    cx.background_spawn(async move {
+                        copy_recursive(
+                            fs.as_ref(),
+                            &old_abs_path,
+                            &new_abs_path,
+                            Default::default(),
+                        )
+                        .await
+                    })
+                    .await?;
+                    did_create();
                     new_worktree
                         .update(cx, |this, cx| {
                             this.as_local_mut().unwrap().refresh_entry(
@@ -701,23 +717,96 @@ impl WorktreeStore {
             return Task::ready(Err(anyhow!("no such worktree")));
         };
 
+        let worktree_id = old_worktree.read(cx).id();
+        let old_abs_path = old_worktree.read(cx).absolutize(&old_entry.path);
+        let new_root = new_worktree.read(cx).abs_path();
+        let is_root_entry = new_worktree
+            .read(cx)
+            .root_entry()
+            .is_some_and(|entry| entry.id == entry_id);
+        let new_abs_path = if is_root_entry {
+            let Some(parent) = new_root.parent() else {
+                return Task::ready(Err(anyhow!("no parent for path {new_root:?}")));
+            };
+            parent.join(new_project_path.path.as_std_path())
+        } else {
+            new_worktree.read(cx).absolutize(&new_project_path.path)
+        };
+        if old_abs_path == new_abs_path {
+            return Task::ready(Ok(CreatedEntry::Included(old_entry)));
+        }
+        let hook = self.lsp_store().and_then(|store| {
+            store.read(cx).rename_operation(
+                worktree_id,
+                new_project_path.worktree_id,
+                &old_abs_path,
+                &new_abs_path,
+                old_entry.is_dir(),
+                cx,
+            )
+        });
+        cx.spawn(async move |store, cx| {
+            let verify_source = hook.is_some();
+            let did_rename = worktree::prepare_file_operation(hook).await?;
+            if verify_source && let Some(fs) = store.read_with(cx, |store, _| store.fs())? {
+                let metadata = fs
+                    .metadata(&old_abs_path)
+                    .await?
+                    .context("Rename source no longer exists")?;
+                anyhow::ensure!(
+                    metadata.inode == old_entry.inode && metadata.is_dir == old_entry.is_dir(),
+                    "Entry changed before rename"
+                );
+            }
+            let entry = store
+                .update(cx, |store, cx| {
+                    let current = store
+                        .entry_for_id(entry_id, cx)
+                        .context("Entry no longer exists")?;
+                    anyhow::ensure!(
+                        current.path == old_entry.path
+                            && current.inode == old_entry.inode
+                            && old_worktree.read(cx).absolutize(&current.path) == old_abs_path
+                            && new_worktree.read(cx).abs_path() == new_root,
+                        "Entry changed before rename"
+                    );
+                    anyhow::Ok(store.perform_rename(
+                        old_entry,
+                        new_worktree,
+                        new_project_path.clone(),
+                        old_abs_path.clone(),
+                        new_abs_path.clone(),
+                        is_root_entry,
+                        cx,
+                    ))
+                })??
+                .await?;
+            let transaction = did_rename();
+            store.update(cx, |_, cx| {
+                cx.emit(WorktreeStoreEvent::EntryRenamed {
+                    transaction,
+                    new_project_path,
+                    old_abs_path,
+                    new_abs_path,
+                })
+            })?;
+            Ok(entry)
+        })
+    }
+
+    fn perform_rename(
+        &self,
+        old_entry: Entry,
+        new_worktree: Entity<Worktree>,
+        new_project_path: ProjectPath,
+        abs_old_path: PathBuf,
+        abs_new_path: PathBuf,
+        is_root_entry: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<CreatedEntry>> {
+        let entry_id = old_entry.id;
         match &self.state {
             WorktreeStoreState::Local { fs } => {
-                let abs_old_path = old_worktree.read(cx).absolutize(&old_entry.path);
-                let new_worktree_ref = new_worktree.read(cx);
-                let is_root_entry = new_worktree_ref
-                    .root_entry()
-                    .is_some_and(|e| e.id == entry_id);
-                let abs_new_path = if is_root_entry {
-                    let abs_path = new_worktree_ref.abs_path();
-                    let Some(root_parent_path) = abs_path.parent() else {
-                        return Task::ready(Err(anyhow!("no parent for path {:?}", abs_path)));
-                    };
-                    root_parent_path.join(new_project_path.path.as_std_path())
-                } else {
-                    new_worktree_ref.absolutize(&new_project_path.path)
-                };
-
                 let fs = fs.clone();
                 let case_sensitive = new_worktree
                     .read(cx)
@@ -1036,6 +1125,37 @@ impl WorktreeStore {
         })
     }
 
+    pub(crate) fn set_lsp_store(&mut self, store: WeakEntity<LspStore>, cx: &mut Context<Self>) {
+        self.lsp_store = Some(store);
+        for worktree in self.worktrees() {
+            self.install_file_operation_hook(&worktree, cx);
+        }
+    }
+
+    pub(crate) fn lsp_store(&self) -> Option<Entity<LspStore>> {
+        self.lsp_store.as_ref()?.upgrade()
+    }
+
+    fn install_file_operation_hook(&self, worktree: &Entity<Worktree>, cx: &mut App) {
+        let Some(store) = self.lsp_store.clone() else {
+            return;
+        };
+        worktree.update(cx, |tree, _| {
+            let worktree_id = tree.id();
+            if let Some(tree) = tree.as_local_mut() {
+                tree.set_file_operation_hook(Box::new(move |operation, path, is_dir, cx| {
+                    store.upgrade()?.read(cx).file_operation(
+                        operation,
+                        worktree_id,
+                        path,
+                        is_dir,
+                        cx,
+                    )
+                }));
+            }
+        });
+    }
+
     pub fn add(&mut self, worktree: &Entity<Worktree>, cx: &mut Context<Self>) {
         let worktree_id = worktree.read(cx).id();
         debug_assert!(self.worktrees().all(|w| w.read(cx).id() != worktree_id));
@@ -1047,6 +1167,7 @@ impl WorktreeStore {
             WorktreeHandle::Weak(worktree.downgrade())
         };
         self.worktrees.push(handle);
+        self.install_file_operation_hook(worktree, cx);
 
         cx.emit(WorktreeStoreEvent::WorktreeAdded(worktree.clone()));
         self.send_project_updates(cx);

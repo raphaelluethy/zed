@@ -49,6 +49,12 @@ message SaveBuffer {
   uint64 buffer_id = 2;
   repeated VectorClockEntry version = 3;
   optional ProjectPath new_path = 4;
+  enum Reason {
+    Manual = 0;
+    AfterDelay = 1;
+    FocusOut = 2;
+  }
+  Reason reason = 5;
 }
 
 message CloseBuffer {

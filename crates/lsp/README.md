@@ -9,15 +9,15 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 - Workspace symbol, reference, declaration, definition, implementation and type definition requests collect partial results in arrival order. Each request accepts up to 100,000 items and 16 MiB of progress messages. Exceeding either limit fails the streamed result. A nonempty final result takes precedence to avoid duplicates.
 - A server advertising `rangesSupport` receives a single `textDocument/rangesFormatting` request for multiple selections. Other servers receive individual range requests. A folding refresh invalidates the requesting server's cached ranges.
 - Zed honors static `openClose` and independent `didOpen` and `didClose` selectors. It opens matching buffers when a server registers late. If a server leaves synchronization unspecified, Zed keeps sending open and close notifications.
-- For open local project buffers, save participants run before persistence. The client shares a 1.5-second wait budget across servers and discards edits if the document changes while a request is pending.
-- Project create, rename, trash and delete operations match file or folder filters. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path.
+- Save participants run on the host before persistence, including direct buffer saves and Save As. Save As uses the open document URI for save participants and the destination URI for creation hooks. The client discards stale edits and limits each save or file operation to 1.5 seconds of server request time.
+- Create, copy, restore, rename, trash and delete operations match file or folder filters on the host. Renames match either path. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path and respect each watcher’s event mask.
 - Configuration requests preserve item order and return null for missing sections. Exact keys take precedence over dotted lookup. An absent or empty section returns the scoped settings object.
 - A failed workspace edit returns `applied: false` and a reason. Earlier operations in the same edit may already have succeeded. The client does not promise rollback.
 - JSON-RPC requests keep string and integer IDs distinct. Server telemetry events are discarded before RPC logging.
 
 ## Coverage boundaries
 
-The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
+The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Raw filesystem writes and server-initiated resource operations bypass user file operation hooks. Partial result support depends on the request. Notebook synchronization and inline completions currently require local language servers.
 
 ## Regression checks
 
