@@ -1306,6 +1306,17 @@ impl Buffer {
         self.history.undo_stack.last()
     }
 
+    pub fn are_latest_undo_transactions(
+        &self,
+        previous: TransactionId,
+        latest: TransactionId,
+    ) -> bool {
+        matches!(
+            self.history.undo_stack.as_slice(),
+            [.., first, second] if first.transaction_id() == previous && second.transaction_id() == latest
+        )
+    }
+
     pub fn peek_redo_stack(&self) -> Option<&HistoryEntry> {
         self.history.redo_stack.last()
     }

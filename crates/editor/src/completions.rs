@@ -1087,11 +1087,23 @@ impl Editor {
 
         // After the code completion is finished, we should finalize the last transaction.
         // This ensure vim/helix not group the edits together.
-        self.buffer
-            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        let multi_buffer = self.buffer.clone();
+        multi_buffer.update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        let command_selections = tx_id.is_none().then(|| {
+            (
+                self.selections.disjoint_anchors_arc(),
+                self.add_selections_state.clone(),
+            )
+        });
 
         Some(cx.spawn_in(window, async move |editor, cx| {
-            let additional_edits_tx = apply_edits.await?;
+            let tx_id = if let Some(mut transaction) = apply_edits.await? {
+                multi_buffer.update(cx, |buffer, cx| {
+                    buffer.record_buffer_transaction(&buffer_handle, &mut transaction, tx_id, cx)
+                })
+            } else {
+                tx_id
+            };
 
             // The server may have supplied the command during completionItem/resolve.
             if !intent.is_compose()
@@ -1103,12 +1115,31 @@ impl Editor {
                 })
             {
                 let title = command.lsp_action.title().to_owned();
-                let project_transaction = lsp_store
+                let mut project_transaction = lsp_store
                     .update(cx, |lsp_store, cx| {
-                        lsp_store.apply_code_action(buffer_handle, command, false, cx)
+                        lsp_store.apply_code_action(buffer_handle.clone(), command, true, cx)
                     })
                     .await
                     .context("applying post-completion command")?;
+                // Multi-file commands have their own undo group in the project transaction view.
+                if project_transaction.0.len() == 1
+                    && let Some(transaction) = project_transaction.0.get_mut(&buffer_handle)
+                {
+                    let command_id = multi_buffer.update(cx, |buffer, cx| {
+                        buffer.record_buffer_transaction(&buffer_handle, transaction, tx_id, cx)
+                    });
+                    if let Some(command_id) = command_id
+                        && let Some((selections, add_selections_state)) = command_selections
+                    {
+                        editor.update(cx, |editor, _| {
+                            editor.selection_history.insert_transaction(
+                                command_id,
+                                selections,
+                                add_selections_state,
+                            );
+                        })?;
+                    }
+                }
                 if let Some(workspace) = editor.read_with(cx, |editor, _| editor.workspace())? {
                     Self::open_project_transaction(
                         &editor,
@@ -1119,18 +1150,6 @@ impl Editor {
                     )
                     .await?;
                 }
-            }
-
-            if let Some(tx_id) = tx_id
-                && let Some(additional_edits_tx) = additional_edits_tx
-            {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.buffer.update(cx, |buffer, cx| {
-                            buffer.merge_transactions(additional_edits_tx.id, tx_id, cx)
-                        });
-                    })
-                    .context("merge transactions")?;
             }
 
             Ok(())

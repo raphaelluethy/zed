@@ -4051,6 +4051,54 @@ async fn test_random_multibuffer(cx: &mut TestAppContext, mut rng: StdRng) {
 }
 
 #[gpui::test]
+fn test_record_buffer_transaction_after_async_edit(cx: &mut App) {
+    let settings = SettingsStore::test(cx);
+    cx.set_global(settings);
+    let buffer = cx.new(|cx| Buffer::local("a", cx));
+    let multi_buffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+    multi_buffer.update(cx, |multi_buffer, cx| {
+        multi_buffer.set_excerpts_for_path(
+            PathKey::sorted(0),
+            buffer.clone(),
+            [Point::zero()..buffer.read(cx).max_point()],
+            0,
+            cx,
+        );
+        let edit = |text: &'static str, cx: &mut App| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, text)], None, cx);
+                buffer
+                    .finalize_last_transaction()
+                    .expect("buffer edit")
+                    .clone()
+            })
+        };
+        let mut first = edit("b", cx);
+        let first_id = multi_buffer.record_buffer_transaction(&buffer, &mut first, None, cx);
+        let mut second = edit("c", cx);
+        assert_eq!(
+            multi_buffer.record_buffer_transaction(&buffer, &mut second, first_id, cx),
+            first_id
+        );
+        assert_eq!(second.id, first.id);
+        assert_eq!(buffer.read(cx).text(), "cba");
+
+        edit("d", cx);
+        let mut delayed = edit("e", cx);
+        multi_buffer.record_buffer_transaction(&buffer, &mut delayed, first_id, cx);
+        multi_buffer.undo(cx);
+        assert_eq!(buffer.read(cx).text(), "dcba");
+        multi_buffer.undo(cx);
+        assert_eq!(buffer.read(cx).text(), "a");
+
+        let mut after_undo = edit("f", cx);
+        multi_buffer.record_buffer_transaction(&buffer, &mut after_undo, first_id, cx);
+        multi_buffer.undo(cx);
+        assert_eq!(buffer.read(cx).text(), "a");
+    });
+}
+
+#[gpui::test]
 fn test_history(cx: &mut App) {
     let test_settings = SettingsStore::test(cx);
     cx.set_global(test_settings);
