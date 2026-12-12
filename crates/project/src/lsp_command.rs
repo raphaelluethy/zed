@@ -1003,31 +1003,40 @@ impl LspCommand for PrepareRename {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<PrepareRenameResponse> {
-        buffer.read_with(&cx, |buffer, _| match message {
-            Some(lsp::PrepareRenameResponse::Range(range))
-            | Some(lsp::PrepareRenameResponse::RangeWithPlaceholder { range, .. }) => {
-                let Range { start, end } = range_from_lsp(range);
-                if buffer.clip_point_utf16(start, Bias::Left) == start.0
-                    && buffer.clip_point_utf16(end, Bias::Left) == end.0
-                {
-                    Ok(PrepareRenameResponse::Success {
-                        range: buffer.anchor_after(start)..buffer.anchor_before(end),
-                        language_server_id: Some(server_id),
-                    })
-                } else {
-                    Ok(PrepareRenameResponse::InvalidPosition)
+        buffer.read_with(&cx, |buffer, _| {
+            let (range, placeholder) = match message {
+                Some(lsp::PrepareRenameResponse::Range(range)) => (range, None),
+                Some(lsp::PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }) => {
+                    (range, Some(placeholder))
                 }
-            }
-            Some(lsp::PrepareRenameResponse::DefaultBehavior { .. }) => {
-                let snapshot = buffer.snapshot();
-                let (range, _) = snapshot.surrounding_word(self.position, None);
-                let range = snapshot.anchor_after(range.start)..snapshot.anchor_before(range.end);
-                Ok(PrepareRenameResponse::Success {
-                    range,
-                    language_server_id: Some(server_id),
+                Some(lsp::PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: true,
+                }) => {
+                    let snapshot = buffer.snapshot();
+                    let (range, _) = snapshot.surrounding_word(self.position, None);
+                    return Ok(PrepareRenameResponse::Success {
+                        range: snapshot.anchor_after(range.start)
+                            ..snapshot.anchor_before(range.end),
+                        placeholder: None,
+                        language_server_id: Some(server_id),
+                    });
+                }
+                Some(lsp::PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: false,
                 })
+                | None => return Ok(PrepareRenameResponse::InvalidPosition),
+            };
+            let Range { start, end } = range_from_lsp(range);
+            if buffer.clip_point_utf16(start, Bias::Left) != start.0
+                || buffer.clip_point_utf16(end, Bias::Left) != end.0
+            {
+                return Ok(PrepareRenameResponse::InvalidPosition);
             }
-            None => Ok(PrepareRenameResponse::InvalidPosition),
+            Ok(PrepareRenameResponse::Success {
+                range: buffer.anchor_after(start)..buffer.anchor_before(end),
+                placeholder,
+                language_server_id: Some(server_id),
+            })
         })
     }
 
@@ -1073,6 +1082,7 @@ impl LspCommand for PrepareRename {
         match response {
             PrepareRenameResponse::Success {
                 range,
+                placeholder,
                 language_server_id,
             } => proto::PrepareRenameResponse {
                 can_rename: true,
@@ -1080,6 +1090,7 @@ impl LspCommand for PrepareRename {
                 start: Some(language::proto::serialize_anchor(&range.start)),
                 end: Some(language::proto::serialize_anchor(&range.end)),
                 version: serialize_version(buffer_version),
+                placeholder,
                 language_server_id: language_server_id.map(LanguageServerId::to_proto),
             },
             PrepareRenameResponse::OnlyUnpreparedRenameSupported => proto::PrepareRenameResponse {
@@ -1088,6 +1099,7 @@ impl LspCommand for PrepareRename {
                 start: None,
                 end: None,
                 version: vec![],
+                placeholder: None,
                 language_server_id: None,
             },
             PrepareRenameResponse::InvalidPosition => proto::PrepareRenameResponse {
@@ -1096,6 +1108,7 @@ impl LspCommand for PrepareRename {
                 start: None,
                 end: None,
                 version: vec![],
+                placeholder: None,
                 language_server_id: None,
             },
         }
@@ -1120,6 +1133,7 @@ impl LspCommand for PrepareRename {
             ) {
                 Ok(PrepareRenameResponse::Success {
                     range: start..end,
+                    placeholder: message.placeholder,
                     language_server_id: message
                         .language_server_id
                         .map(LanguageServerId::from_proto),

@@ -492,6 +492,7 @@ impl ProjectPath {
 pub enum PrepareRenameResponse {
     Success {
         range: Range<Anchor>,
+        placeholder: Option<String>,
         language_server_id: Option<LanguageServerId>,
     },
     OnlyUnpreparedRenameSupported,

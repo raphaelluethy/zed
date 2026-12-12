@@ -1613,6 +1613,7 @@ struct SnippetState {
 
 pub struct RenameTarget {
     range: Range<text::Anchor>,
+    placeholder: Option<String>,
     language_server_id: Option<LanguageServerId>,
 }
 
@@ -8201,6 +8202,7 @@ impl Editor {
             let rename_target = prepare_rename.await?;
             if let Some(RenameTarget {
                 range: rename_range,
+                placeholder,
                 language_server_id,
             }) = rename_target
             {
@@ -8241,13 +8243,13 @@ impl Editor {
 
                     drop(buffer);
 
-                    // Position the selection in the rename editor so that it matches the current selection.
+                    let initial_name = placeholder.as_deref().unwrap_or(&old_name);
                     this.show_local_selections = false;
                     let rename_editor = cx.new(|cx| {
                         let mut editor = Editor::single_line(window, cx);
                         editor.buffer.update(cx, |buffer, cx| {
                             buffer.edit(
-                                [(MultiBufferOffset(0)..MultiBufferOffset(0), old_name.clone())],
+                                [(MultiBufferOffset(0)..MultiBufferOffset(0), initial_name)],
                                 None,
                                 cx,
                             )
@@ -8269,7 +8271,9 @@ impl Editor {
                                     tail_offset_in_rename_range..head_offset_in_rename_range
                                 }
                             };
-                        if rename_selection_range.end.0 > old_name.len() {
+                        if initial_name != old_name.as_ref()
+                            || rename_selection_range.end.0 > initial_name.len()
+                        {
                             editor.select_all(&SelectAll, window, cx);
                         } else {
                             editor.change_selections(Default::default(), window, cx, |s| {
@@ -12254,9 +12258,11 @@ impl SemanticsProvider for WeakEntity<Project> {
                 Ok(match task.await? {
                     PrepareRenameResponse::Success {
                         range,
+                        placeholder,
                         language_server_id,
                     } => Some(RenameTarget {
                         range,
+                        placeholder,
                         language_server_id,
                     }),
                     PrepareRenameResponse::InvalidPosition => None,
@@ -12271,6 +12277,7 @@ impl SemanticsProvider for WeakEntity<Project> {
                             Some(RenameTarget {
                                 range: snapshot.anchor_before(range.start)
                                     ..snapshot.anchor_after(range.end),
+                                placeholder: None,
                                 language_server_id: None,
                             })
                         })

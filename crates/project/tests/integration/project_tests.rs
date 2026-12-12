@@ -11840,6 +11840,7 @@ async fn test_prepare_rename_prefers_server_with_prepare_support(cx: &mut gpui::
     let PrepareRenameResponse::Success {
         range,
         language_server_id,
+        placeholder: None,
     } = response
     else {
         panic!("expected the prepare-capable server to serve the request, got {response:?}");
@@ -12746,6 +12747,36 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
     let fake_server = fake_servers.next().await.unwrap();
     cx.executor().run_until_parked();
 
+    for default_behavior in [false, true] {
+        let _requests = fake_server
+            .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(
+                move |_, _| async move {
+                    Ok(Some(lsp::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior,
+                    }))
+                },
+            );
+        let response = project
+            .update(cx, |project, cx| {
+                project.prepare_rename(buffer.clone(), 7, cx)
+            })
+            .await
+            .expect("prepare rename failed");
+        if default_behavior {
+            let PrepareRenameResponse::Success {
+                range,
+                placeholder: None,
+                ..
+            } = response
+            else {
+                panic!("expected default identifier range, got {response:?}");
+            };
+            assert_eq!(buffer.update(cx, |buffer, _| range.to_offset(buffer)), 6..9);
+        } else {
+            assert!(matches!(response, PrepareRenameResponse::InvalidPosition));
+        }
+    }
+
     let response = project.update(cx, |project, cx| {
         project.prepare_rename(buffer.clone(), 7, cx)
     });
@@ -12756,10 +12787,10 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
                 uri!("file:///dir/one.rs")
             );
             assert_eq!(params.position, lsp::Position::new(0, 7));
-            Ok(Some(lsp::PrepareRenameResponse::Range(lsp::Range::new(
-                lsp::Position::new(0, 6),
-                lsp::Position::new(0, 9),
-            ))))
+            Ok(Some(lsp::PrepareRenameResponse::RangeWithPlaceholder {
+                range: lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9)),
+                placeholder: "One".into(),
+            }))
         })
         .next()
         .await
@@ -12767,6 +12798,7 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
     let response = response.await.unwrap();
     let PrepareRenameResponse::Success {
         range,
+        placeholder,
         language_server_id,
     } = response
     else {
@@ -12774,6 +12806,7 @@ async fn test_rename(cx: &mut gpui::TestAppContext) {
     };
     let range = buffer.update(cx, |buffer, _| range.to_offset(buffer));
     assert_eq!(range, 6..9);
+    assert_eq!(placeholder.as_deref(), Some("One"));
 
     let response = project.update(cx, |project, cx| {
         project.perform_rename(

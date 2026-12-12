@@ -547,6 +547,7 @@ message PrepareRenameResponse {
   repeated VectorClockEntry version = 4;
   bool only_unprepared_rename_supported = 5;
   optional uint64 language_server_id = 6;
+  optional string placeholder = 7;
 }
 
 message PerformRename {
