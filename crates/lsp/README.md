@@ -7,15 +7,15 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 - Initialization offers UTF-16 positions. A different encoding from the server fails initialization to prevent edits at incorrect offsets.
 - Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references and linked editing. Local type hierarchy preserves each server's opaque items through follow-up requests.
 - A server advertising `rangesSupport` receives a single `textDocument/rangesFormatting` request for multiple selections. Other servers receive individual range requests. A folding refresh invalidates the requesting server's cached ranges.
-- For open local project buffers, save participants run before persistence. The client shares a 1.5-second wait budget across servers and discards edits if the document changes while a request is pending.
-- Project create, rename, trash and delete operations match file or folder filters. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path.
+- Save participants run on the host before persistence, including direct buffer saves and Save As. Save As uses the open document URI for save participants and the destination URI for creation hooks. The client discards stale edits and limits each save or file operation to 1.5 seconds of server request time.
+- Create, copy, restore, rename, trash and delete operations match file or folder filters on the host. Renames match either path. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path and respect each watcher’s event mask.
 - Configuration requests preserve item order and return null for missing sections. Exact keys take precedence over dotted lookup. An absent or empty section returns the scoped settings object.
 - A failed workspace edit returns `applied: false` and a reason. Earlier operations in the same edit may already have succeeded. The client does not promise rollback.
 - JSON-RPC requests keep string and integer IDs distinct. Server telemetry events are discarded before RPC logging.
 
 ## Coverage boundaries
 
-The project associates buffers with servers by language and worktree. Dynamic selectors for `didOpen` and `didClose` do not independently control that association. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. Type hierarchy navigation currently requires a local project. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
+The project associates buffers with servers by language and worktree. Dynamic selectors for `didOpen` and `didClose` do not independently control that association. Raw filesystem writes and server-initiated resource operations bypass user file operation hooks. Type hierarchy navigation currently requires a local project. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
 
 ## Regression checks
 

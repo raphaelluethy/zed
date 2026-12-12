@@ -216,7 +216,12 @@ pub trait Fs: Send + Sync {
     fn subscribe_to_jobs(&self) -> JobEventReceiver;
 
     /// Returns the original absolute path of the item identified by `trash_id`.
-    fn original_path_for_trash_id(&self, trash_id: TrashId) -> Option<PathBuf>;
+    fn original_path_for_trash_id(&self, trash_id: TrashId) -> Option<PathBuf> {
+        self.trashed_entry(trash_id).map(|(path, _)| path)
+    }
+
+    /// The original absolute path and whether the trashed item was a directory.
+    fn trashed_entry(&self, trash_id: TrashId) -> Option<(PathBuf, bool)>;
 
     /// Restores the item identified by `trash_id`, moving it from the system's
     /// trash back to its original path.
@@ -245,19 +250,19 @@ struct TrashedEntry {
     pub name: OsString,
     /// Absolute path to the parent directory at the time of trashing.
     pub original_parent: PathBuf,
+    is_dir: bool,
 }
 
-impl From<trash::TrashItem> for TrashedEntry {
-    fn from(item: trash::TrashItem) -> Self {
+impl TrashedEntry {
+    fn new(item: trash::TrashItem, is_dir: bool) -> Self {
         Self {
             id: item.id,
             name: item.name,
             original_parent: item.original_parent,
+            is_dir,
         }
     }
-}
 
-impl TrashedEntry {
     fn into_trash_item(self) -> trash::TrashItem {
         trash::TrashItem {
             id: self.id,
@@ -1052,10 +1057,12 @@ impl Fs for RealFs {
         // its target and leave the link behind.
         let path = std::path::absolute(path).context("Could not make the path absolute")?;
 
-        let entry = smol::unblock(move || trash::delete_with_info(path))
-            .await
-            .context("Could not trash file or dir")?
-            .into();
+        let entry = smol::unblock(move || {
+            let is_dir = path.is_dir();
+            trash::delete_with_info(path).map(|item| TrashedEntry::new(item, is_dir))
+        })
+        .await
+        .context("Could not trash file or dir")?;
 
         Ok(self.trash.lock().insert(entry))
     }
@@ -1546,11 +1553,11 @@ impl Fs for RealFs {
         res
     }
 
-    fn original_path_for_trash_id(&self, trash_id: TrashId) -> Option<PathBuf> {
+    fn trashed_entry(&self, trash_id: TrashId) -> Option<(PathBuf, bool)> {
         self.trash
             .lock()
             .get(trash_id)
-            .map(|entry| entry.original_parent.join(&entry.name))
+            .map(|entry| (entry.original_parent.join(&entry.name), entry.is_dir))
     }
 
     async fn restore(&self, trash_id: TrashId) -> std::result::Result<PathBuf, TrashRestoreError> {
@@ -3492,7 +3499,8 @@ impl Fs for FakeFs {
         let normalized_path = normalize_path(path);
         let parent_path = normalized_path.parent().context("cannot remove the root")?;
         let base_name = normalized_path.file_name().unwrap();
-        let result = if self.is_dir(path).await {
+        let is_dir = self.is_dir(path).await;
+        let result = if is_dir {
             self.remove_dir_inner(path, options).await?
         } else {
             self.remove_file_inner(path, options).await?
@@ -3504,6 +3512,7 @@ impl Fs for FakeFs {
                     id: base_name.to_str().unwrap().into(),
                     name: base_name.to_str().unwrap().into(),
                     original_parent: parent_path.to_path_buf(),
+                    is_dir,
                 };
 
                 let trash_id = self
@@ -3826,13 +3835,13 @@ impl Fs for FakeFs {
         receiver
     }
 
-    fn original_path_for_trash_id(&self, trash_id: TrashId) -> Option<PathBuf> {
+    fn trashed_entry(&self, trash_id: TrashId) -> Option<(PathBuf, bool)> {
         self.state
             .lock()
             .trash
             .lock()
             .get(trash_id)
-            .map(|(entry, _)| entry.original_parent.join(&entry.name))
+            .map(|(entry, _)| (entry.original_parent.join(&entry.name), entry.is_dir))
     }
 
     async fn restore(&self, trash_id: TrashId) -> Result<PathBuf, TrashRestoreError> {
@@ -3893,22 +3902,22 @@ pub async fn copy_recursive<'a>(
             target.join(item_relative_path)
         };
         if is_dir {
-            if !options.overwrite && fs.metadata(&target_item).await.is_ok_and(|m| m.is_some()) {
-                if options.ignore_if_exists {
+            if fs.metadata(&target_item).await?.is_some() {
+                if options.overwrite {
+                    fs.remove_dir(
+                        &target_item,
+                        RemoveOptions {
+                            recursive: true,
+                            ignore_if_not_exists: true,
+                        },
+                    )
+                    .await?;
+                } else if options.ignore_if_exists {
                     continue;
                 } else {
                     anyhow::bail!("{target_item:?} already exists");
                 }
             }
-            let _ = fs
-                .remove_dir(
-                    &target_item,
-                    RemoveOptions {
-                        recursive: true,
-                        ignore_if_not_exists: true,
-                    },
-                )
-                .await;
             fs.create_dir(&target_item).await?;
         } else {
             fs.copy_file(&item, &target_item, options).await?;

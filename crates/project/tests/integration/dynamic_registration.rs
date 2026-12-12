@@ -2809,6 +2809,87 @@ async fn test_code_lens_concurrent_fetches_are_deduplicated(cx: &mut gpui::TestA
 }
 
 #[gpui::test]
+async fn test_watched_file_kinds(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+    fs.insert_tree(path!("/external"), json!({})).await;
+    let method = "workspace/didChangeWatchedFiles";
+    register_capability(
+        &server,
+        method,
+        "worktree",
+        Some(json!({ "watchers": [{
+            "globPattern": path!("/the-root/*.rs"),
+            "kind": lsp::WatchKind::Create | lsp::WatchKind::Delete,
+        }] })),
+    )
+    .await;
+    register_capability(
+        &server,
+        method,
+        "other",
+        Some(json!({ "watchers": [
+            { "globPattern": path!("**/watched.rs"), "kind": lsp::WatchKind::Delete },
+            { "globPattern": path!("/external/*.rs"), "kind": lsp::WatchKind::Change },
+            { "globPattern": path!("/the-root/*.rs"), "kind": lsp::WatchKind::empty() },
+        ] })),
+    )
+    .await;
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    server.handle_notification::<lsp::notification::DidChangeWatchedFiles, _>({
+        let changes = changes.clone();
+        move |params, _| changes.lock().extend(params.changes)
+    });
+    cx.executor().run_until_parked();
+
+    let local = Path::new(path!("/the-root/watched.rs"));
+    let external = Path::new(path!("/external/watched.rs"));
+    for path in [local, external] {
+        fs.write(path, b"first").await.expect("create watched file");
+    }
+    cx.executor().run_until_parked();
+    for path in [local, external] {
+        fs.write(path, b"second")
+            .await
+            .expect("modify watched file");
+    }
+    cx.executor().run_until_parked();
+    for path in [local, external] {
+        fs.remove_file(path, Default::default())
+            .await
+            .expect("delete watched file");
+    }
+    cx.executor().run_until_parked();
+    let event = |path: &Path, typ| lsp::FileEvent {
+        uri: Uri::from_file_path(path).expect("file URI"),
+        typ,
+    };
+    assert_eq!(
+        mem::take(&mut *changes.lock()),
+        [
+            event(local, lsp::FileChangeType::CREATED),
+            event(external, lsp::FileChangeType::CHANGED),
+            event(local, lsp::FileChangeType::DELETED),
+        ]
+    );
+
+    unregister_capabilities(&server, method, &["worktree"]).await;
+    fs.write(local, b"third")
+        .await
+        .expect("recreate watched file");
+    cx.executor().run_until_parked();
+    fs.remove_file(local, Default::default())
+        .await
+        .expect("delete watched file again");
+    cx.executor().run_until_parked();
+    assert_eq!(
+        mem::take(&mut *changes.lock()),
+        [event(local, lsp::FileChangeType::DELETED)]
+    );
+}
+
+#[gpui::test]
 async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -3859,6 +3940,541 @@ async fn test_dynamic_create_and_delete_files(cx: &mut gpui::TestAppContext) {
         deleted.files.first().expect("file").uri,
         uri!("file:///the-root/new.rs")
     );
+}
+
+fn file_operation_request<T>(payload: T) -> rpc::TypedEnvelope<T> {
+    rpc::TypedEnvelope {
+        sender_id: Default::default(),
+        original_sender_id: None,
+        message_id: 1,
+        payload,
+        received_at: std::time::Instant::now(),
+    }
+}
+
+async fn record_creations(server: &lsp::FakeLanguageServer) -> Arc<Mutex<Vec<(String, String)>>> {
+    for method in ["workspace/willCreateFiles", "workspace/didCreateFiles"] {
+        register_capability(
+            server,
+            method,
+            "create",
+            Some(json!({"filters": [
+                {"pattern": {"glob": "**/*.rs", "matches": "file"}},
+                {"pattern": {"glob": "**/folder", "matches": "folder"}}
+            ]})),
+        )
+        .await;
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    server.set_request_handler::<lsp::WillCreateFiles, _, _>({
+        let events = events.clone();
+        move |params, _| {
+            for file in params.files {
+                events.lock().push(("will".to_string(), file.uri));
+            }
+            async { Ok(None) }
+        }
+    });
+    server.handle_notification::<lsp::notification::DidCreateFiles, _>({
+        let events = events.clone();
+        move |params, _| {
+            for file in params.files {
+                events.lock().push(("did".to_string(), file.uri));
+            }
+        }
+    });
+    events
+}
+
+fn creation_events(uris: &[&str]) -> Vec<(String, String)> {
+    uris.iter()
+        .flat_map(|uri| ["will", "did"].map(|phase| (phase.to_string(), uri.to_string())))
+        .collect()
+}
+
+#[gpui::test]
+async fn test_save_participants_for_store_remote_and_save_as(cx: &mut gpui::TestAppContext) {
+    use project::buffer_store::BufferStore;
+    use rpc::{AnyProtoClient, NoopProtoClient, proto};
+
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open buffer");
+    let (store, fs, worktree_id) = project.read_with(cx, |project, cx| {
+        (
+            project.buffer_store().clone(),
+            project.fs().clone(),
+            project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id(),
+        )
+    });
+    let creations = record_creations(&server).await;
+    register_capability(
+        &server,
+        "textDocument/willSaveWaitUntil",
+        "save",
+        Some(json!({"documentSelector": [{"language": "rust"}]})),
+    )
+    .await;
+    server.set_request_handler::<lsp::WillSaveWaitUntil, _, _>(|_, _| async {
+        anyhow::bail!("save participant failed")
+    });
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "original")], None, cx));
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .expect("save after participant error");
+    assert_eq!(
+        fs.load(path!("/the-root/a.rs").as_ref())
+            .await
+            .expect("saved"),
+        "original"
+    );
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    server.set_request_handler::<lsp::WillSaveWaitUntil, _, _>({
+        let reasons = reasons.clone();
+        move |params, _| {
+            assert_eq!(
+                params.text_document.uri.as_str(),
+                uri!("file:///the-root/a.rs")
+            );
+            reasons.lock().push(params.reason);
+            async {
+                Ok(Some(vec![lsp::TextEdit {
+                    range: Default::default(),
+                    new_text: "x".into(),
+                }]))
+            }
+        }
+    });
+
+    store
+        .update(cx, |store, cx| store.save_buffer(buffer.clone(), cx))
+        .await
+        .expect("direct save");
+    store.update(cx, |store, cx| {
+        store.shared(1, AnyProtoClient::new(NoopProtoClient::new()), cx)
+    });
+    let request = proto::SaveBuffer {
+        project_id: 1,
+        buffer_id: buffer.read_with(cx, |buffer, _| buffer.remote_id().to_proto()),
+        reason: proto::save_buffer::Reason::AfterDelay as i32,
+        ..Default::default()
+    };
+    BufferStore::handle_save_buffer(
+        store.clone(),
+        file_operation_request(request.clone()),
+        cx.to_async(),
+    )
+    .await
+    .expect("remote save");
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "unsaved")], None, cx));
+    let invalid = proto::SaveBuffer {
+        new_path: Some(proto::ProjectPath {
+            worktree_id: worktree_id.to_proto(),
+            path: "../outside.rs".into(),
+        }),
+        ..request
+    };
+    assert!(
+        BufferStore::handle_save_buffer(store, file_operation_request(invalid), cx.to_async())
+            .await
+            .is_err()
+    );
+    project
+        .update(cx, |project, cx| {
+            project.save_buffer_as(buffer.clone(), (worktree_id, rel_path("new.rs")).into(), cx)
+        })
+        .await
+        .expect("Save As");
+    cx.executor().run_until_parked();
+    assert_eq!(
+        *reasons.lock(),
+        [
+            lsp::TextDocumentSaveReason::MANUAL,
+            lsp::TextDocumentSaveReason::AFTER_DELAY,
+            lsp::TextDocumentSaveReason::MANUAL,
+        ]
+    );
+    assert_eq!(
+        fs.load(path!("/the-root/a.rs").as_ref())
+            .await
+            .expect("original"),
+        "xxoriginal"
+    );
+    assert_eq!(
+        fs.load(path!("/the-root/new.rs").as_ref())
+            .await
+            .expect("saved copy"),
+        "xunsavedxxoriginal"
+    );
+    assert_eq!(
+        *creations.lock(),
+        creation_events(&[uri!("file:///the-root/new.rs")])
+    );
+}
+
+#[gpui::test]
+async fn test_copy_restore_and_remote_entry_hooks(cx: &mut gpui::TestAppContext) {
+    use project::worktree_store::WorktreeStore;
+    use rpc::{AnyProtoClient, NoopProtoClient, proto};
+
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (store, tree, fs) = project.read_with(cx, |project, cx| {
+        (
+            project.worktree_store(),
+            project.worktrees(cx).next().expect("worktree"),
+            project.fs().as_fake(),
+        )
+    });
+    let (worktree_id, source) = tree.read_with(cx, |tree, _| {
+        (
+            tree.id(),
+            tree.entry_for_path(rel_path("a.rs")).expect("source").id,
+        )
+    });
+    store.update(cx, |store, cx| {
+        store.shared(1, AnyProtoClient::new(NoopProtoClient::new()), cx)
+    });
+    let creations = record_creations(&server).await;
+    register_capability(
+        &server,
+        "workspace/didDeleteFiles",
+        "delete",
+        Some(json!({
+            "filters": [{"pattern": {"glob": "**/*"}}]
+        })),
+    )
+    .await;
+    let deletions = Arc::new(Mutex::new(Vec::new()));
+    server.handle_notification::<lsp::notification::DidDeleteFiles, _>({
+        let deletions = deletions.clone();
+        move |params, _| {
+            deletions
+                .lock()
+                .extend(params.files.into_iter().map(|file| file.uri))
+        }
+    });
+
+    project
+        .update(cx, |project, cx| {
+            project.copy_entry(source, (worktree_id, rel_path("copy.rs")).into(), cx)
+        })
+        .await
+        .expect("copy");
+    let copied = WorktreeStore::handle_copy_project_entry(
+        store.clone(),
+        file_operation_request(proto::CopyProjectEntry {
+            project_id: 1,
+            entry_id: source.to_proto(),
+            new_worktree_id: worktree_id.to_proto(),
+            new_path: "remote.rs".into(),
+        }),
+        cx.to_async(),
+    )
+    .await
+    .expect("remote copy")
+    .entry
+    .expect("copied file");
+    #[allow(deprecated)]
+    let legacy_trash = proto::DeleteProjectEntry {
+        project_id: 1,
+        entry_id: copied.id,
+        use_trash: true,
+    };
+    WorktreeStore::handle_delete_project_entry(
+        store.clone(),
+        file_operation_request(legacy_trash),
+        cx.to_async(),
+    )
+    .await
+    .expect("legacy trash");
+    assert_eq!(
+        fs.trashed_paths(),
+        [PathBuf::from(path!("/the-root/remote.rs"))]
+    );
+
+    let created = WorktreeStore::handle_create_project_entry(
+        store.clone(),
+        file_operation_request(proto::CreateProjectEntry {
+            project_id: 1,
+            worktree_id: worktree_id.to_proto(),
+            path: "folder".into(),
+            is_directory: true,
+            content: None,
+        }),
+        cx.to_async(),
+    )
+    .await
+    .expect("remote folder")
+    .entry
+    .expect("created folder");
+    let trash = WorktreeStore::handle_trash_project_entry(
+        store.clone(),
+        file_operation_request(proto::TrashProjectEntry {
+            project_id: 1,
+            entry_id: created.id,
+        }),
+        cx.to_async(),
+    )
+    .await
+    .expect("trash");
+    WorktreeStore::handle_restore_project_entry(
+        store,
+        file_operation_request(proto::RestoreProjectEntry {
+            project_id: 1,
+            worktree_id: worktree_id.to_proto(),
+            trash_id: trash.trash_id,
+        }),
+        cx.to_async(),
+    )
+    .await
+    .expect("restore");
+
+    fs.insert_tree(path!("/outside"), json!({"pasted.rs": "external"}))
+        .await;
+    tree.update(cx, |tree, cx| {
+        tree.copy_external_entries(
+            RelPath::empty_arc(),
+            vec![Path::new(path!("/outside/pasted.rs")).into()],
+            fs.clone(),
+            cx,
+        )
+    })
+    .await
+    .expect("paste");
+    assert!(
+        project
+            .update(cx, |project, cx| project.create_entry(
+                (worktree_id, rel_path("pasted.rs")),
+                false,
+                cx
+            ))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        fs.load(path!("/the-root/pasted.rs").as_ref())
+            .await
+            .expect("preserved"),
+        "external"
+    );
+    cx.executor().run_until_parked();
+    assert_eq!(
+        *creations.lock(),
+        creation_events(&[
+            uri!("file:///the-root/copy.rs"),
+            uri!("file:///the-root/remote.rs"),
+            uri!("file:///the-root/folder"),
+            uri!("file:///the-root/folder"),
+            uri!("file:///the-root/pasted.rs"),
+        ])
+    );
+    assert_eq!(
+        *deletions.lock(),
+        [
+            uri!("file:///the-root/remote.rs"),
+            uri!("file:///the-root/folder")
+        ]
+    );
+}
+
+#[gpui::test]
+async fn test_will_delete_does_not_remove_replacement(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (fs, entry_id) = project.read_with(cx, |project, cx| {
+        let tree = project.worktrees(cx).next().expect("worktree");
+        (
+            project.fs().clone(),
+            tree.read(cx)
+                .entry_for_path(rel_path("a.rs"))
+                .expect("entry")
+                .id,
+        )
+    });
+    for method in ["workspace/willDeleteFiles", "workspace/didDeleteFiles"] {
+        register_capability(
+            &server,
+            method,
+            "delete",
+            Some(json!({
+                "filters": [{"pattern": {"glob": "**/*.rs"}}]
+            })),
+        )
+        .await;
+    }
+    let path = Path::new(path!("/the-root/a.rs"));
+    server.set_request_handler::<lsp::WillDeleteFiles, _, _>({
+        let fs = fs.clone();
+        move |_, _| {
+            let fs = fs.clone();
+            async move {
+                fs.remove_file(path, Default::default()).await?;
+                fs.write(path, b"replacement").await?;
+                Ok(None)
+            }
+        }
+    });
+    let mut events = cx.events(&project);
+    let mut deleted = server.handle_notification::<lsp::notification::DidDeleteFiles, _>(|_, _| {});
+    assert!(
+        project
+            .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+            .expect("entry")
+            .await
+            .is_err()
+    );
+    cx.executor().run_until_parked();
+    assert_eq!(fs.load(path).await.expect("replacement"), "replacement");
+    assert!(deleted.try_recv().is_err());
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, Event::DeletedEntry(_, id) if id == entry_id));
+    }
+}
+
+#[gpui::test]
+async fn test_rename_matches_destination_and_skips_failed_notifications(cx: &mut TestAppContext) {
+    use project::worktree_store::WorktreeStore;
+    use rpc::{AnyProtoClient, NoopProtoClient, proto};
+
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (store, worktree_id, entry_id) = project.read_with(cx, |project, cx| {
+        let tree = project.worktrees(cx).next().expect("worktree");
+        let tree = tree.read(cx);
+        (
+            project.worktree_store(),
+            tree.id(),
+            tree.entry_for_path(rel_path("a.rs")).expect("source").id,
+        )
+    });
+    store.update(cx, |store, cx| {
+        store.shared(1, AnyProtoClient::new(NoopProtoClient::new()), cx)
+    });
+    for method in ["workspace/willRenameFiles", "workspace/didRenameFiles"] {
+        register_capability(
+            &server,
+            method,
+            "rename",
+            Some(json!({
+                "filters": [{"pattern": {"glob": "**/*.txt"}}]
+            })),
+        )
+        .await;
+    }
+    let mut requests = server.set_request_handler::<WillRenameFiles, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceEdit {
+            changes: Some(
+                [(Uri::from_str("untitled:invalid").expect("uri"), vec![])]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        }))
+    });
+    let mut notifications = server.handle_notification::<DidRenameFiles, _>(|params, _| {
+        let rename = params.files.first().expect("rename");
+        assert_eq!(rename.old_uri, uri!("file:///the-root/a.rs"));
+        assert_eq!(rename.new_uri, uri!("file:///the-root/b.txt"));
+    });
+    let entry_id = store
+        .update(cx, |store, cx| {
+            store.rename_entry(entry_id, (worktree_id, rel_path("b.txt")).into(), cx)
+        })
+        .await
+        .expect("rename despite invalid optional edit")
+        .into_included()
+        .expect("renamed file")
+        .id;
+    project
+        .update(cx, |project, cx| {
+            project.create_entry((worktree_id, rel_path("collision.rs")), false, cx)
+        })
+        .await
+        .expect("create collision");
+    let failed = WorktreeStore::handle_rename_project_entry(
+        store,
+        proto::RenameProjectEntry {
+            project_id: 1,
+            new_worktree_id: worktree_id.to_proto(),
+            entry_id: entry_id.to_proto(),
+            new_path: "collision.rs".into(),
+        },
+        cx.to_async(),
+    )
+    .await;
+    assert!(failed.is_err());
+    cx.executor().run_until_parked();
+    assert!(requests.try_recv().is_ok());
+    assert!(requests.try_recv().is_ok());
+    assert!(requests.try_recv().is_err());
+    assert!(notifications.try_recv().is_ok());
+    assert!(notifications.try_recv().is_err());
+}
+
+#[gpui::test]
+async fn test_file_operation_timeout_and_deleted_event(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings.global_lsp_settings = Some(GlobalLspSettingsContent {
+                    request_timeout: Some(0),
+                    ..Default::default()
+                });
+            });
+        })
+    });
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (fs, entry_id) = project.read_with(cx, |project, cx| {
+        let tree = project.worktrees(cx).next().expect("worktree");
+        (
+            project.fs().clone(),
+            tree.read(cx)
+                .entry_for_path(rel_path("a.rs"))
+                .expect("source")
+                .id,
+        )
+    });
+    register_capability(
+        &server,
+        "workspace/willDeleteFiles",
+        "delete",
+        Some(json!({
+            "filters": [{"pattern": {"glob": "**/*.rs"}}]
+        })),
+    )
+    .await;
+    server.set_request_handler::<lsp::WillDeleteFiles, _, _>(|_, _| future::pending());
+    let mut events = cx.events(&project);
+    let delete = project
+        .update(cx, |project, cx| project.delete_entry(entry_id, cx))
+        .expect("entry");
+    cx.executor().run_until_parked();
+    let path = Path::new(path!("/the-root/a.rs"));
+    assert!(fs.is_file(path).await);
+    let mut count_deletions = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, Event::DeletedEntry(_, id) if *id == entry_id))
+            .count()
+    };
+    assert_eq!(count_deletions(), 0);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    delete.await.expect("deletion after timeout");
+    cx.executor().run_until_parked();
+    assert!(!fs.is_file(path).await);
+    assert_eq!(count_deletions(), 1);
 }
 
 async fn setup_dynamic_registration_test(
