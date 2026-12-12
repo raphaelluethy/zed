@@ -657,6 +657,7 @@ impl LocalLspStore {
             let adapter = adapter.clone();
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
+            let is_remote_project = self.environment.read(cx).is_remote_project();
             let pull_diagnostics = ProjectSettings::get_global(cx)
                 .diagnostics
                 .lsp_pull_diagnostics
@@ -697,7 +698,7 @@ impl LocalLspStore {
                         _ => {}
                     }
 
-                    let initialization_params = cx.update(|cx| {
+                    let mut initialization_params = cx.update(|cx| {
                         if cx.has_global::<NotebookEditorRegistered>() {
                             language_server.enable_notebook_sync();
                         }
@@ -709,6 +710,18 @@ impl LocalLspStore {
                         params.initialization_options = initialization_options;
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
+                    // Inline requests and inline value refresh have no project RPC.
+                    if is_remote_project {
+                        if let Some(document) =
+                            &mut initialization_params.capabilities.text_document
+                        {
+                            document.inline_value = None;
+                            document.inline_completion = None;
+                        }
+                        if let Some(workspace) = &mut initialization_params.capabilities.workspace {
+                            workspace.inline_value = None;
+                        }
+                    }
 
                     Self::setup_lsp_messages(
                         lsp_store.clone(),
@@ -2622,24 +2635,23 @@ impl LocalLspStore {
         settings: &LanguageSettings,
         cx: &mut AsyncApp,
     ) -> Result<Option<Vec<(Range<Anchor>, Arc<str>)>>> {
-        let range_formatting_supported = this.read_with(cx, |this, cx| {
-            this.as_local().is_some_and(|local| {
-                buffer_supports_lsp_range_formatting(
-                    local,
-                    buffer_handle.read(cx),
-                    adapter,
-                    language_server,
-                    cx,
-                )
-            })
+        let method = this.read_with(cx, |this, cx| {
+            range_formatting_method_for_buffer(
+                this.as_local()?,
+                buffer_handle.read(cx),
+                adapter,
+                language_server,
+                ranges.len(),
+                cx,
+            )
         })?;
-        if !range_formatting_supported {
+        let Some(method) = method else {
             log::debug!(
                 "Skipping range formatting: language server {} does not support range formatting",
                 language_server.name()
             );
             return Ok(None);
-        }
+        };
 
         let uri = file_path_to_lsp_url(abs_path)?;
         let text_document = lsp::TextDocumentIdentifier::new(uri);
@@ -2665,32 +2677,10 @@ impl LocalLspStore {
                 anyhow::Ok(())
             })??;
 
-            let use_ranges = lsp_ranges.len() > 1
-                && (language_server.supports_ranges_formatting()
-                    || this.read_with(cx, |store, cx| {
-                        let Some(registrations) = store.as_local().and_then(|local| {
-                            local
-                                .language_server_dynamic_registrations
-                                .get(&language_server.server_id())
-                        }) else {
-                            return false;
-                        };
-                        registrations
-                            .text_documents
-                            .get("textDocument/rangeFormatting")
-                            .is_some_and(|providers| {
-                                providers.iter().any(|(id, provider)| {
-                                    registrations.ranges_formatting.contains(id)
-                                        && dynamic_text_document_registration_allows_buffer(
-                                            provider,
-                                            buffer_handle.read(cx),
-                                            adapter,
-                                            cx,
-                                        )
-                                })
-                            })
-                    })?);
-            if use_ranges {
+            if lsp_ranges.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            if matches!(method, RangeFormattingMethod::Ranges) {
                 language_server
                     .request::<lsp::RangesFormatting>(
                         lsp::DocumentRangesFormattingParams {
@@ -2808,26 +2798,32 @@ impl LocalLspStore {
         let logger = zlog::scoped!("lsp_format");
         zlog::debug!(logger => "Formatting via LSP");
 
+        let formatting_supported = this.read_with(cx, |this, cx| {
+            this.as_local().is_some_and(|local| {
+                buffer_supports_lsp_formatting(local, buffer.read(cx), adapter, language_server, cx)
+            })
+        })?;
+        if !formatting_supported {
+            let _timer = zlog::time!(logger => "format-range");
+            let range = buffer.read_with(cx, |buffer, _| {
+                buffer.anchor_before(0)..buffer.anchor_after(buffer.len())
+            });
+            return Ok(Self::format_ranges_via_lsp(
+                this,
+                buffer,
+                &[range],
+                abs_path,
+                adapter,
+                language_server,
+                settings,
+                cx,
+            )
+            .await?
+            .unwrap_or_default());
+        }
+
         let uri = file_path_to_lsp_url(abs_path)?;
         let text_document = lsp::TextDocumentIdentifier::new(uri);
-
-        let (formatting_supported, range_formatting_supported) =
-            this.read_with(cx, |this, cx| match this.as_local() {
-                Some(local) => {
-                    let buffer = buffer.read(cx);
-                    (
-                        buffer_supports_lsp_formatting(local, buffer, adapter, language_server, cx),
-                        buffer_supports_lsp_range_formatting(
-                            local,
-                            buffer,
-                            adapter,
-                            language_server,
-                            cx,
-                        ),
-                    )
-                }
-                None => (false, false),
-            })?;
 
         let request_timeout = cx.update(|app| {
             ProjectSettings::get_global(app)
@@ -2835,7 +2831,7 @@ impl LocalLspStore {
                 .get_request_timeout()
         });
 
-        let lsp_edits = if formatting_supported {
+        let lsp_edits = {
             let _timer = zlog::time!(logger => "format-full");
             let response = language_server
                 .request::<lsp::request::Formatting>(
@@ -2883,24 +2879,6 @@ impl LocalLspStore {
             } else {
                 Some(edits).filter(|edits| !edits.is_empty())
             }
-        } else if range_formatting_supported {
-            let _timer = zlog::time!(logger => "format-range");
-            let buffer_start = lsp::Position::new(0, 0);
-            let buffer_end = buffer.read_with(cx, |b, _| point_to_lsp(b.max_point_utf16()));
-            language_server
-                .request::<lsp::request::RangeFormatting>(
-                    lsp::DocumentRangeFormattingParams {
-                        text_document: text_document.clone(),
-                        range: lsp::Range::new(buffer_start, buffer_end),
-                        options: lsp_command::lsp_formatting_options(settings),
-                        work_done_progress_params: Default::default(),
-                    },
-                    request_timeout,
-                )
-                .await
-                .into_response()?
-        } else {
-            None
         };
 
         if let Some(lsp_edits) = lsp_edits {
@@ -6299,9 +6277,22 @@ impl LspStore {
         server_id: LanguageServerId,
         capabilities_json: &str,
     ) {
-        if let Some(capabilities) =
+        if let Some(mut capabilities) =
             serde_json::from_str::<SyncedServerCapabilities>(capabilities_json).log_err()
         {
+            if self.as_remote().is_some() {
+                // A collaboration host can use inline providers locally, but guests cannot.
+                for capabilities in iter::once(&mut capabilities.server_capabilities)
+                    .chain(capabilities.initial_server_capabilities.iter_mut())
+                {
+                    capabilities.inline_value_provider = None;
+                    capabilities.inline_completion_provider = None;
+                }
+                if let Some(registrations) = &mut capabilities.text_document_registrations {
+                    registrations.remove("textDocument/inlineValue");
+                    registrations.remove("textDocument/inlineCompletion");
+                }
+            }
             self.lsp_server_capabilities
                 .insert(server_id, capabilities.server_capabilities);
             match capabilities.initial_server_capabilities {
@@ -6483,49 +6474,38 @@ impl LspStore {
 
     pub fn supports_range_formatting(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
-        settings.formatter.as_ref().iter().any(|formatter| {
-            match formatter {
-                Formatter::None => false,
-                Formatter::Auto => {
-                    settings.prettier.allowed
-                        || self.check_if_any_relevant_text_document_server_matches(
-                            buffer,
-                            "textDocument/rangeFormatting",
-                            |_, capabilities| {
-                                server_capabilities_support_range_formatting(
-                                    &capabilities.server_capabilities,
-                                )
-                            },
-                            cx,
-                        )
-                }
-                Formatter::Prettier => true,
-                Formatter::External { .. } => false,
-                Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current) => {
-                    self.check_if_any_relevant_text_document_server_matches(
-                        buffer,
-                        "textDocument/rangeFormatting",
-                        |_, capabilities| {
-                            server_capabilities_support_range_formatting(
-                                &capabilities.server_capabilities,
-                            )
-                        },
-                        cx,
-                    )
-                }
-                Formatter::LanguageServer(
-                    settings::LanguageServerFormatterSpecifier::Specific { name },
-                ) => self.check_if_any_relevant_text_document_server_matches(
+        let supports_ranges = |name: Option<&str>| {
+            [
+                "textDocument/rangeFormatting",
+                "textDocument/rangesFormatting",
+            ]
+            .into_iter()
+            .any(|method| {
+                self.check_if_any_relevant_text_document_server_matches(
                     buffer,
-                    "textDocument/rangeFormatting",
+                    method,
                     |server_name, capabilities| {
-                        server_name.0.as_ref() == name
+                        name.is_none_or(|name| server_name.0.as_ref() == name)
                             && server_capabilities_support_range_formatting(
-                                &capabilities.server_capabilities,
+                                capabilities.server_capabilities,
                             )
                     },
                     cx,
-                ),
+                )
+            })
+        };
+        settings.formatter.as_ref().iter().any(|formatter| {
+            match formatter {
+                Formatter::None => false,
+                Formatter::Auto => settings.prettier.allowed || supports_ranges(None),
+                Formatter::Prettier => true,
+                Formatter::External { .. } => false,
+                Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current) => {
+                    supports_ranges(None)
+                }
+                Formatter::LanguageServer(
+                    settings::LanguageServerFormatterSpecifier::Specific { name },
+                ) => supports_ranges(Some(name)),
                 // `FormatSelections` should only surface when a formatter can honor the
                 // selected ranges. Code actions can still run as part of formatting, but
                 // they operate on the whole buffer rather than the selected text.
@@ -10149,6 +10129,22 @@ impl LspStore {
         for (language_server, document_sync_kind) in language_servers {
             let local = self.as_local_mut()?;
             let server_id = language_server.server_id();
+            let opened = local
+                .opened_documents
+                .get(&server_id)
+                .is_some_and(|documents| documents.contains_key(&uri));
+            let registrations = local.language_server_dynamic_registrations.get(&server_id);
+            // A didOpen selector limits the documents we can synchronize. Servers
+            // that opt into changes alone have no open notification to wait for.
+            if !opened
+                && registrations
+                    .and_then(|registrations| {
+                        registrations.text_documents.get("textDocument/didOpen")
+                    })
+                    .is_some_and(|providers| !providers.is_empty())
+            {
+                continue;
+            }
             let Some(buffer_snapshots) = local
                 .buffer_snapshots
                 .get_mut(&buffer.remote_id())
@@ -10205,11 +10201,14 @@ impl LspStore {
             let content_changes: Vec<_> = match document_sync_kind {
                 Some(lsp::TextDocumentSyncKind::FULL) => build_full_change(),
                 Some(lsp::TextDocumentSyncKind::INCREMENTAL) => build_change(),
+                // The fake-server default must not override a selector or an unregistration.
                 #[cfg(any(test, feature = "test-support"))]
-                None if local
-                    .opened_documents
-                    .get(&server_id)
-                    .is_some_and(|documents| documents.contains_key(&uri)) =>
+                None if opened
+                    && !registrations.is_some_and(|registrations| {
+                        registrations
+                            .text_documents
+                            .contains_key("textDocument/didChange")
+                    }) =>
                 {
                     build_change()
                 }
@@ -10217,23 +10216,23 @@ impl LspStore {
             };
 
             let next_version = previous_snapshot.version + 1;
+            if let Err(error) = language_server.notify::<lsp::notification::DidChangeTextDocument>(
+                lsp::DidChangeTextDocumentParams {
+                    text_document: lsp::VersionedTextDocumentIdentifier::new(
+                        uri.clone(),
+                        next_version,
+                    ),
+                    content_changes,
+                },
+            ) {
+                log::error!("Failed to send didChange to {server_id}: {error:#}");
+                continue;
+            }
             buffer_snapshots.push(LspBufferSnapshot {
                 version: next_version,
                 snapshot: next_snapshot.clone(),
             });
-
-            language_server
-                .notify::<lsp::notification::DidChangeTextDocument>(
-                    lsp::DidChangeTextDocumentParams {
-                        text_document: lsp::VersionedTextDocumentIdentifier::new(
-                            uri.clone(),
-                            next_version,
-                        ),
-                        content_changes,
-                    },
-                )
-                .ok();
-            self.pull_workspace_diagnostics(language_server.server_id());
+            self.pull_workspace_diagnostics(server_id);
         }
 
         None
@@ -16409,7 +16408,23 @@ fn buffer_supports_lsp_range_formatting(
     server: &LanguageServer,
     cx: &App,
 ) -> bool {
-    text_document_capabilities_for_buffer(
+    range_formatting_method_for_buffer(local, buffer, adapter, server, 1, cx).is_some()
+}
+
+enum RangeFormattingMethod {
+    Range,
+    Ranges,
+}
+
+fn range_formatting_method_for_buffer(
+    local: &LocalLspStore,
+    buffer: &Buffer,
+    adapter: &CachedLspAdapter,
+    server: &LanguageServer,
+    range_count: usize,
+    cx: &App,
+) -> Option<RangeFormattingMethod> {
+    let supports_range = text_document_capabilities_for_buffer(
         local,
         "textDocument/rangeFormatting",
         buffer,
@@ -16419,7 +16434,36 @@ fn buffer_supports_lsp_range_formatting(
     )
     .any(|capabilities| {
         server_capabilities_support_range_formatting(capabilities.server_capabilities)
-    })
+    });
+    if supports_range && range_count == 1 {
+        return Some(RangeFormattingMethod::Range);
+    }
+    let supports_ranges = server.supports_ranges_formatting()
+        || local
+            .language_server_dynamic_registrations
+            .get(&server.server_id())
+            .is_some_and(|registrations| {
+                let explicit = registrations
+                    .text_documents
+                    .get("textDocument/rangesFormatting")
+                    .into_iter()
+                    .flat_map(|providers| providers.values());
+                let single = registrations
+                    .text_documents
+                    .get("textDocument/rangeFormatting");
+                let with_ranges_support = registrations
+                    .range_formatting_with_ranges_support
+                    .iter()
+                    .filter_map(|id| single?.get(id));
+                explicit.chain(with_ranges_support).any(|provider| {
+                    dynamic_text_document_registration_allows_buffer(provider, buffer, adapter, cx)
+                })
+            });
+    if supports_ranges {
+        Some(RangeFormattingMethod::Ranges)
+    } else {
+        supports_range.then_some(RangeFormattingMethod::Range)
+    }
 }
 
 fn completion_trigger_characters_for_buffer(

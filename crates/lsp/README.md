@@ -7,8 +7,8 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 - Initialization offers UTF-16 positions. A different encoding from the server fails initialization to prevent edits at incorrect offsets.
 - Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references, linked editing, selection ranges and monikers. Local and remote type hierarchy lookups keep each server's opaque items on the host through follow-up requests.
 - Workspace symbol, reference, declaration, definition, implementation and type definition requests collect partial results in arrival order. Each request accepts up to 100,000 items and 16 MiB of progress messages. Exceeding either limit fails the streamed result. A nonempty final result takes precedence to avoid duplicates.
-- A server advertising `rangesSupport` receives a single `textDocument/rangesFormatting` request for multiple selections. Other servers receive individual range requests. A folding refresh invalidates the requesting server's cached ranges.
-- Zed honors static `openClose` and independent `didOpen` and `didClose` selectors. It opens matching buffers when a server registers late. If a server leaves synchronization unspecified, Zed keeps sending open and close notifications.
+- A server advertising `rangesSupport` or registering `textDocument/rangesFormatting` receives a single request for multiple selections. Zed checks the selectors for each formatting method independently. A folding refresh invalidates the requesting server's cached ranges.
+- Zed honors static `openClose` and independent `didOpen` and `didClose` selectors. It opens matching buffers when a server registers late. A `didOpen` selector excludes unopened documents from change notifications. Servers that request only `didChange` still receive matching changes. If a server leaves synchronization unspecified, Zed keeps sending open and close notifications.
 - For open local project buffers, save participants run before persistence. The client shares a 1.5-second wait budget across servers and discards edits if the document changes while a request is pending.
 - Project create, rename, trash and delete operations match file or folder filters. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path.
 - Configuration requests preserve item order and return null for missing sections. Exact keys take precedence over dotted lookup. An absent or empty section returns the scoped settings object.
@@ -17,7 +17,7 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 
 ## Coverage boundaries
 
-The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
+LSP inline completions and debugger inline values are local to the editor host. SSH projects and collaboration guests lack the project RPCs for those requests. The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
 
 ## Regression checks
 

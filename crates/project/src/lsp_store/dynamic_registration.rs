@@ -68,7 +68,7 @@ pub(super) struct DynamicRegistrations {
     pub(super) text_documents: TextDocumentRegistrations,
     pub(super) text_document_content: HashMap<String, lsp::TextDocumentContentOptions>,
     pub(super) type_hierarchy: HashMap<String, Option<CompiledDocumentSelector>>,
-    pub(super) ranges_formatting: HashSet<String>,
+    pub(super) range_formatting_with_ranges_support: HashSet<String>,
     workspace_folders: CapabilityRegistrations<lsp::WorkspaceFoldersServerCapabilities>,
     workspace_symbol: CapabilityRegistrations<OneOf<bool, lsp::WorkspaceSymbolOptions>>,
     file_operations: HashMap<(String, String), lsp::WorkspaceFileOperationsServerCapabilities>,
@@ -226,7 +226,23 @@ impl LspStore {
             .any(|remaining| remaining == &removed);
         let new_active_envelope = registrations
             .last()
-            .map(|(_, registration)| registration.server_capabilities.clone());
+            .map(|(_, registration)| registration.server_capabilities.clone())
+            .or_else(|| {
+                // Both formatting methods share one provider field, but registrations
+                // and their IDs belong to the individual methods.
+                let other_method = match unregistration.method.as_str() {
+                    "textDocument/rangeFormatting" => "textDocument/rangesFormatting",
+                    "textDocument/rangesFormatting" => "textDocument/rangeFormatting",
+                    _ => return None,
+                };
+                local
+                    .language_server_dynamic_registrations
+                    .get(&server_id)?
+                    .text_documents
+                    .get(other_method)?
+                    .last()
+                    .map(|(_, registration)| registration.server_capabilities.clone())
+            });
         let new_active = match new_active_envelope {
             Some(mut envelope) => capability_of(&mut envelope).take(),
             None => local
@@ -672,7 +688,7 @@ impl LspStore {
                         )?;
                     }
                 }
-                "textDocument/rangeFormatting" => {
+                "textDocument/rangeFormatting" | "textDocument/rangesFormatting" => {
                     let document_selector =
                         parse_text_document_registration(reg.register_options.as_ref())?;
                     let ranges_support = reg
@@ -691,17 +707,19 @@ impl LspStore {
                         cx,
                         |capabilities| &mut capabilities.document_range_formatting_provider,
                     )?;
-                    let registrations = &mut self
-                        .as_local_mut()
-                        .context("Expected a local LSP store")?
-                        .language_server_dynamic_registrations
-                        .entry(server_id)
-                        .or_default()
-                        .ranges_formatting;
-                    if ranges_support {
-                        registrations.insert(reg.id);
-                    } else {
-                        registrations.remove(&reg.id);
+                    if reg.method == "textDocument/rangeFormatting" {
+                        let registrations = &mut self
+                            .as_local_mut()
+                            .context("Expected a local LSP store")?
+                            .language_server_dynamic_registrations
+                            .entry(server_id)
+                            .or_default()
+                            .range_formatting_with_ranges_support;
+                        if ranges_support {
+                            registrations.insert(reg.id);
+                        } else {
+                            registrations.remove(&reg.id);
+                        }
                     }
                 }
                 "textDocument/onTypeFormatting" => {
@@ -1362,13 +1380,17 @@ impl LspStore {
                         |capabilities| &mut capabilities.execute_command_provider,
                     )?;
                 }
-                "textDocument/rangeFormatting" => {
-                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
-                        local
-                            .language_server_dynamic_registrations
-                            .get_mut(&server_id)
-                    }) {
-                        registrations.ranges_formatting.remove(&unreg.id);
+                "textDocument/rangeFormatting" | "textDocument/rangesFormatting" => {
+                    if unreg.method == "textDocument/rangeFormatting"
+                        && let Some(registrations) = self.as_local_mut().and_then(|local| {
+                            local
+                                .language_server_dynamic_registrations
+                                .get_mut(&server_id)
+                        })
+                    {
+                        registrations
+                            .range_formatting_with_ranges_support
+                            .remove(&unreg.id);
                     }
                     self.unregister_dynamic_text_document_capability(
                         &server,
