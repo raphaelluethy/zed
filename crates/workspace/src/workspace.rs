@@ -2934,6 +2934,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(item) = panel.read(cx).workspace_item()
+            && let Some(pane) = self.pane_for_item_id(item.item_id())
+        {
+            pane.update(cx, |pane, cx| {
+                pane.remove_item(item.item_id(), false, true, window, cx);
+            });
+        }
         for dock in [&self.left_dock, &self.bottom_dock, &self.right_dock] {
             dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
         }
@@ -4758,6 +4765,7 @@ impl Workspace {
                     .first_enabled_panel_idx(cx)
                     .log_with_level(log::Level::Info)
                 else {
+                    dock.set_open(false, window, cx);
                     return;
                 };
                 dock.activate_panel(panel_ix, window, cx);
@@ -4938,6 +4946,12 @@ impl Workspace {
         let mut panel = None;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_proto_id(panel_id) {
+                if let Some(hosted) = dock.read(cx).panel_at_index(panel_index).cloned()
+                    && let Some(item) = hosted.workspace_item(cx)
+                {
+                    self.activate_item(item.as_ref(), true, false, window, cx);
+                    return Some(hosted);
+                }
                 panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
                     dock.set_open(true, window, cx);
@@ -4960,12 +4974,30 @@ impl Workspace {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-        should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &mut Context<Dock>) -> bool,
+        should_focus: &mut dyn FnMut(&dyn PanelHandle, &mut Window, &App) -> bool,
     ) -> Option<Arc<dyn PanelHandle>> {
         let mut result_panel = None;
         let mut serialize = false;
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
+                if let Some(panel) = dock.read(cx).panel_at_index(panel_index).cloned()
+                    && let Some(item) = panel.workspace_item(cx)
+                {
+                    if should_focus(panel.as_ref(), window, cx) {
+                        self.activate_item(item.as_ref(), true, true, window, cx);
+                    } else {
+                        let history = self.recently_activated_items(cx);
+                        let previous = self
+                            .items(cx)
+                            .filter(|other| other.item_id() != item.item_id())
+                            .max_by_key(|other| history.get(&other.item_id()))
+                            .cloned();
+                        if let Some(previous) = previous {
+                            self.activate_item(previous.as_ref(), true, true, window, cx);
+                        }
+                    }
+                    return Some(panel);
+                }
                 let mut focus_center = false;
                 let panel = dock.update(cx, |dock, cx| {
                     dock.activate_panel(panel_index, window, cx);
@@ -5003,6 +5035,13 @@ impl Workspace {
 
     /// Open the panel of the given type
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(item) = self
+            .panel::<T>(cx)
+            .and_then(|panel| panel.read(cx).workspace_item())
+        {
+            self.activate_item(item.as_ref(), false, false, window, cx);
+            return;
+        }
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 dock.update(cx, |dock, cx| {
@@ -5018,7 +5057,9 @@ impl Workspace {
     pub fn reveal_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock_position = self.all_docks().iter().find_map(|dock| {
             let dock = dock.read(cx);
-            dock.panel_index_for_type::<T>().map(|_| dock.position())
+            dock.panel::<T>()
+                .filter(|panel| panel.read(cx).workspace_item().is_none())
+                .map(|_| dock.position())
         });
         self.dismiss_zoomed_items_to_reveal(dock_position, window, cx);
         self.open_panel::<T>(window, cx);
@@ -5027,7 +5068,10 @@ impl Workspace {
     pub fn close_panel<T: Panel>(&self, window: &mut Window, cx: &mut Context<Self>) {
         for dock in self.all_docks().iter() {
             dock.update(cx, |dock, cx| {
-                if dock.panel::<T>().is_some() {
+                if dock
+                    .panel::<T>()
+                    .is_some_and(|panel| panel.read(cx).workspace_item().is_none())
+                {
                     dock.set_open(false, window, cx)
                 }
             })
@@ -5841,7 +5885,7 @@ impl Workspace {
     }
 
     pub fn activate_item(
-        &mut self,
+        &self,
         item: &dyn ItemHandle,
         activate_pane: bool,
         focus_item: bool,

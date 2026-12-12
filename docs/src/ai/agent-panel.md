@@ -10,6 +10,10 @@ It's the core of Zed's AI code editing experience — use it for code generation
 
 Open it with {#action agent::NewThread} from [the Command Palette](../command-palette.md) or click the ✨ icon in the status bar.
 
+To work alongside your files, choose **Open Agent Panel in Tab** from the panel's `…` menu or the **View** menu, or run {#action agent::OpenAgentPanelInTab}.
+The tab keeps your current thread and unsent prompt. You can drag it to another pane, and running the action again focuses the same tab.
+Closing the tab returns the Agent Panel to its dock. Any running turn continues.
+
 ## Getting Started {#getting-started}
 
 If you're using the Agent Panel for the first time, configure either a model for the [Zed Agent](./zed-agent.md) or an [External Agent](./external-agents.md).

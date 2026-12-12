@@ -580,6 +580,8 @@ pub mod agent {
             /// Opens the agent settings UI.
             #[action(deprecated_aliases = ["agent::OpenConfiguration"])]
             OpenSettings,
+            /// Opens the Agent Panel in a workspace tab or focuses its existing tab.
+            OpenAgentPanelInTab,
             /// Opens the agent onboarding modal.
             OpenOnboardingModal,
             /// Resets the agent onboarding state.
