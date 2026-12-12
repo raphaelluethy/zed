@@ -12,7 +12,6 @@ use project::{Project, ProjectPath, Symbol, Worktree};
 use rope::Point;
 use settings::Settings;
 use ui::{ActiveTheme, Color, div, prelude::*, v_flex};
-use util::ResultExt as _;
 
 use editor::{Editor, EditorSettings, RowHighlightOptions, display_map::HighlightKey};
 use multi_buffer::{
