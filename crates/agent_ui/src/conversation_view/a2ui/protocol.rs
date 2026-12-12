@@ -367,7 +367,7 @@ mod tests {
             "surfaceId":"first", "components":[{"id":"root","component":"Card","child":"text"}]
         }});
         assert_eq!(session.apply(create.clone())?, "first");
-        assert!(session.apply(create.clone()).is_err());
+        assert!(session.apply(create).is_err());
         session.apply(json!({"version":"1.0","createSurface":{"surfaceId":"second"}}))?;
         for text in ["one", "two"] {
             session.apply(json!({"version":"1.0","updateComponents":{
