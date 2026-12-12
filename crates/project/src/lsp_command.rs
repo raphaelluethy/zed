@@ -240,6 +240,7 @@ pub(crate) struct GetCompletions {
 pub(crate) struct GetCodeActions {
     pub range: Range<Anchor>,
     pub kinds: Option<Vec<lsp::CodeActionKind>>,
+    pub trigger_kind: lsp::CodeActionTriggerKind,
 }
 
 #[derive(Debug)]
@@ -3677,7 +3678,7 @@ impl LspCommand for GetCodeActions {
             context: lsp::CodeActionContext {
                 diagnostics: relevant_diagnostics,
                 only: self.kinds.clone(),
-                ..lsp::CodeActionContext::default()
+                trigger_kind: Some(self.trigger_kind),
             },
         })
     }
@@ -3713,6 +3714,9 @@ impl LspCommand for GetCodeActions {
             .filter_map(|entry| {
                 let (lsp_action, resolved) = match entry {
                     lsp::CodeActionOrCommand::CodeAction(lsp_action) => {
+                        if lsp_action.disabled.is_some() {
+                            return None;
+                        }
                         if let Some(command) = lsp_action.command.as_ref()
                             && !available_commands.contains(&command.command)
                         {
@@ -3754,6 +3758,13 @@ impl LspCommand for GetCodeActions {
             start: Some(language::proto::serialize_anchor(&self.range.start)),
             end: Some(language::proto::serialize_anchor(&self.range.end)),
             version: serialize_version(&buffer.version()),
+            automatic: self.trigger_kind == lsp::CodeActionTriggerKind::AUTOMATIC,
+            kinds: self
+                .kinds
+                .iter()
+                .flatten()
+                .map(|kind| kind.as_str().to_owned())
+                .collect(),
         }
     }
 
@@ -3779,7 +3790,13 @@ impl LspCommand for GetCodeActions {
 
         Ok(Self {
             range: start..end,
-            kinds: None,
+            kinds: (!message.kinds.is_empty())
+                .then(|| message.kinds.into_iter().map(Into::into).collect()),
+            trigger_kind: if message.automatic {
+                lsp::CodeActionTriggerKind::AUTOMATIC
+            } else {
+                lsp::CodeActionTriggerKind::INVOKED
+            },
         })
     }
 

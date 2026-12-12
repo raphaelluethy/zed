@@ -9353,6 +9353,185 @@ async fn test_full_buffer_formatting_edit_preserves_unchanged_anchors(
     });
 }
 
+#[gpui::test]
+async fn test_resolved_code_action_edit_and_command(cx: &mut TestAppContext) {
+    let (project, buffer, _handle, server) = code_action_project_with(
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+                    lsp::CodeActionOptions {
+                        resolve_provider: Some(true),
+                        ..Default::default()
+                    },
+                )),
+                execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                    commands: vec!["apply".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+
+    fn insert(text: &str) -> lsp::WorkspaceEdit {
+        lsp::WorkspaceEdit::new(
+            [(
+                Uri::from_file_path(path!("/dir/a.ts")).expect("file URI"),
+                vec![lsp::TextEdit::new(lsp::Range::default(), text.to_owned())],
+            )]
+            .into_iter()
+            .collect(),
+        )
+    }
+
+    server.set_request_handler::<lsp::request::CodeActionRequest, _, _>(|params, _| async move {
+        assert_eq!(
+            params.context.trigger_kind,
+            Some(lsp::CodeActionTriggerKind::INVOKED)
+        );
+        Ok(Some(
+            [
+                "unadvertised",
+                "disabled",
+                "preferred",
+                "disabled on resolve",
+            ]
+            .into_iter()
+            .map(|title| {
+                lsp::CodeActionOrCommand::CodeAction(lsp::CodeAction {
+                    title: title.into(),
+                    is_preferred: Some(title == "preferred"),
+                    disabled: (title == "disabled").then(|| lsp::CodeActionDisabled {
+                        reason: "unavailable".into(),
+                    }),
+                    ..Default::default()
+                })
+            })
+            .collect(),
+        ))
+    });
+    server.set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
+        |mut action, _| async move {
+            assert!(action.data.is_none());
+            action.edit = Some(insert("edit "));
+            action.command = Some(lsp::Command {
+                command: if action.title == "unadvertised" {
+                    "unknown"
+                } else {
+                    "apply"
+                }
+                .into(),
+                arguments: Some(vec![json!(action.title)]),
+                ..Default::default()
+            });
+            if action.title == "disabled on resolve" {
+                action.disabled = Some(lsp::CodeActionDisabled {
+                    reason: "unavailable".into(),
+                });
+            }
+            Ok(action)
+        },
+    );
+    server.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let server = server.clone();
+        let buffer = buffer.clone();
+        move |params, cx| {
+            assert_eq!(params.command, "apply");
+            assert_eq!(params.arguments, [json!("preferred")]);
+            buffer.read_with(&cx, |buffer, _| {
+                assert!(buffer.text().starts_with("edit aaa"))
+            });
+            let server = server.clone();
+            async move {
+                server
+                    .server
+                    .request::<lsp::request::ApplyWorkspaceEdit>(
+                        lsp::ApplyWorkspaceEditParams {
+                            label: None,
+                            edit: insert("command "),
+                        },
+                        DEFAULT_LSP_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    .into_response()?;
+                Ok(None)
+            }
+        }
+    });
+
+    let actions = project
+        .update(cx, |project, cx| {
+            project.code_actions(&buffer, 0..0, None, cx)
+        })
+        .await
+        .expect("query actions")
+        .expect("code action provider");
+    assert_eq!(
+        actions
+            .iter()
+            .map(|action| action.lsp_action.title())
+            .collect::<Vec<_>>(),
+        ["preferred", "unadvertised", "disabled on resolve"]
+    );
+    let [preferred, unadvertised, disabled] = actions.as_slice() else {
+        panic!("expected three available actions");
+    };
+    let original = buffer.read_with(cx, |buffer, _| buffer.text());
+    for (action, expected, edit_count) in [
+        (disabled, "", 0),
+        (unadvertised, "edit ", 1),
+        (preferred, "command edit ", 2),
+    ] {
+        let transaction = project
+            .update(cx, |project, cx| {
+                project.apply_code_action(buffer.clone(), action.clone(), true, cx)
+            })
+            .await
+            .expect("apply action");
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(buffer.text(), format!("{expected}{original}"));
+            if expected.is_empty() {
+                assert!(transaction.0.is_empty());
+            } else {
+                let transaction = transaction.0.get(&cx.entity()).expect("action transaction");
+                assert_eq!(transaction.edit_ids.len(), edit_count);
+                assert_eq!(
+                    buffer
+                        .get_transaction(transaction.id)
+                        .expect("in undo history")
+                        .edit_ids,
+                    transaction.edit_ids
+                );
+                buffer.undo(cx);
+                assert_eq!(buffer.text(), original);
+            }
+        });
+    }
+
+    let transaction = project
+        .update(cx, |project, cx| {
+            project.apply_code_action(buffer.clone(), preferred.clone(), false, cx)
+        })
+        .await
+        .expect("apply without recording on host");
+    assert_eq!(
+        transaction
+            .0
+            .get(&buffer)
+            .expect("guest transaction")
+            .edit_ids
+            .len(),
+        2
+    );
+    buffer.update(cx, |buffer, cx| {
+        buffer.undo(cx);
+        assert_eq!(buffer.text(), format!("command edit {original}"));
+    });
+}
+
 #[gpui::test(iterations = 10)]
 async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
     init_test(cx);

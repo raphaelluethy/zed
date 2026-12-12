@@ -1591,6 +1591,7 @@ impl LocalLspStore {
                     &lsp_store,
                     language_server.server_id(),
                     vec![kind.clone()],
+                    lsp::CodeActionTriggerKind::INVOKED,
                     buffer,
                     cx,
                 )
@@ -2207,6 +2208,10 @@ impl LocalLspStore {
                         &lsp_store,
                         language_server.server_id(),
                         vec![code_action_kind.clone()],
+                        match trigger {
+                            FormatTrigger::Save => lsp::CodeActionTriggerKind::AUTOMATIC,
+                            FormatTrigger::Manual => lsp::CodeActionTriggerKind::INVOKED,
+                        },
                         &buffer.handle,
                         cx,
                     )
@@ -2287,6 +2292,9 @@ impl LocalLspStore {
                         continue;
                     }
 
+                    if action.lsp_action.is_disabled() {
+                        continue;
+                    }
                     if let Some(edit) = action.lsp_action.edit().cloned() {
                         // NOTE: code below duplicated from `Self::deserialize_workspace_edit`
                         // but filters out and logs warnings for code actions that require unreasonably
@@ -2301,15 +2309,6 @@ impl LocalLspStore {
                         //   as the remote history through the ProjectTransaction
                         // - actions with snippet edits, as these simply don't make sense in the context of a format request
                         // Supporting these actions is not impossible, but not supported as of yet.
-                        if edit.changes.is_none() && edit.document_changes.is_none() {
-                            zlog::trace!(
-                                logger =>
-                                "No changes for code action. Skipping {}",
-                                describe_code_action(&action),
-                            );
-                            continue;
-                        }
-
                         let mut operations = Vec::new();
                         if let Some(document_changes) = edit.document_changes {
                             match document_changes {
@@ -2332,14 +2331,6 @@ impl LocalLspStore {
 
                         let mut edits = Vec::with_capacity(operations.len());
 
-                        if operations.is_empty() {
-                            zlog::trace!(
-                                logger =>
-                                "No changes for code action. Skipping {}",
-                                describe_code_action(&action),
-                            );
-                            continue;
-                        }
                         for operation in operations {
                             let op = match operation {
                                 lsp::DocumentChangeOperation::Edit(op) => op,
@@ -2418,20 +2409,17 @@ impl LocalLspStore {
                             edits.extend(resolved_edits);
                         }
 
-                        if edits.is_empty() {
-                            zlog::warn!(logger => "No edits resolved from LSP");
-                            continue;
+                        if !edits.is_empty() {
+                            extend_formatting_transaction(
+                                buffer,
+                                formatting_transaction_id,
+                                cx,
+                                |buffer, cx| {
+                                    zlog::trace!("Applying {} edits", edits.len());
+                                    buffer.edit(edits, None, cx);
+                                },
+                            )?;
                         }
-
-                        extend_formatting_transaction(
-                            buffer,
-                            formatting_transaction_id,
-                            cx,
-                            |buffer, cx| {
-                                zlog::trace!("Applying {} edits", edits.len());
-                                buffer.edit(edits, None, cx);
-                            },
-                        )?;
                     }
 
                     let Some(command) = action.lsp_action.command() else {
@@ -2919,10 +2907,15 @@ impl LocalLspStore {
     ) -> anyhow::Result<()> {
         match &mut action.lsp_action {
             LspAction::Action(lsp_action) => {
+                let needs_resolution = match (&lsp_action.edit, &lsp_action.command) {
+                    (None, None) => true,
+                    (Some(_), Some(_)) => false,
+                    _ => lsp_action.data.is_some(),
+                };
                 if !action.resolved
                     && can_resolve
-                    && lsp_action.data.is_some()
-                    && (lsp_action.command.is_none() || lsp_action.edit.is_none())
+                    && lsp_action.disabled.is_none()
+                    && needs_resolution
                 {
                     **lsp_action = lang_server
                         .request::<lsp::request::CodeActionResolveRequest>(
@@ -3540,6 +3533,7 @@ impl LocalLspStore {
         lsp_store: &WeakEntity<LspStore>,
         language_server_id: LanguageServerId,
         code_action_kinds: Vec<lsp::CodeActionKind>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         buffer: &Entity<Buffer>,
         cx: &mut AsyncApp,
     ) -> Result<Vec<CodeAction>> {
@@ -3548,6 +3542,7 @@ impl LocalLspStore {
                 let request = GetCodeActions {
                     range: text::Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id()),
                     kinds: Some(code_action_kinds),
+                    trigger_kind,
                 };
                 let server = LanguageServerToQuery::Other(language_server_id);
                 this.request_lsp(buffer.clone(), server, request, cx)
@@ -3570,20 +3565,10 @@ impl LocalLspStore {
                 .global_lsp_settings
                 .get_request_timeout()
         });
-        let server_id = language_server.server_id();
-        let can_resolve_actions = lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.text_document_capability_matches_for_server(
-                buffer,
-                server_id,
-                "textDocument/codeAction",
-                |capabilities| {
-                    GetCodeActions::can_resolve_actions(capabilities.server_capabilities)
-                },
-                cx,
-            )
-        })?;
-
         for mut action in actions {
+            let can_resolve_actions = lsp_store.update(cx, |lsp_store, cx| {
+                lsp_store.can_resolve_lsp_action_for_buffer(buffer, &action, cx)
+            })?;
             Self::try_resolve_code_action(
                 language_server,
                 &mut action,
@@ -3591,13 +3576,14 @@ impl LocalLspStore {
                 request_timeout,
             )
             .await
-            .context("resolving a formatting code action")?;
+            .context("resolving a code action")?;
 
-            if let Some(edit) = action.lsp_action.edit() {
-                if edit.changes.is_none() && edit.document_changes.is_none() {
-                    continue;
-                }
-
+            if action.lsp_action.is_disabled() {
+                continue;
+            }
+            if let Some(edit) = action.lsp_action.edit()
+                && (edit.changes.is_some() || edit.document_changes.is_some())
+            {
                 let new = Self::deserialize_workspace_edit(
                     lsp_store.upgrade().context("project dropped")?,
                     edit.clone(),
@@ -3606,7 +3592,7 @@ impl LocalLspStore {
                     cx,
                 )
                 .await?;
-                project_transaction.0.extend(new.0);
+                Self::merge_code_action_edits(project_transaction, new, push_to_history, cx);
             }
 
             let Some(command) = action.lsp_action.command() else {
@@ -3647,18 +3633,47 @@ impl LocalLspStore {
                 .into_response()
                 .context("execute command")?;
 
-            lsp_store.update(cx, |this, _| {
-                if let LspStoreMode::Local(mode) = &mut this.mode {
-                    project_transaction.0.extend(
-                        mode.last_workspace_edits_by_language_server
-                            .remove(&language_server.server_id())
-                            .unwrap_or_default()
-                            .0,
-                    )
-                }
+            let command_edits = lsp_store.update(cx, |this, _| {
+                this.as_local_mut().and_then(|local| {
+                    local
+                        .last_workspace_edits_by_language_server
+                        .remove(&language_server.server_id())
+                })
             })?;
+            if let Some(command_edits) = command_edits {
+                Self::merge_code_action_edits(
+                    project_transaction,
+                    command_edits,
+                    push_to_history,
+                    cx,
+                );
+            }
         }
         Ok(())
+    }
+
+    fn merge_code_action_edits(
+        project_transaction: &mut ProjectTransaction,
+        edits: ProjectTransaction,
+        push_to_history: bool,
+        cx: &mut AsyncApp,
+    ) {
+        for (buffer, transaction) in edits.0 {
+            let previous = project_transaction.0.get_mut(&buffer);
+            if !push_to_history {
+                // workspace/applyEdit initially records command edits on the host, even for a guest action.
+                buffer.update(cx, |buffer, _| buffer.forget_transaction(transaction.id));
+            } else if let Some(previous) = &previous {
+                buffer.update(cx, |buffer, _| {
+                    buffer.merge_transactions(transaction.id, previous.id)
+                });
+            }
+            if let Some(previous) = previous {
+                previous.merge_in(transaction);
+            } else {
+                project_transaction.0.insert(buffer, transaction);
+            }
+        }
     }
 
     pub async fn deserialize_text_edits(
@@ -6632,10 +6647,13 @@ impl LspStore {
     pub fn apply_code_action(
         &self,
         buffer_handle: Entity<Buffer>,
-        mut action: CodeAction,
+        action: CodeAction,
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
+        if action.lsp_action.is_disabled() {
+            return Task::ready(Ok(ProjectTransaction::default()));
+        }
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = proto::ApplyCodeAction {
                 project_id,
@@ -6657,91 +6675,26 @@ impl LspStore {
                     .await
             })
         } else if self.mode.is_local() {
-            let can_resolve = self.can_resolve_lsp_action_for_buffer(&buffer_handle, &action, cx);
-            let Some((_, lang_server, request_timeout)) = buffer_handle.update(cx, |buffer, cx| {
-                let request_timeout = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .get_request_timeout();
+            let Some(language_server) = buffer_handle.update(cx, |buffer, cx| {
                 self.language_server_for_local_buffer(buffer, action.server_id, cx)
-                    .map(|(adapter, server)| (adapter.clone(), server.clone(), request_timeout))
+                    .map(|(_, server)| server.clone())
             }) else {
                 return Task::ready(Ok(ProjectTransaction::default()));
             };
 
             cx.spawn(async move |this, cx| {
-                LocalLspStore::try_resolve_code_action(
-                    &lang_server,
-                    &mut action,
-                    can_resolve,
-                    request_timeout,
+                let mut transaction = ProjectTransaction::default();
+                LocalLspStore::execute_code_actions_on_server(
+                    &this,
+                    &language_server,
+                    &buffer_handle,
+                    vec![action],
+                    push_to_history,
+                    &mut transaction,
+                    cx,
                 )
-                .await
-                .context("resolving a code action")?;
-                if let Some(edit) = action.lsp_action.edit()
-                    && (edit.changes.is_some() || edit.document_changes.is_some())
-                {
-                    return LocalLspStore::deserialize_workspace_edit(
-                        this.upgrade().context("no app present")?,
-                        edit.clone(),
-                        push_to_history,
-                        lang_server.clone(),
-                        cx,
-                    )
-                    .await;
-                }
-
-                let Some(command) = action.lsp_action.command() else {
-                    return Ok(ProjectTransaction::default());
-                };
-
-                let server_capabilities = lang_server.capabilities();
-                let available_commands = server_capabilities
-                    .execute_command_provider
-                    .as_ref()
-                    .map(|options| options.commands.as_slice())
-                    .unwrap_or_default();
-
-                if !available_commands.contains(&command.command) {
-                    log::debug!(
-                        "Skipping executeCommand for {}, not listed in language server capabilities",
-                        command.command
-                    );
-                    return Ok(ProjectTransaction::default());
-                }
-
-                let request_timeout = cx.update(|app| {
-                    ProjectSettings::get_global(app)
-                        .global_lsp_settings
-                        .get_request_timeout()
-                });
-
-                this.update(cx, |this, _| {
-                    this.as_local_mut()
-                        .unwrap()
-                        .last_workspace_edits_by_language_server
-                        .remove(&lang_server.server_id());
-                })?;
-
-                let _result = lang_server
-                    .request::<lsp::request::ExecuteCommand>(
-                        lsp::ExecuteCommandParams {
-                            command: command.command.clone(),
-                            arguments: command.arguments.clone().unwrap_or_default(),
-                            ..lsp::ExecuteCommandParams::default()
-                        },
-                        request_timeout,
-                    )
-                    .await
-                    .into_response()
-                    .context("execute command")?;
-
-                return this.update(cx, |this, _| {
-                    this.as_local_mut()
-                        .unwrap()
-                        .last_workspace_edits_by_language_server
-                        .remove(&lang_server.server_id())
-                        .unwrap_or_default()
-                });
+                .await?;
+                Ok(transaction)
             })
         } else {
             Task::ready(Err(anyhow!("no upstream client and not local")))
@@ -7929,13 +7882,15 @@ impl LspStore {
         buffer: &Entity<Buffer>,
         range: Range<Anchor>,
         kinds: Option<Vec<CodeActionKind>>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
+        let request = GetCodeActions {
+            range,
+            kinds,
+            trigger_kind,
+        };
         if let Some((upstream_client, project_id)) = self.upstream_client() {
-            let request = GetCodeActions {
-                range: range.clone(),
-                kinds: kinds.clone(),
-            };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {
                 return Task::ready(Ok(None));
             }
@@ -7958,11 +7913,7 @@ impl LspStore {
                     return Ok(None);
                 };
                 let actions = join_all(responses.payload.into_iter().map(|response| {
-                    GetCodeActions {
-                        range: range.clone(),
-                        kinds: kinds.clone(),
-                    }
-                    .response_from_proto(
+                    request.clone().response_from_proto(
                         response.response,
                         lsp_store.clone(),
                         buffer.clone(),
@@ -7977,22 +7928,21 @@ impl LspStore {
                         .collect::<Result<Vec<Vec<_>>>>()?
                         .into_iter()
                         .flatten()
+                        .filter(|action| !action.lsp_action.is_disabled())
+                        .sorted_by_key(|action| !action.lsp_action.is_preferred())
                         .collect(),
                 ))
             })
         } else {
-            let all_actions_task = self.request_multiple_lsp_locally(
-                buffer,
-                Some(range.start),
-                GetCodeActions { range, kinds },
-                cx,
-            );
+            let all_actions_task =
+                self.request_multiple_lsp_locally(buffer, Some(request.range.start), request, cx);
             cx.background_spawn(async move {
                 Ok(Some(
                     all_actions_task
                         .await
                         .into_iter()
                         .flat_map(|(_, actions)| actions)
+                        .sorted_by_key(|action| !action.lsp_action.is_preferred())
                         .collect(),
                 ))
             })

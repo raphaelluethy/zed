@@ -1029,16 +1029,11 @@ impl LanguageServer {
                                 ],
                             },
                         }),
+                        is_preferred_support: Some(true),
+                        disabled_support: Some(true),
                         data_support: Some(true),
                         resolve_support: Some(CodeActionCapabilityResolveSupport {
-                            properties: vec![
-                                "kind".to_string(),
-                                "diagnostics".to_string(),
-                                "isPreferred".to_string(),
-                                "disabled".to_string(),
-                                "edit".to_string(),
-                                "command".to_string(),
-                            ],
+                            properties: vec!["edit".to_string(), "command".to_string()],
                         }),
                         dynamic_registration: Some(true),
                         ..CodeActionClientCapabilities::default()
@@ -2911,6 +2906,23 @@ mod tests {
                 .and_then(|capabilities| capabilities.document_highlight.as_ref())
                 .and_then(|capabilities| capabilities.dynamic_registration),
             Some(true)
+        );
+
+        let code_action = params
+            .capabilities
+            .text_document
+            .as_ref()
+            .and_then(|capabilities| capabilities.code_action.as_ref())
+            .expect("code action capabilities");
+        assert_eq!(code_action.is_preferred_support, Some(true));
+        assert_eq!(code_action.disabled_support, Some(true));
+        assert_eq!(
+            code_action
+                .resolve_support
+                .as_ref()
+                .expect("resolve support")
+                .properties,
+            ["edit", "command"]
         );
 
         #[allow(deprecated)]

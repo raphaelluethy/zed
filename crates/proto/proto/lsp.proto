@@ -405,6 +405,8 @@ message GetCodeActions {
   Anchor start = 3;
   Anchor end = 4;
   repeated VectorClockEntry version = 5;
+  bool automatic = 6;
+  repeated string kinds = 7;
 }
 
 message GetCodeActionsResponse {

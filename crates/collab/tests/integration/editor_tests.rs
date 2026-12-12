@@ -806,6 +806,10 @@ async fn test_collaborating_with_code_actions(
                 params.text_document.uri,
                 lsp::Uri::from_file_path(path!("/a/main.rs")).unwrap(),
             );
+            assert_eq!(
+                params.context.trigger_kind,
+                Some(lsp::CodeActionTriggerKind::AUTOMATIC)
+            );
             assert_eq!(params.range.start, lsp::Position::new(0, 0));
             assert_eq!(params.range.end, lsp::Position::new(0, 0));
             Ok(None)
