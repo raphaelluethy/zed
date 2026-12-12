@@ -5,7 +5,8 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 ## Core behavior
 
 - Initialization offers UTF-16 positions. A different encoding from the server fails initialization to prevent edits at incorrect offsets.
-- Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references and linked editing. Local type hierarchy preserves each server's opaque items through follow-up requests.
+- Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references and linked editing. Local and remote type hierarchy lookups keep each server's opaque items on the host through follow-up requests.
+- Workspace symbol, reference, declaration, definition, implementation and type definition requests collect partial results in arrival order. Each request accepts up to 100,000 items and 16 MiB of progress messages. Exceeding either limit fails the streamed result. A nonempty final result takes precedence to avoid duplicates.
 - A server advertising `rangesSupport` receives a single `textDocument/rangesFormatting` request for multiple selections. Other servers receive individual range requests. A folding refresh invalidates the requesting server's cached ranges.
 - For open local project buffers, save participants run before persistence. The client shares a 1.5-second wait budget across servers and discards edits if the document changes while a request is pending.
 - Project create, rename, trash and delete operations match file or folder filters. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path.
@@ -15,8 +16,8 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 
 ## Coverage boundaries
 
-The project associates buffers with servers by language and worktree. Dynamic selectors for `didOpen` and `didClose` do not independently control that association. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. Type hierarchy navigation currently requires a local project. General partial result streaming is not enabled across all requests. Editor-specific features and vendor-specific launch requirements need separate validation.
+The project associates buffers with servers by language and worktree. Dynamic selectors for `didOpen` and `didClose` do not independently control that association. Save As, direct buffer-store writes, filesystem copies, restores and direct remote worktree operations can bypass the project hooks. Editor-specific features and vendor-specific launch requirements need separate validation.
 
 ## Regression checks
 
-Run `cargo test -p lsp --lib` for framing, cancellation, shutdown, initialization, folder changes and opaque hierarchy items. Run `cargo test -p project --features test-support --test integration dynamic_registration` for project routing, save participants, stale workspace edits, and user-initiated file operations.
+Run `cargo test -p lsp --lib` for framing, partial results, cancellation, shutdown, initialization, folder changes and opaque hierarchy items. Run `cargo test -p project --features test-support --test integration dynamic_registration` for project routing, save participants, stale workspace edits, and user-initiated file operations.
