@@ -8,7 +8,51 @@
 
 Welcome to Zed, a high-performance, multiplayer code editor from the creators of [Atom](https://github.com/atom/atom) and [Tree-sitter](https://github.com/tree-sitter/tree-sitter).
 
+## What's in this fork
+
+[Agent tabs and A2UI forms with a scripted agent (31s, MP4)](./.github/assets/agent-tabs-and-forms.mp4?raw=1) · [GoLand completion, undo and navigation (27s, MP4)](./.github/assets/goland-in-zed.mp4?raw=1)
+
+### Agent tabs and interactive forms
+
+Choose **Open Agent Panel in Tab** from the Agent Panel’s **…** menu to move the current thread into an editor tab. Drag the tab to another pane or close it to return to the dock. Your draft and any running turn stay with the thread.
+
+Agents can send [A2UI forms](./docs/src/ai/agent-panel.md#interactive-agent-responses-a2ui) in an `a2ui` code block or an ACP text resource. Zed renders a subset of the Basic catalog with native GPUI controls. Edit fields and checkboxes locally, then click a button to prepare a message. You can review or change it before sending.
+
+![A Go file beside a native A2UI form for choosing code review options](./.github/assets/agent-panel.png)
+
+The built-in agent can rename symbols across a project using the language server. The rename tool is enabled by default. Custom agents can [reuse an ACP Registry icon](./docs/src/ai/external-agents.md#reuse-an-acp-registry-icon-custom-agent-registry-icon).
+
+### Language servers
+
+To use an installed JetBrains server, run **Open Settings File** from the command palette and add the entries you need. Each entry replaces the default servers for that language.
+
+```json
+{
+  "languages": {
+    "Go": { "language_servers": ["goland"] },
+    "Java": { "language_servers": ["intellij"] },
+    "Kotlin": { "language_servers": ["intellij"] }
+  }
+}
+```
+
+See [JetBrains setup](./docs/src/configuring-languages.md#jetbrains-language-servers-jetbrains-language-servers) for launcher paths, prerequisites and custom installations.
+
+- Navigate type hierarchies with **Go to Supertype** and **Go to Subtype**, expand selections using server-provided ranges, and copy a symbol’s identifier with **Copy Symbol ID**.
+- Open read-only library sources such as `jar:` and `jrt:` documents, resolve workspace symbols on demand, and undo edits made by completion commands.
+- Use local servers for notebook synchronization, debugger inline values and inline completions. To enable inline completions, set `"edit_predictions": { "provider": "lsp" }`.
+
+Support depends on the server’s capabilities. The [LSP coverage notes](./crates/lsp/README.md) describe registration, save and file operations, partial results and remaining limits.
+
+### Editor and installation
+
+- Adjust `cursor_bar_thickness` or `cursor_underline_thickness`. Set `"cursor_animation": { "enabled": true, "short_moves_only": true }` to animate small cursor movements while keeping longer jumps immediate.
+- Triple-click a line in a rendered Markdown code block to select just that line.
+- Install the Dev build alongside Nightly with a distinct icon and the `zed-fork` command on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
+
 ---
+
+## Upstream Zed
 
 ### Installation
 
