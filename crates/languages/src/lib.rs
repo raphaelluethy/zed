@@ -22,6 +22,7 @@ mod cpp;
 mod css;
 mod eslint;
 mod go;
+mod jetbrains;
 mod json;
 mod package_json;
 mod python;
@@ -234,6 +235,7 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
     //   }
     // }
     // ```
+    jetbrains::register(&languages);
     languages.register_available_lsp_adapter(
         LanguageServerName("tailwindcss-language-server".into()),
         tailwind_adapter.clone(),
