@@ -1,3 +1,5 @@
+mod selection_range;
+pub(crate) use selection_range::GetSelectionRanges;
 pub mod signature_help;
 
 use crate::{

@@ -4887,6 +4887,7 @@ impl LspStore {
                     .unwrap_or(LanguageServerToQuery::FirstCapable)
             })
         });
+        client.add_entity_request_handler(Self::handle_lsp_command::<GetSelectionRanges>);
         client.add_entity_request_handler(Self::handle_lsp_command::<LinkedEditingRange>);
 
         client.add_entity_request_handler(Self::handle_execute_lsp_command);
@@ -5848,7 +5849,7 @@ impl LspStore {
         }
     }
 
-    fn is_capable_for_proto_request<R>(
+    pub(super) fn is_capable_for_proto_request<R>(
         &self,
         buffer: &Entity<Buffer>,
         request: &R,

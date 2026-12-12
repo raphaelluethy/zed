@@ -527,6 +527,8 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
+    GetSelectionRanges get_selection_ranges = 505;
+    GetSelectionRangesResponse get_selection_ranges_response = 506;
     GetMonikers get_monikers = 507;
     GetMonikersResponse get_monikers_response = 508; // current max
   }

@@ -1637,6 +1637,8 @@ type SelectSyntaxNodeHistoryState = (
 #[derive(Default)]
 struct SelectSyntaxNodeHistory {
     stack: Vec<SelectSyntaxNodeHistoryState>,
+    lsp_ranges: selection::LspSelectionRanges,
+    pending: Option<Task<()>>,
     // disable temporarily to allow changing selections without losing the stack
     pub disable_clearing: bool,
 }
@@ -1644,6 +1646,8 @@ struct SelectSyntaxNodeHistory {
 impl SelectSyntaxNodeHistory {
     pub fn try_clear(&mut self) {
         if !self.disable_clearing {
+            self.pending.take();
+            self.lsp_ranges = Default::default();
             self.stack.clear();
         }
     }

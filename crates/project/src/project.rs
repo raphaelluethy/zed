@@ -4645,6 +4645,31 @@ impl Project {
         })
     }
 
+    pub fn selection_ranges(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        positions: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<Vec<Range<usize>>>>>> {
+        let request = GetSelectionRanges {
+            positions,
+            version: buffer.read(cx).version(),
+        };
+        if !self
+            .lsp_store
+            .read(cx)
+            .is_capable_for_proto_request(buffer, &request, cx)
+        {
+            return None;
+        }
+        Some(self.request_lsp(
+            buffer.clone(),
+            LanguageServerToQuery::FirstCapable,
+            request,
+            cx,
+        ))
+    }
+
     pub fn document_highlights<T: ToPointUtf16>(
         &mut self,
         buffer: &Entity<Buffer>,
