@@ -30802,7 +30802,11 @@ async fn test_context_menus_hide_hover_popover(cx: &mut gpui::TestAppContext) {
     hover_requests.next().await;
     cx.condition(|editor, _| editor.hover_state.visible()).await;
     let mut code_action_requests = cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
-        move |_, _, _| async move {
+        move |_, params, _| async move {
+            assert_eq!(
+                params.context.trigger_kind,
+                Some(lsp::CodeActionTriggerKind::INVOKED)
+            );
             Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
                 lsp::CodeAction {
                     title: "Remove unused variable".to_string(),
@@ -40788,7 +40792,13 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     drop(buffer_snapshot);
     let actions = cx
         .update_window(*window, |_, window, cx| {
-            project.code_actions(&buffer, anchor..anchor, window, cx)
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
         })
         .unwrap();
 
@@ -40903,7 +40913,15 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     });
 
     let actions_after_edits = cx
-        .update(|window, cx| project.code_actions(&buffer, anchor..anchor, window, cx))
+        .update(|window, cx| {
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
+        })
         .unwrap()
         .await;
     assert_eq!(
@@ -40920,7 +40938,15 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     });
     cx.executor().run_until_parked();
     let new_actions = cx
-        .update(|window, cx| project.code_actions(&buffer, anchor..anchor, window, cx))
+        .update(|window, cx| {
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
+        })
         .unwrap()
         .await;
     assert_eq!(

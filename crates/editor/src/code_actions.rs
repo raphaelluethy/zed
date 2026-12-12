@@ -103,6 +103,9 @@ impl Editor {
             }
         };
 
+        if !matches!(deployed_from, Some(CodeActionSource::RunMenu(_))) {
+            self.fetch_code_actions_for_selection(lsp::CodeActionTriggerKind::INVOKED, window, cx);
+        }
         let toggle_task = cx.spawn_in(window, async move |editor, cx| {
             let (resolved_tasks, debug_scenarios, task_context) = runnable_task.await?;
 
@@ -257,7 +260,12 @@ impl Editor {
                 })
             }
             CodeActionsItem::CodeAction { action, provider } => {
-                if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
+                if action.lsp_action.is_disabled() {
+                    return None;
+                }
+                if action.lsp_action.edit().is_none()
+                    && code_lens::try_handle_client_command(&action, self, &workspace, window, cx)
+                {
                     return Some(Task::ready(Ok(())));
                 }
 
@@ -381,11 +389,22 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.fetch_code_actions_for_selection(lsp::CodeActionTriggerKind::AUTOMATIC, window, cx);
+    }
+
+    fn fetch_code_actions_for_selection(
+        &mut self,
+        trigger_kind: lsp::CodeActionTriggerKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.code_actions_for_selection = CodeActionsForSelection::Fetching(
             cx.spawn_in(window, async move |editor, cx| {
-                cx.background_executor()
-                    .timer(CODE_ACTIONS_DEBOUNCE_TIMEOUT)
-                    .await;
+                if trigger_kind == lsp::CodeActionTriggerKind::AUTOMATIC {
+                    cx.background_executor()
+                        .timer(CODE_ACTIONS_DEBOUNCE_TIMEOUT)
+                        .await;
+                }
 
                 let (start_buffer, start, _, end, _newest_selection) = editor
                     .update(cx, |editor, cx| {
@@ -416,7 +435,13 @@ impl Editor {
                             .code_action_providers
                             .iter()
                             .map(|provider| {
-                                provider.code_actions(&start_buffer, start..end, window, cx)
+                                provider.code_actions(
+                                    &start_buffer,
+                                    start..end,
+                                    trigger_kind,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect::<Vec<_>>();
                         (providers, tasks)
@@ -513,6 +538,7 @@ pub trait CodeActionProvider {
         &self,
         buffer: &Entity<Buffer>,
         range: Range<text::Anchor>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<CodeAction>>>;
@@ -536,6 +562,7 @@ impl CodeActionProvider for Entity<Project> {
         &self,
         buffer: &Entity<Buffer>,
         range: Range<text::Anchor>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         _window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<Vec<CodeAction>>> {
@@ -545,7 +572,8 @@ impl CodeActionProvider for Entity<Project> {
             } else {
                 None
             };
-            let code_actions = project.code_actions(buffer, range, None, cx);
+            let code_actions =
+                project.code_actions_with_trigger(buffer, range, None, trigger_kind, cx);
             cx.background_spawn(async move {
                 let code_lens_actions = match code_lens_actions {
                     Some(task) => task.await.context("code lens fetch")?.unwrap_or_default(),

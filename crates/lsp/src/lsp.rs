@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use postage::{barrier, prelude::Stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use util::command::{Child, Stdio};
 
 use gpui_util::{ResultExt, TryFutureExt};
@@ -1173,16 +1173,11 @@ impl LanguageServer {
                                 ],
                             },
                         }),
+                        is_preferred_support: Some(true),
+                        disabled_support: Some(true),
                         data_support: Some(true),
                         resolve_support: Some(CodeActionCapabilityResolveSupport {
-                            properties: vec![
-                                "kind".to_string(),
-                                "diagnostics".to_string(),
-                                "isPreferred".to_string(),
-                                "disabled".to_string(),
-                                "edit".to_string(),
-                                "command".to_string(),
-                            ],
+                            properties: vec!["edit".to_string(), "command".to_string()],
                         }),
                         dynamic_registration: Some(true),
                         ..CodeActionClientCapabilities::default()
@@ -3367,6 +3362,23 @@ mod tests {
                 "{capability}"
             );
         }
+        let code_action = params
+            .capabilities
+            .text_document
+            .as_ref()
+            .and_then(|capabilities| capabilities.code_action.as_ref())
+            .expect("code action capabilities");
+        assert_eq!(code_action.is_preferred_support, Some(true));
+        assert_eq!(code_action.disabled_support, Some(true));
+        assert_eq!(
+            code_action
+                .resolve_support
+                .as_ref()
+                .expect("resolve support")
+                .properties,
+            ["edit", "command"]
+        );
+
         #[allow(deprecated)]
         let root_uri = params.root_uri.expect("root_uri should be set");
         #[allow(deprecated)]

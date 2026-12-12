@@ -811,6 +811,14 @@ pub enum LspAction {
 }
 
 impl LspAction {
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Action(action) if action.disabled.is_some())
+    }
+
+    pub fn is_preferred(&self) -> bool {
+        matches!(self, Self::Action(action) if action.is_preferred == Some(true))
+    }
+
     pub fn title(&self) -> &str {
         match self {
             Self::Action(action) => &action.title,
@@ -4975,10 +4983,27 @@ impl Project {
         kinds: Option<Vec<CodeActionKind>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
+        self.code_actions_with_trigger(
+            buffer_handle,
+            range,
+            kinds,
+            lsp::CodeActionTriggerKind::INVOKED,
+            cx,
+        )
+    }
+
+    pub fn code_actions_with_trigger<T: Clone + ToOffset>(
+        &mut self,
+        buffer_handle: &Entity<Buffer>,
+        range: Range<T>,
+        kinds: Option<Vec<CodeActionKind>>,
+        trigger_kind: lsp::CodeActionTriggerKind,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CodeAction>>>> {
         let buffer = buffer_handle.read(cx);
         let range = buffer.anchor_before(range.start)..buffer.anchor_before(range.end);
         self.lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.code_actions(buffer_handle, range, kinds, cx)
+            lsp_store.code_actions(buffer_handle, range, kinds, trigger_kind, cx)
         })
     }
 
