@@ -12,6 +12,42 @@ enum SelectNextOrigin {
     Selection,
 }
 
+#[derive(Default)]
+pub(super) struct LspSelectionRanges {
+    edit_count: usize,
+    by_selection: HashMap<usize, Vec<Range<usize>>>,
+}
+
+impl LspSelectionRanges {
+    fn next_range(
+        &self,
+        selection: &Selection<MultiBufferOffset>,
+        display_map: &DisplaySnapshot,
+    ) -> Option<Range<MultiBufferOffset>> {
+        let chain = self.by_selection.get(&selection.id)?;
+        let ranges = display_map.buffer_snapshot().map_excerpt_ranges(
+            selection.range(),
+            |_, excerpt, current| {
+                chain
+                    .iter()
+                    .map(|range| BufferOffset(range.start)..BufferOffset(range.end))
+                    .filter(|range| {
+                        range != &current
+                            && range.start <= current.start
+                            && range.end >= current.end
+                            && range.start >= excerpt.context.start
+                            && range.end <= excerpt.context.end
+                    })
+                    .map(|range| (range, ()))
+                    .collect()
+            },
+        )?;
+        ranges.into_iter().map(|(range, ())| range).find(|range| {
+            !display_map.intersects_fold(range.start) && !display_map.intersects_fold(range.end)
+        })
+    }
+}
+
 impl Editor {
     pub fn sync_selections(
         &mut self,
@@ -636,25 +672,113 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(visible_row_count) = self.visible_row_count() else {
-            return;
-        };
-        let old_selections: Box<[_]> = self
-            .selections
-            .all::<MultiBufferOffset>(&self.display_snapshot(cx))
-            .into();
-        if old_selections.is_empty() {
+        self.select_syntax_node_history.pending.take();
+        let display_map = self.display_snapshot(cx);
+        let selections = self.selections.all::<MultiBufferOffset>(&display_map);
+        let snapshot = display_map.buffer_snapshot();
+        let edit_count = snapshot.edit_count();
+        let history = &mut self.select_syntax_node_history;
+        if history.lsp_ranges.edit_count != edit_count {
+            history.lsp_ranges = Default::default();
+        }
+        if !history.lsp_ranges.by_selection.is_empty() {
+            self.expand_syntax_selections(selections, &display_map, window, cx);
             return;
         }
 
-        let display_map = self.display_map.update(cx, |map, cx| map.snapshot(cx));
-        let buffer = self.buffer.read(cx).snapshot(cx);
+        let mut requests = Vec::new();
+        if self.lsp_data_enabled()
+            && let Some(project) = self.project.as_ref()
+        {
+            let lsp_store = project.read(cx).lsp_store();
+            let mut batches = HashMap::<_, Vec<_>>::default();
+            for selection in &selections {
+                if let Some((buffer, offset)) = snapshot.point_to_buffer_offset(selection.head()) {
+                    batches
+                        .entry(buffer.remote_id())
+                        .or_default()
+                        .push((selection.id, offset.0));
+                }
+            }
+            for (buffer_id, positions) in batches {
+                let Some(buffer) = self.buffer.read(cx).buffer(buffer_id) else {
+                    continue;
+                };
+                let (selection_ids, offsets): (Vec<_>, Vec<_>) = positions.into_iter().unzip();
+                if let Some(request) =
+                    lsp_store.update(cx, |store, cx| store.selection_ranges(&buffer, offsets, cx))
+                {
+                    requests.push(async move {
+                        let chains = request.await.log_err().unwrap_or_default();
+                        selection_ids
+                            .into_iter()
+                            .zip(chains)
+                            .filter(|(_, chain)| !chain.is_empty())
+                    });
+                }
+            }
+        }
+
+        if requests.is_empty() {
+            self.expand_syntax_selections(selections, &display_map, window, cx);
+            return;
+        }
+        self.select_syntax_node_history.pending =
+            Some(cx.spawn_in(window, async move |editor, cx| {
+                let by_selection = future::join_all(requests)
+                    .await
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                editor
+                    .update_in(cx, |editor, window, cx| {
+                        let display_map = editor.display_snapshot(cx);
+                        if display_map.buffer_snapshot().edit_count() != edit_count
+                            || editor.selections.all::<MultiBufferOffset>(&display_map)
+                                != selections
+                        {
+                            return;
+                        }
+                        editor.select_syntax_node_history.lsp_ranges = LspSelectionRanges {
+                            edit_count,
+                            by_selection,
+                        };
+                        editor.expand_syntax_selections(selections, &display_map, window, cx);
+                    })
+                    .log_err();
+            }));
+    }
+
+    fn expand_syntax_selections(
+        &mut self,
+        old_selections: Vec<Selection<MultiBufferOffset>>,
+        display_map: &DisplaySnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(visible_row_count) = self.visible_row_count() else {
+            return;
+        };
+        let buffer = display_map.buffer_snapshot();
 
         let mut selected_larger_node = false;
         let mut new_selections = old_selections
             .iter()
             .map(|selection| {
                 let old_range = selection.start..selection.end;
+                if let Some(range) = self
+                    .select_syntax_node_history
+                    .lsp_ranges
+                    .next_range(selection, display_map)
+                {
+                    selected_larger_node = true;
+                    return Selection {
+                        start: range.start,
+                        end: range.end,
+                        goal: SelectionGoal::None,
+                        ..*selection
+                    };
+                }
 
                 if let Some((node, _)) = buffer.syntax_ancestor(old_range.clone()) {
                     // manually select word at selection
@@ -726,8 +850,8 @@ impl Editor {
         });
         self.select_syntax_node_history.disable_clearing = false;
 
-        let start_row = last_new.start.to_display_point(&display_map).row().0;
-        let end_row = last_new.end.to_display_point(&display_map).row().0;
+        let start_row = last_new.start.to_display_point(display_map).row().0;
+        let end_row = last_new.end.to_display_point(display_map).row().0;
         let selection_height = end_row - start_row + 1;
         let scroll_margin_rows = self.vertical_scroll_margin() as u32;
 
@@ -760,6 +884,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_syntax_node_history.pending.take();
         if let Some((mut selections, scroll_behavior, is_selection_reversed)) =
             self.select_syntax_node_history.pop()
         {

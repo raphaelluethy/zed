@@ -948,6 +948,9 @@ impl LanguageServer {
                         link_support: Some(true),
                         dynamic_registration: Some(true),
                     }),
+                    selection_range: Some(SelectionRangeClientCapabilities {
+                        dynamic_registration: Some(true),
+                    }),
                     document_highlight: Some(DocumentHighlightClientCapabilities {
                         dynamic_registration: Some(true),
                     }),

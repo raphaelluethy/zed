@@ -736,6 +736,24 @@ impl LspStore {
                         |capabilities| &mut capabilities.definition_provider,
                     )?;
                 }
+                "textDocument/selectionRange" => {
+                    let document_selector =
+                        parse_text_document_registration(reg.register_options.as_ref())?;
+                    let provider = reg
+                        .register_options
+                        .map(serde_json::from_value)
+                        .transpose()?
+                        .unwrap_or_else(|| true.into());
+                    self.register_dynamic_text_document_capability(
+                        &server,
+                        &reg.method,
+                        reg.id,
+                        provider,
+                        document_selector,
+                        cx,
+                        |capabilities| &mut capabilities.selection_range_provider,
+                    )?;
+                }
                 "textDocument/documentHighlight" => {
                     let document_selector =
                         parse_text_document_registration(reg.register_options.as_ref())?;
@@ -1195,6 +1213,14 @@ impl LspStore {
                         unreg,
                         cx,
                         |capabilities| &mut capabilities.definition_provider,
+                    )?;
+                }
+                "textDocument/selectionRange" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.selection_range_provider,
                     )?;
                 }
                 "textDocument/documentHighlight" => {

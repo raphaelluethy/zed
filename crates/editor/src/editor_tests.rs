@@ -16229,6 +16229,129 @@ async fn test_select_previous_with_single_selection(cx: &mut TestAppContext) {
     cx.assert_editor_state("«ˇfoo»\n«ˇFOO»\n«ˇFoo»");
 }
 
+async fn selection_range_test_context(cx: &mut TestAppContext) -> EditorLspTestContext {
+    init_test(cx, |_| {});
+    EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            selection_range_provider: Some(lsp::SelectionRangeOptions::default().into()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await
+}
+
+fn lsp_selection_range(
+    row: u32,
+    columns: Range<u32>,
+    parent: Option<lsp::SelectionRange>,
+) -> lsp::SelectionRange {
+    lsp::SelectionRange {
+        range: lsp::Range::new(
+            lsp::Position::new(row, columns.start),
+            lsp::Position::new(row, columns.end),
+        ),
+        parent: parent.map(Box::new),
+    }
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_multiple_cursors(cx: &mut TestAppContext) {
+    let mut cx = selection_range_test_context(cx).await;
+    cx.set_state("/*😀*/ fn alˇpha() {}\nfn b«ˇet»a() {}");
+    let mut requests =
+        cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|uri, params, _| async move {
+            assert_eq!(params.text_document.uri, uri);
+            assert_eq!(
+                params.positions,
+                vec![lsp::Position::new(0, 12), lsp::Position::new(1, 4)]
+            );
+            Ok(Some(vec![
+                lsp_selection_range(0, 11..14, Some(lsp_selection_range(0, 10..15, None))),
+                lsp_selection_range(
+                    1,
+                    4..5,
+                    Some(lsp_selection_range(
+                        1,
+                        3..7,
+                        Some(lsp_selection_range(1, 3..9, None)),
+                    )),
+                ),
+            ]))
+        });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn «alphaˇ»() {}\nfn «ˇbeta()» {}");
+    assert_eq!(requests.next().now_or_never(), None);
+    cx.dispatch_action(SelectSmallerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
+    cx.dispatch_action(SelectSmallerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn alˇpha() {}\nfn b«ˇet»a() {}");
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_fall_back_per_cursor(cx: &mut TestAppContext) {
+    let mut cx = selection_range_test_context(cx).await;
+    let initial = "fn alˇpha() {}\n/*😀*/ fn beˇta() {}";
+    let fallback = "fn «alphaˇ»() {}\n/*😀*/ fn «betaˇ»() {}";
+    cx.set_state(initial);
+    cx.run_until_parked();
+    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| async {
+        Ok(Some(vec![
+            lsp_selection_range(0, 4..7, None),
+            // Column 3 splits the emoji's UTF-16 surrogate pair.
+            lsp_selection_range(1, 3..13, None),
+        ]))
+    });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("fn a«lphˇ»a() {}\n/*😀*/ fn «betaˇ»() {}");
+
+    cx.set_selections_state(initial);
+    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| async {
+        Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
+    });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state(fallback);
+
+    cx.set_selections_state(initial);
+    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| future::pending());
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state(initial);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.assert_editor_state(fallback);
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_ignore_stale_replies(cx: &mut TestAppContext) {
+    let mut cx = selection_range_test_context(cx).await;
+    cx.set_state("fn alˇpha() {}");
+    let delay = Duration::from_millis(10);
+    let mut requests =
+        cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(move |_, _, cx| async move {
+            cx.background_executor().timer(delay).await;
+            Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
+        });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.set_selections_state("fn aˇlpha() {}");
+    cx.executor().advance_clock(delay);
+    cx.run_until_parked();
+    cx.assert_editor_state("fn aˇlpha() {}");
+
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.update_buffer(|buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, " ")], None, cx);
+    });
+    cx.executor().advance_clock(delay);
+    cx.run_until_parked();
+    cx.assert_editor_state("fn aˇlpha() {} ");
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+}
+
 #[gpui::test]
 async fn test_select_larger_smaller_syntax_node(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
