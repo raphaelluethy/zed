@@ -1,10 +1,9 @@
 use super::ThreadView;
 use acp_thread::{AcpThreadEvent, AgentThreadEntry, AssistantMessageChunk, ContentBlockView};
 use agent_client_protocol::v2::schema as acp;
-use dynamic_ui::a2ui::{FormHost, Position, SurfaceState, fenced_payload, render_node};
-use gpui::{Entity, Focusable};
+use dynamic_ui::a2ui::{Position, SurfaceState, fenced_payload, render_node};
+use gpui::Entity;
 use markdown::Markdown;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use ui::prelude::*;
 
@@ -104,10 +103,6 @@ impl Transcript {
                 {
                     return BTreeSet::new();
                 }
-                // A new turn may already have reused the removed positions.
-                self.state
-                    .views
-                    .retain(|_, view| view.position.0 < range.start);
                 return self.rebuild(entries, pending, cx);
             }
             _ => return BTreeSet::new(),
@@ -134,8 +129,7 @@ impl Transcript {
         pending: Option<&Entity<Markdown>>,
         cx: &App,
     ) -> BTreeSet<usize> {
-        let mut rebuilt = Self::from_entries(entries, pending, cx);
-        rebuilt.state.restore_unchanged_views(&mut self.state);
+        let rebuilt = Self::from_entries(entries, pending, cx);
         let stale = self
             .state
             .records
@@ -239,73 +233,9 @@ impl ThreadView {
                             .size(LabelSize::XSmall)
                             .color(Color::Muted),
                     )
-                    .child(render_node(&view.root, id, position, cx))
-                    .when_some(view.error.as_ref(), |this, error| {
-                        this.child(Label::new(error.clone()).color(Color::Error))
-                    })
+                    .child(render_node(&view.root, id, cx))
             }))
             .into_any_element()
-    }
-}
-
-impl FormHost for ThreadView {
-    fn edit_a2ui(
-        &mut self,
-        id: &str,
-        position: Position,
-        path: &str,
-        value: Value,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(transcript) = self.a2ui.get_mut() {
-            transcript.state.edit(id, position, path, value);
-            self.list_state.remeasure_items(position.0..position.0 + 1);
-            cx.notify();
-        }
-    }
-
-    fn draft_a2ui_action(
-        &mut self,
-        id: &str,
-        position: Position,
-        component_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(transcript) = self.a2ui.get_mut() else {
-            return;
-        };
-        let editor = self.message_editor.read(cx).editor().read(cx);
-        let action = if self.editing_message.is_some()
-            || !editor.is_empty(cx)
-            || editor.read_only(cx)
-            || self.is_loading_contents
-        {
-            Err(anyhow::anyhow!(
-                "Finish your current draft before preparing an action."
-            ))
-        } else {
-            transcript.state.action(id, position, component_id)
-        };
-        let Some(view) = transcript
-            .state
-            .views
-            .get_mut(id)
-            .filter(|view| view.position == position)
-        else {
-            return;
-        };
-        match action {
-            Ok(text) => {
-                view.error = None;
-                self.message_editor
-                    .update(cx, |editor, cx| editor.insert_text(&text, window, cx));
-                window.focus(&self.message_editor.focus_handle(cx), cx);
-            }
-            Err(error) => view.error = Some(error.to_string()),
-        }
-        self.list_state.remeasure_items(position.0..position.0 + 1);
-        cx.notify();
     }
 }
 
@@ -378,7 +308,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn batched_entries_and_trailing_prose_preserve_unrelated_input(cx: &mut gpui::TestAppContext) {
+    fn batched_entries_and_trailing_prose_rebuild_visible_surfaces(cx: &mut gpui::TestAppContext) {
         crate::test_support::init_test(cx);
         cx.update(|cx| {
             let languages = Arc::new(LanguageRegistry::test(cx.background_executor().clone()));
@@ -398,10 +328,9 @@ mod tests {
                     is_subagent_output: false,
                 })
             };
-            let form = r#"{"version":"1.0","createSurface":{"surfaceId":"form","components":[{"id":"root","component":"TextField","label":"Name","value":{"@path":"/name"}}]}}"#;
-            let mut entries = vec![message(form, cx)];
+            let title = r#"{"version":"1.0","createSurface":{"surfaceId":"title","components":[{"id":"root","component":"Text","text":"Overview"}]}}"#;
+            let mut entries = vec![message(title, cx)];
             let mut transcript = Transcript::from_entries(&entries, None, cx);
-            transcript.state.edit("form", (0, 0, 0), "/name", Value::from("Ada"));
 
             entries.push(message(r#"{"version":"1.0","createSurface":{"surfaceId":"status"}}"#, cx));
             entries.push(message(r#"{"version":"1.0","updateComponents":{"surfaceId":"status","components":[{"id":"root","component":"Text","text":"Ready"}]}}"#, cx));
@@ -419,13 +348,13 @@ mod tests {
             }
             transcript.sync(&AcpThreadEvent::EntryUpdated(2), &entries, None, cx);
             assert!(matches!(transcript.state.views.get("status").map(|view| &view.root), Some(Node::Pending)));
-            assert!(matches!(transcript.state.views.get("form").map(|view| &view.root), Some(Node::TextField { text, .. }) if text == "Ada"));
+            assert!(matches!(transcript.state.views.get("title").map(|view| &view.root), Some(Node::Text { text, .. }) if text == "Overview"));
 
             if let Some(entry) = entries.first_mut() {
-                *entry = message(&form.replace("Name", "New name"), cx);
+                *entry = message(&title.replace("Overview", "Summary"), cx);
             }
             transcript.sync(&AcpThreadEvent::EntryUpdated(0), &entries, None, cx);
-            assert!(matches!(transcript.state.views.get("form").map(|view| &view.root), Some(Node::TextField { text, .. }) if text.is_empty()));
+            assert!(matches!(transcript.state.views.get("title").map(|view| &view.root), Some(Node::Text { text, .. }) if text == "Summary"));
         });
     }
 }

@@ -5242,7 +5242,6 @@ name = "dynamic_ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "editor",
  "gpui",
  "project",

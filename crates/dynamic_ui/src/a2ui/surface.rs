@@ -58,9 +58,7 @@ pub struct Record {
 
 pub struct View {
     pub position: Position,
-    history: Vec<Position>,
     pub root: Node,
-    pub error: Option<String>,
 }
 
 pub enum Node {
@@ -79,47 +77,9 @@ pub enum Node {
         text: String,
         variant: String,
     },
-    Button {
-        id: String,
-        text: String,
-        primary: bool,
-        enabled: bool,
-    },
-    CheckBox {
-        id: String,
-        label: String,
-        path: String,
-        checked: bool,
-    },
-    TextField {
-        id: String,
-        label: String,
-        path: String,
-        text: String,
-    },
 }
 
 impl Transcript {
-    pub fn restore_unchanged_views(&mut self, previous: &mut Self) {
-        // Trailing prose can turn a previously complete fence back into ordinary
-        // Markdown. Never carry local input into a different revision of a form.
-        for (id, view) in &mut self.views {
-            if let Some(old) = previous.views.get_mut(id)
-                && old.history == view.history
-                && view.history.iter().all(|position| {
-                    self.records.get(position).map(|record| &record.source)
-                        == previous.records.get(position).map(|record| &record.source)
-                })
-                && let Some(surface) = previous.session.surfaces.remove(id)
-            {
-                self.session.surfaces.insert(id.clone(), surface);
-                std::mem::swap(view, old);
-            }
-        }
-    }
-
-    // Virtualized rows can be measured repeatedly. Replay only if an earlier payload was
-    // replaced or removed, so a later response doesn't reset edits in the current form.
     pub fn sync_entry<'a>(
         &mut self,
         index: usize,
@@ -205,21 +165,7 @@ impl Transcript {
         let mut deleted = false;
         for (id, root) in views {
             if let Some(root) = root {
-                let mut history = self
-                    .views
-                    .remove(&id)
-                    .map(|view| view.history)
-                    .unwrap_or_default();
-                history.push(position);
-                self.views.insert(
-                    id,
-                    View {
-                        position,
-                        history,
-                        root,
-                        error: None,
-                    },
-                );
+                self.views.insert(id, View { position, root });
             } else {
                 deleted = true;
                 self.views.remove(&id);
@@ -227,69 +173,10 @@ impl Transcript {
         }
         Ok(deleted)
     }
-
-    pub fn edit(&mut self, surface_id: &str, position: Position, path: &str, value: Value) {
-        let Some(view) = self
-            .views
-            .get_mut(surface_id)
-            .filter(|view| view.position == position)
-        else {
-            return;
-        };
-        let Some(surface) = self.session.surfaces.get_mut(surface_id) else {
-            return;
-        };
-        if surface.input_matches(path, &value) {
-            return;
-        }
-        let mut updated = surface.clone();
-        match updated
-            .set(path, value)
-            .and_then(|()| Node::build(&updated))
-        {
-            Ok(root) => {
-                *surface = updated;
-                view.root = root;
-                view.error = None;
-            }
-            Err(error) => view.error = Some(error.to_string()),
-        }
-    }
-
-    pub fn action(
-        &self,
-        surface_id: &str,
-        position: Position,
-        component_id: &str,
-    ) -> Result<String> {
-        ensure!(
-            self.views
-                .get(surface_id)
-                .is_some_and(|view| view.position == position),
-            "This surface has changed"
-        );
-        let surface = self
-            .session
-            .surfaces
-            .get(surface_id)
-            .context("Missing surface")?;
-        let action = surface.action(surface_id, component_id)?;
-        Ok(format!("```a2ui\n{action}\n```"))
-    }
 }
 
 impl Node {
     fn build(surface: &Surface) -> Result<Self> {
-        // Each visible field creates an editor and its backing buffer.
-        ensure!(
-            surface
-                .components
-                .values()
-                .filter(|component| component["component"] == "TextField")
-                .count()
-                <= 8,
-            "Too many text fields"
-        );
         // Many charts can bind to the same large data model and multiply layout work.
         ensure!(
             surface
@@ -335,13 +222,6 @@ impl Node {
             let text = value.as_str().context("Expected text")?;
             ensure!(text.len() <= MAX_TEXT_BYTES, "A2UI text is too long");
             Ok(text.to_owned())
-        };
-        let boolean = |value: &Value| -> Result<bool> {
-            match surface.resolve(value) {
-                Some(value) => value.as_bool().context("Expected a boolean"),
-                None if surface.binding_path(value).is_some() => Ok(false),
-                None => bail!("Invalid boolean binding"),
-            }
         };
         match kind {
             "Column" | "Row" => {
@@ -396,58 +276,6 @@ impl Node {
                 text: string(&component["text"])?,
                 variant: component["variant"].as_str().unwrap_or_default().to_owned(),
             }),
-            "Button" => {
-                let text = match Self::component(surface, child()?, depth + 1, seen)? {
-                    Self::Text { text, .. } => text,
-                    Self::Pending => return Ok(Self::Pending),
-                    _ => bail!("Expected a Text label for Button"),
-                };
-                ensure!(
-                    component["action"]["event"]["name"]
-                        .as_str()
-                        .is_some_and(|name| !name.is_empty()),
-                    "Expected an event button"
-                );
-                let enabled = component
-                    .get("enabled")
-                    .map(boolean)
-                    .transpose()?
-                    .unwrap_or(true);
-                Ok(Self::Button {
-                    id: id.to_owned(),
-                    text,
-                    primary: component["variant"] == "primary",
-                    enabled,
-                })
-            }
-            "CheckBox" | "TextField" => {
-                let path = surface
-                    .binding_path(&component["value"])
-                    .context("Expected a bound input")?
-                    .to_owned();
-                let label = string(&component["label"])?;
-                if kind == "CheckBox" {
-                    Ok(Self::CheckBox {
-                        id: id.to_owned(),
-                        label,
-                        path,
-                        checked: boolean(&component["value"])?,
-                    })
-                } else {
-                    ensure!(
-                        component
-                            .get("variant")
-                            .is_none_or(|variant| variant == "shortText"),
-                        "Only short text fields are supported"
-                    );
-                    Ok(Self::TextField {
-                        id: id.to_owned(),
-                        label,
-                        path,
-                        text: string(&component["value"])?,
-                    })
-                }
-            }
             _ => bail!("Unsupported A2UI component"),
         }
     }
@@ -572,14 +400,14 @@ mod tests {
             ((4, 0, 1), full.as_str()),
             (
                 (4, 0, 2),
-                r#"{"version":"1.0","createSurface":{"surfaceId":"form"}}"#,
+                r#"{"version":"1.0","createSurface":{"surfaceId":"status"}}"#,
             ),
         ];
         for (position, source) in blocks {
             transcript.append(position, source);
         }
         assert_eq!(transcript.records.len(), 5);
-        assert!(transcript.views.contains_key("form"));
+        assert!(transcript.views.contains_key("status"));
         assert_eq!(
             transcript.sync_entry(4, blocks.into_iter()),
             Some(BTreeSet::new())
@@ -594,69 +422,24 @@ mod tests {
     }
 
     #[test]
-    fn reverting_rejected_input_keeps_the_error_until_a_real_edit() -> Result<()> {
+    fn form_controls_fall_back_to_source_without_replacing_a_visible_surface() -> Result<()> {
         let mut transcript = Transcript::default();
-        let position = (0, 0, 0);
-        transcript.append(position, r#"{"version":"1.0","createSurface":{"surfaceId":"form","components":[{"id":"root","component":"TextField","label":"Name","value":{"@path":"/name"}}]}}"#);
-        for original in ["", "Ada"] {
-            transcript.edit(
-                "form",
-                position,
-                "/name",
-                json!("x".repeat(MAX_TEXT_BYTES + 1)),
-            );
-            transcript.edit("form", position, "/name", json!(original));
-            let view = transcript.views.get("form").context("Missing form")?;
-            assert_eq!(view.error.as_deref(), Some("A2UI text is too long"));
-            assert!(matches!(&view.root, Node::TextField { text, .. } if text == original));
-            transcript.edit("form", position, "/name", json!(format!("Ada{original}")));
-            assert!(
-                transcript
-                    .views
-                    .get("form")
-                    .is_some_and(|view| view.error.is_none())
-            );
+        transcript.append((0, 0, 0), r#"{"version":"1.0","createSurface":{"surfaceId":"status","components":[{"id":"root","component":"Text","text":"Ready"}]}}"#);
+        for (index, control) in [
+            json!({"id":"root","component":"TextField","label":"Name","value":{"@path":"/name"}}),
+            json!({"id":"root","component":"CheckBox","label":"Tests","value":{"@path":"/tests"}}),
+            json!({"id":"root","component":"Button","child":"title","action":{"event":{"name":"save"}}}),
+        ].into_iter().enumerate() {
+            let position = (index + 1, 0, 0);
+            transcript.append(position, &json!({"version":"1.0","updateComponents":{
+                "surfaceId":"status", "components":[control, {"id":"title","component":"Text","text":"Save"}]
+            }}).to_string());
+            let record = transcript.records.get(&position).context("Missing record")?;
+            assert_eq!(record.error.as_deref(), Some("Unsupported A2UI component"));
+            let view = transcript.views.get("status").context("Missing status")?;
+            assert_eq!(view.position, (0, 0, 0));
+            assert!(matches!(&view.root, Node::Text { text, .. } if text == "Ready"));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn controls_round_trip_current_values_across_updates() -> Result<()> {
-        let mut transcript = Transcript::default();
-        let position = (0, 0, 0);
-        let updated = (2, 0, 0);
-        transcript.append(position, &json!({"version":"1.0","createSurface":{
-            "surfaceId":"form", "dataModel":{"selected":false,"name":""},
-            "components":[
-                {"id":"root","component":"Card","child":"fields"},
-                {"id":"fields","component":"Column","children":["name","check","echo","submit"]},
-                {"id":"name","component":"TextField","label":"Name","value":{"@path":"/name"}},
-                {"id":"check","component":"CheckBox","label":"Include tests","value":{"@path":"/selected"}},
-                {"id":"echo","component":"Text","text":{"@path":"/name"}},
-                {"id":"submit","component":"Button","child":"title","action":{"event":{"name":"save","context":{
-                    "name":{"@path":"/name"},"selected":{"@path":"/selected"}
-                }}}},
-                {"id":"title","component":"Text","text":"Save"}
-            ]
-        }}).to_string());
-        transcript.edit("form", position, "/selected", json!(true));
-        transcript.edit("form", position, "/name", json!("Ada"));
-        transcript.append(updated, r#"{"version":"1.0","updateComponents":{"surfaceId":"form","components":[{"id":"title","component":"Text","text":"Continue"}]}}"#);
-        assert!(transcript.action("form", position, "submit").is_err());
-        transcript.edit("form", position, "/name", json!("stale"));
-        let draft = transcript.action("form", updated, "submit")?;
-        let action: Value =
-            serde_json::from_str(fenced_payload(&draft).context("Missing action fence")?)?;
-        assert_eq!(
-            action["action"]["context"],
-            json!({"name":"Ada","selected":true})
-        );
-        transcript.append(
-            (3, 0, 0),
-            r#"{"version":"1.0","deleteSurface":{"surfaceId":"form"}}"#,
-        );
-        assert!(transcript.views.is_empty());
-        assert!(transcript.action("form", updated, "submit").is_err());
         Ok(())
     }
 

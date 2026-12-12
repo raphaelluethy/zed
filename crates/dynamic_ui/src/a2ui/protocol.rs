@@ -2,13 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use chrono::Utc;
 use serde_json::{Map, Value, json};
 
 const MAX_SURFACES: usize = 8;
 const MAX_COMPONENTS: usize = 128;
 const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
-const MAX_ACTION_BYTES: usize = 16 * 1024;
 const MAX_DEPTH: usize = 16;
 
 #[derive(Clone, Default)]
@@ -156,24 +154,11 @@ impl Surface {
         }
     }
 
-    pub(super) fn input_matches(&self, path: &str, value: &Value) -> bool {
-        // An editor reset after a rejected edit emits Edited, including when
-        // the original binding was absent and displayed as empty text.
-        match self.model.pointer(path) {
-            Some(current) => current == value,
-            None => value.as_str() == Some(""),
-        }
-    }
-
-    pub(super) fn set(&mut self, path: &str, value: Value) -> Result<()> {
-        self.update_model(path, Some(value))
-    }
-
     fn update_model(&mut self, path: &str, value: Option<Value>) -> Result<()> {
         ensure!(valid_path(path), "Invalid model path");
         let model = match (path, value) {
             ("" | "/", value) => value.unwrap_or_else(|| json!({})),
-            // Avoid reserializing the whole model on each keystroke in a bound field.
+            // A streamed update can change a single value in a large chart.
             (_, Some(value)) if self.model.pointer(path).is_some() => {
                 let previous = Arc::make_mut(&mut self.model)
                     .pointer_mut(path)
@@ -194,58 +179,6 @@ impl Surface {
         self.model_bytes = model_size(&model, 0)?;
         self.model = Arc::new(model);
         Ok(())
-    }
-
-    pub(super) fn action(&self, surface_id: &str, component_id: &str) -> Result<Value> {
-        let button = self
-            .components
-            .get(component_id)
-            .context("Missing button")?;
-        ensure!(
-            button.get("component").and_then(Value::as_str) == Some("Button"),
-            "Expected a button"
-        );
-        let event = button
-            .pointer("/action/event")
-            .and_then(Value::as_object)
-            .context("Expected a button event")?;
-        let name = identifier(event, "name")?;
-        let mut context = Map::new();
-        if let Some(fields) = event.get("context") {
-            // Many bindings can point to the same large subtree. Bound the expansion before cloning.
-            let mut remaining = MAX_ACTION_BYTES;
-            for (key, value) in fields.as_object().context("Invalid event context")? {
-                let resolved = self.resolve(value).context("Unresolved event binding")?;
-                remaining = remaining
-                    .checked_sub(key.len() + serde_json::to_vec(resolved)?.len())
-                    .context("Action too large")?;
-                context.insert(key.clone(), resolved.clone());
-            }
-        }
-        let mut action = json!({
-            "name": name,
-            "surfaceId": surface_id,
-            "sourceComponentId": component_id,
-            "timestamp": Utc::now().to_rfc3339(),
-            "context": context,
-        });
-        if let Some(message) = event.get("userMessage") {
-            ensure!(self.version == "1.0", "Unsupported userMessage");
-            let message = self
-                .resolve(message)
-                .and_then(Value::as_str)
-                .context("Invalid userMessage")?;
-            action
-                .as_object_mut()
-                .context("Invalid action")?
-                .insert("userMessage".into(), message.into());
-        }
-        let envelope = json!({"version": self.version, "action": action});
-        ensure!(
-            serde_json::to_vec(&envelope)?.len() <= MAX_ACTION_BYTES,
-            "Action too large"
-        );
-        Ok(envelope)
     }
 }
 
@@ -398,32 +331,18 @@ mod tests {
     }
 
     #[test]
-    fn model_updates_and_edits_resolve_at_click_time() -> Result<()> {
+    fn updates_resolve_escaped_keys_in_arrays() -> Result<()> {
         let mut session = Session::default();
         session.apply(json!({"version":"1.0","createSurface":{
-            "surfaceId":"order", "dataModel":{"items":[{"a/b~c":4}], "extra":"private"},
-            "components":[{"id":"submit","component":"Button","child":"label",
-                "action":{"event":{"name":"order","context":{
-                    "count":{"@path":"/items/0/a~1b~0c"}, "confirm":{"@path":"/options/confirm"}, "code":"abc"
-                }}}}]
+            "surfaceId":"series", "dataModel":{"items":[{"a/b~c":4}]}
         }}))?;
         session.apply(json!({"version":"1.0","updateDataModel":{
-            "surfaceId":"order","path":"/items/0/a~1b~0c","value":9
+            "surfaceId":"series","path":"/items/0/a~1b~0c","value":9
         }}))?;
-        let surface = session.surfaces.get_mut("order").context("Missing order")?;
-        surface.set("/options/confirm", json!(true))?;
-        let message = surface.action("order", "submit")?;
-        let timestamp = message
-            .pointer("/action/timestamp")
-            .and_then(Value::as_str)
-            .context("Missing timestamp")?;
-        chrono::DateTime::parse_from_rfc3339(timestamp)?;
+        let surface = session.surfaces.get("series").context("Missing series")?;
         assert_eq!(
-            message,
-            json!({"version":"1.0","action":{
-                "surfaceId":"order", "sourceComponentId":"submit", "name":"order", "timestamp":timestamp,
-                "context":{"count":9, "confirm":true, "code":"abc"}
-            }})
+            surface.resolve(&json!({"@path":"/items/0/a~1b~0c"})),
+            Some(&json!(9))
         );
         Ok(())
     }
@@ -434,17 +353,17 @@ mod tests {
             (
                 "1.0",
                 json!({"@path":"/key"}),
-                json!({"surfaceId":"form","path":"/key","value":null}),
+                json!({"surfaceId":"status","path":"/key","value":null}),
             ),
             (
                 "v0.9.1",
                 json!({"path":"/key"}),
-                json!({"surfaceId":"form","path":"/key"}),
+                json!({"surfaceId":"status","path":"/key"}),
             ),
             (
                 "v0.9",
                 json!({"path":"/key"}),
-                json!({"surfaceId":"form","path":"/key"}),
+                json!({"surfaceId":"status","path":"/key"}),
             ),
         ] {
             let mut session = Session::default();
@@ -454,13 +373,13 @@ mod tests {
                 "https://a2ui.org/specification/v0_9/catalogs/basic/catalog.json"
             };
             session.apply(
-                json!({"version":version,"createSurface":{"surfaceId":"form","catalogId":catalog}}),
+                json!({"version":version,"createSurface":{"surfaceId":"status","catalogId":catalog}}),
             )?;
-            session.apply(json!({"version":version,"updateDataModel":{"surfaceId":"form","value":{"key":true}}}))?;
+            session.apply(json!({"version":version,"updateDataModel":{"surfaceId":"status","value":{"key":true}}}))?;
             assert_eq!(
                 session
                     .surfaces
-                    .get("form")
+                    .get("status")
                     .and_then(|surface| surface.resolve(&binding)),
                 Some(&json!(true))
             );
@@ -468,7 +387,7 @@ mod tests {
             assert_eq!(
                 session
                     .surfaces
-                    .get("form")
+                    .get("status")
                     .and_then(|surface| surface.resolve(&binding)),
                 None
             );
@@ -495,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_survive_multiple_messages_and_local_edits() -> Result<()> {
+    fn limits_survive_multiple_model_updates() -> Result<()> {
         let mut session = Session::default();
         for index in 0..MAX_SURFACES {
             session
@@ -506,17 +425,8 @@ mod tests {
                 .apply(json!({"version":"1.0","createSurface":{"surfaceId":"extra"}}))
                 .is_err()
         );
-        session.apply(
-            json!({"version":"1.0","updateComponents":{"surfaceId":"0","components":[
-                {"id":"submit","component":"Button","action":{"event":{"name":"send","context":{
-                    "one":{"@path":"/text"},"two":{"@path":"/text"}
-                }}}}
-            ]}}),
-        )?;
         let surface = session.surfaces.get_mut("0").context("Missing surface")?;
-        surface.set("/text", json!("x".repeat(MAX_ACTION_BYTES / 2)))?;
-        assert!(surface.action("0", "submit").is_err());
-        surface.set("/list", json!(["initial"]))?;
+        surface.update_model("/list", Some(json!(["initial"])))?;
         for path in [
             "/list/01",
             "/list/999999999",
@@ -524,11 +434,11 @@ mod tests {
             "/~2",
             &"/a".repeat(MAX_DEPTH + 1),
         ] {
-            assert!(surface.set(path, json!(true)).is_err());
+            assert!(surface.update_model(path, Some(json!(true))).is_err());
         }
         assert!(
             surface
-                .set("/list/0", json!("x".repeat(MAX_DOCUMENT_BYTES)))
+                .update_model("/list/0", Some(json!("x".repeat(MAX_DOCUMENT_BYTES))))
                 .is_err()
         );
         assert_eq!(

@@ -167,29 +167,11 @@ For a line chart or scatter plot, set `kind` to `line` or `scatter`. Each node t
 
 Each graph accepts up to 64 KiB of JSON, 64 nodes and 128 edges. Incomplete or invalid graphs remain visible as source code.
 
-### Interactive agent responses {#a2ui}
+### Updating charts and tables with A2UI {#a2ui}
 
-An agent can reply with a native [A2UI](https://a2ui.org/concepts/messages/) form. Checkboxes and short text fields update the form locally. A button puts a JSON `action` in the empty message editor for you to review and send. It includes the event's resolved context. Leave secrets out of forms.
+Agents can update a chart or table across replies using [A2UI messages](https://a2ui.org/concepts/messages/). Send a standalone `a2ui` block or an ACP text resource with MIME type `application/a2ui+json`. Each block accepts a JSON object, an array or newline-separated messages.
 
-For example, ask the agent to reply with **only** this fenced block, then handle the action in your next message.
-
-````markdown
-```a2ui
-{"version":"1.0","createSurface":{"surfaceId":"review","dataModel":{"tests":true},"components":[
-  {"id":"root","component":"Column","children":["title","tests","submit"]},
-  {"id":"title","component":"Text","text":"Review options","variant":"h3"},
-  {"id":"tests","component":"CheckBox","label":"Include tests","value":{"@path":"/tests"}},
-  {"id":"submit","component":"Button","child":"label","action":{"event":{"name":"review","context":{"tests":{"@path":"/tests"}}}}},
-  {"id":"label","component":"Text","text":"Prepare review"}
-]}}
-```
-````
-
-Agents can also send an ACP text resource with MIME type `application/a2ui+json`. Each block accepts a JSON object, array, or newline-separated messages. In later replies, use the same `surfaceId` with `updateComponents`, `updateDataModel`, or `deleteSurface`. For example, send `{"version":"1.0","updateDataModel":{"surfaceId":"review","path":"/tests","value":false}}` in a new `a2ui` fence. The latest message shows the live form. Restoring history replays agent messages and discards local edits.
-
-Zed supports a subset of the Basic catalog for 1.0 and v0.9.x (use `path` instead of `@path` for v0.9.x). Use `Card`, `Column`, `Row`, `Divider`, plain `Text`, bound `CheckBox` and `TextField`, and event `Button` with a `Text` child. Zed does not run functions, fetch media, or share the full model. Invalid or unsupported blocks show their source. Limits include 64 KiB and 64 messages per block, 128 blocks totaling 256 KiB per thread, and eight live surfaces with up to 128 components each.
-
-This fork also supports `Table` and `Chart` as Zed extensions to A2UI. A surface can include up to four graphs or tables. Use a [graph object](#code-graphs) as `data` or bind it to a model path. For example, this table can be refreshed by sending `updateDataModel` for `/files`.
+The `Chart` and `Table` components are Zed extensions. Supply a [graph object](#code-graphs) as `data` or bind it to a model path. For example, this table reads its rows from `/files`.
 
 ````markdown
 ```a2ui
@@ -202,6 +184,10 @@ This fork also supports `Table` and `Chart` as Zed extensions to A2UI. A surface
 }}
 ```
 ````
+
+To refresh this table, send `updateDataModel` with the same `surfaceId` and a new value for `/files`. Use `updateComponents` to change the layout and `deleteSurface` to remove the display. The latest message shows the current view.
+
+Zed supports `Card`, `Column`, `Row`, `Divider` and plain `Text` from the Basic catalog in A2UI 1.0 and v0.9.x. Use `path` instead of `@path` in v0.9.x. Unsupported components fall back to source. Each block accepts up to 64 KiB and 64 messages. Each thread can hold 128 blocks totaling 256 KiB and eight live surfaces with up to 128 components and four charts or tables each.
 
 ### Context Menu {#context-menu}
 

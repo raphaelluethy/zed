@@ -7,25 +7,19 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ## What's in this fork
 
-[Agent tabs and A2UI forms with a scripted agent (31s, MP4)](./.github/assets/agent-tabs-and-forms.mp4?raw=1)
-
 ### Interactive code graphs
 
 Ask “Map the dependencies behind this feature and link each step to its source.” The built-in Ask and Write profiles and compatible ACP agents share the `render_code_graph` tool. Hover over a step to highlight its connections.
 
-Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also click linked table rows, bars and points on line or scatter plots. The [dynamic_ui crate](./crates/dynamic_ui) renders graphs and A2UI components natively in GPUI.
+Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also click linked table rows, bars and points on line or scatter plots. The [dynamic_ui crate](./crates/dynamic_ui) renders graphs, charts and tables natively in GPUI.
 
 [Watch the agent reply pipeline walkthrough with a scripted agent (28s, MP4)](./.github/assets/interactive-code-graphs.mp4?raw=1) · [Try the graph and table examples](./docs/src/ai/agent-panel.md#interactive-code-graphs-code-graphs)
 
 ![An interactive map of the agent reply pipeline beside a linked table of source files](./.github/assets/agent-graphs-and-tables.png)
 
-### Agent tabs and interactive forms
+### Agent tabs
 
 Choose **Open Agent Panel in Tab** from the Agent Panel’s **…** menu to move the current thread into an editor tab. Drag the tab to another pane or close it to return to the dock. Your draft and any running turn stay with the thread.
-
-Agents can send [A2UI forms](./docs/src/ai/agent-panel.md#interactive-agent-responses-a2ui) in an `a2ui` code block or an ACP text resource. Zed renders a subset of the Basic catalog with native GPUI controls. Edit fields and checkboxes locally, then click a button to prepare a message. You can review or change it before sending.
-
-![A Go file beside a native A2UI form for choosing code review options](./.github/assets/agent-panel.png)
 
 ### Language server and debugger tools for agents
 

@@ -17,7 +17,6 @@ renderer = ["dep:editor", "dep:gpui", "dep:project", "dep:ui", "dep:util", "dep:
 
 [dependencies]
 anyhow.workspace = true
-chrono = { workspace = true, features = ["now"] }
 editor = { workspace = true, optional = true }
 gpui = { workspace = true, optional = true }
 project = { workspace = true, optional = true }
