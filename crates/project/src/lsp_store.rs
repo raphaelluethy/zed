@@ -4877,6 +4877,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_get_completions);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentHighlights>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
+        client.add_entity_request_handler(Self::handle_lsp_command::<GetMonikers>);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(|lsp_store, envelope, cx| {
             Self::handle_routed_lsp_command::<PerformRename>(lsp_store, envelope, cx, |request| {
@@ -4886,6 +4887,7 @@ impl LspStore {
                     .unwrap_or(LanguageServerToQuery::FirstCapable)
             })
         });
+        client.add_entity_request_handler(Self::handle_lsp_command::<GetSelectionRanges>);
         client.add_entity_request_handler(Self::handle_lsp_command::<LinkedEditingRange>);
 
         client.add_entity_request_handler(Self::handle_execute_lsp_command);
@@ -5847,7 +5849,7 @@ impl LspStore {
         }
     }
 
-    fn is_capable_for_proto_request<R>(
+    pub(super) fn is_capable_for_proto_request<R>(
         &self,
         buffer: &Entity<Buffer>,
         request: &R,

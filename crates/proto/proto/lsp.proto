@@ -118,6 +118,38 @@ message DocumentHighlight {
   }
 }
 
+message GetMonikers {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  Anchor position = 3;
+  repeated VectorClockEntry version = 4;
+}
+
+message GetMonikersResponse {
+  repeated Moniker monikers = 1;
+}
+
+message Moniker {
+  string scheme = 1;
+  string identifier = 2;
+  UniquenessLevel unique = 3;
+  optional Kind kind = 4;
+
+  enum UniquenessLevel {
+    Document = 0;
+    Project = 1;
+    Group = 2;
+    Scheme = 3;
+    Global = 4;
+  }
+
+  enum Kind {
+    Import = 0;
+    Export = 1;
+    Local = 2;
+  }
+}
+
 message CallHierarchyItem {
   string name = 1;
   int32 kind = 2;
@@ -530,6 +562,21 @@ message OnTypeFormatting {
 
 message OnTypeFormattingResponse {
   Transaction transaction = 1;
+}
+
+message GetSelectionRanges {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  repeated uint64 offsets = 3;
+  repeated VectorClockEntry version = 4;
+}
+
+message GetSelectionRangesResponse {
+  message Chain {
+    repeated Range ranges = 1;
+  }
+  repeated Chain chains = 1;
+  repeated VectorClockEntry version = 2;
 }
 
 message LinkedEditingRange {
