@@ -15,8 +15,9 @@ use lsp::{
 };
 
 use crate::lsp_store::{
-    CompiledDocumentSelector, LanguageServerState, LspStore, RenamePathsWatchedForServer,
-    completion_trigger_characters_for_buffer, lsp_workspace_diagnostics_refresh,
+    CompiledDocumentSelector, LanguageServerState, LspStore, LspStoreEvent,
+    RenamePathsWatchedForServer, completion_trigger_characters_for_buffer,
+    lsp_workspace_diagnostics_refresh,
 };
 
 #[derive(Debug)]
@@ -744,7 +745,7 @@ impl LspStore {
                         .map(serde_json::from_value)
                         .transpose()?
                         .unwrap_or_else(|| true.into());
-                    self.register_dynamic_text_document_capability(
+                    let change = self.register_dynamic_text_document_capability(
                         &server,
                         &reg.method,
                         reg.id,
@@ -753,6 +754,9 @@ impl LspStore {
                         cx,
                         |capabilities| &mut capabilities.selection_range_provider,
                     )?;
+                    if change.applicability_may_have_changed() {
+                        cx.emit(LspStoreEvent::RefreshSelectionRanges);
+                    }
                 }
                 "textDocument/documentHighlight" => {
                     let document_selector =
@@ -1216,12 +1220,17 @@ impl LspStore {
                     )?;
                 }
                 "textDocument/selectionRange" => {
-                    self.unregister_dynamic_text_document_capability(
+                    let change = self.unregister_dynamic_text_document_capability(
                         &server,
                         unreg,
                         cx,
                         |capabilities| &mut capabilities.selection_range_provider,
                     )?;
+                    if change
+                        .is_some_and(CapabilityRegistrationChange::applicability_may_have_changed)
+                    {
+                        cx.emit(LspStoreEvent::RefreshSelectionRanges);
+                    }
                 }
                 "textDocument/documentHighlight" => {
                     if self

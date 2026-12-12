@@ -1621,15 +1621,15 @@ type SelectSyntaxNodeHistoryState = (
 struct SelectSyntaxNodeHistory {
     stack: Vec<SelectSyntaxNodeHistoryState>,
     lsp_ranges: selection::LspSelectionRanges,
-    pending: Option<Task<()>>,
+    range_refresh: Option<Task<()>>,
     // disable temporarily to allow changing selections without losing the stack
     pub disable_clearing: bool,
 }
 
 impl SelectSyntaxNodeHistory {
     pub fn try_clear(&mut self) {
+        self.range_refresh.take();
         if !self.disable_clearing {
-            self.pending.take();
             self.lsp_ranges = Default::default();
             self.stack.clear();
         }
@@ -2106,6 +2106,9 @@ impl Editor {
                     project::Event::RefreshDocumentHighlights { server_id } => {
                         editor.refresh_document_highlights_for_server(*server_id, cx);
                     }
+                    project::Event::RefreshSelectionRanges => {
+                        editor.refresh_selection_ranges(window, cx);
+                    }
                     project::Event::RefreshFoldingRanges { .. } => {
                         editor.refresh_folding_ranges(None, window, cx);
                     }
@@ -2130,6 +2133,7 @@ impl Editor {
                         editor.refresh_runnables(None, window, cx);
                         editor.update_lsp_data(None, window, cx);
                         editor.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
+                        editor.refresh_selection_ranges(window, cx);
                         editor.refresh_document_highlights(cx);
                     }
                     project::Event::SnippetEdit(id, snippet_edits) => {
@@ -2166,6 +2170,7 @@ impl Editor {
                                 cx,
                             );
                             refresh_linked_ranges(editor, window, cx);
+                            editor.refresh_selection_ranges(window, cx);
                             editor.refresh_code_actions_for_selection(window, cx);
                             editor.refresh_document_highlights(cx);
                         }
@@ -10103,6 +10108,7 @@ impl Editor {
                 self.fit_gutter_line_number_width(false, cx);
                 self.refresh_active_diagnostics(cx);
                 self.refresh_code_actions_for_selection(window, cx);
+                self.refresh_selection_ranges(window, cx);
                 self.refresh_single_line_folds(window, cx);
                 let snapshot = self.snapshot(window, cx);
                 self.refresh_matching_bracket_highlights(&snapshot, cx);
@@ -10248,6 +10254,7 @@ impl Editor {
                     self.invalidate_semantic_tokens(Some(*buffer_id));
                     self.update_lsp_data(Some(*buffer_id), window, cx);
                     self.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
+                    self.refresh_selection_ranges(window, cx);
                     self.refresh_document_highlights(cx);
                 }
                 if let Some(buffer) = multibuffer.read(cx).buffer(*buffer_id) {
@@ -11005,6 +11012,7 @@ impl Editor {
             }
 
             self.blink_manager.update(cx, BlinkManager::enable);
+            self.refresh_selection_ranges(window, cx);
             self.show_cursor_names(window, cx);
             self.buffer.update(cx, |buffer, cx| {
                 buffer.finalize_last_transaction(cx);
@@ -11055,6 +11063,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_syntax_node_history.range_refresh.take();
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer

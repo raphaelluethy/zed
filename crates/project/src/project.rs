@@ -434,6 +434,7 @@ pub enum Event {
     RefreshDocumentHighlights {
         server_id: Option<LanguageServerId>,
     },
+    RefreshSelectionRanges,
     RefreshFoldingRanges {
         server_id: Option<LanguageServerId>,
     },
@@ -3864,6 +3865,7 @@ impl Project {
                     server_id: *server_id,
                 })
             }
+            LspStoreEvent::RefreshSelectionRanges => cx.emit(Event::RefreshSelectionRanges),
             LspStoreEvent::RefreshFoldingRanges { server_id } => {
                 cx.emit(Event::RefreshFoldingRanges {
                     server_id: *server_id,

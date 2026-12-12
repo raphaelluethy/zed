@@ -16279,16 +16279,28 @@ async fn test_lsp_selection_ranges_multiple_cursors(cx: &mut TestAppContext) {
                 ),
             ]))
         });
-    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
     assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
     cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state("/*😀*/ fn «alphaˇ»() {}\nfn «ˇbeta()» {}");
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
     assert_eq!(requests.next().now_or_never(), None);
     cx.dispatch_action(SelectSmallerSyntaxNode);
     cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
     cx.dispatch_action(SelectSmallerSyntaxNode);
     cx.assert_editor_state("/*😀*/ fn alˇpha() {}\nfn b«ˇet»a() {}");
+
+    cx.update_buffer(|buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, " ")], None, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn «alphaˇ»() {}\nfn «ˇbeta»() {} ");
 }
 
 #[gpui::test]
@@ -16297,7 +16309,6 @@ async fn test_lsp_selection_ranges_fall_back_per_cursor(cx: &mut TestAppContext)
     let initial = "fn alˇpha() {}\n/*😀*/ fn beˇta() {}";
     let fallback = "fn «alphaˇ»() {}\n/*😀*/ fn «betaˇ»() {}";
     cx.set_state(initial);
-    cx.run_until_parked();
     cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| async {
         Ok(Some(vec![
             lsp_selection_range(0, 4..7, None),
@@ -16305,6 +16316,8 @@ async fn test_lsp_selection_ranges_fall_back_per_cursor(cx: &mut TestAppContext)
             lsp_selection_range(1, 3..13, None),
         ]))
     });
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
     cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state("fn a«lphˇ»a() {}\n/*😀*/ fn «betaˇ»() {}");
 
@@ -16312,20 +16325,14 @@ async fn test_lsp_selection_ranges_fall_back_per_cursor(cx: &mut TestAppContext)
     cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| async {
         Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
     });
-    cx.dispatch_action(SelectLargerSyntaxNode);
-    cx.assert_editor_state(fallback);
-
-    cx.set_selections_state(initial);
-    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| future::pending());
-    cx.dispatch_action(SelectLargerSyntaxNode);
-    cx.assert_editor_state(initial);
-    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
     cx.run_until_parked();
+    cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state(fallback);
 }
 
 #[gpui::test]
-async fn test_lsp_selection_ranges_ignore_stale_replies(cx: &mut TestAppContext) {
+async fn test_syntax_expansion_does_not_wait_for_selection_ranges(cx: &mut TestAppContext) {
     let mut cx = selection_range_test_context(cx).await;
     cx.set_state("fn alˇpha() {}");
     let delay = Duration::from_millis(10);
@@ -16334,22 +16341,67 @@ async fn test_lsp_selection_ranges_ignore_stale_replies(cx: &mut TestAppContext)
             cx.background_executor().timer(delay).await;
             Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
         });
-    cx.dispatch_action(SelectLargerSyntaxNode);
-    cx.set_selections_state("fn aˇlpha() {}");
-    cx.executor().advance_clock(delay);
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
     cx.run_until_parked();
-    cx.assert_editor_state("fn aˇlpha() {}");
-
-    cx.dispatch_action(SelectLargerSyntaxNode);
-    cx.update_buffer(|buffer, cx| {
-        let end = buffer.len();
-        buffer.edit([(end..end, " ")], None, cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.select_larger_syntax_node(&SelectLargerSyntaxNode, window, cx);
+        editor.select_larger_syntax_node(&SelectLargerSyntaxNode, window, cx);
+        editor.insert("replacement", window, cx);
     });
+    cx.assert_editor_state("replacementˇ");
     cx.executor().advance_clock(delay);
     cx.run_until_parked();
-    cx.assert_editor_state("fn aˇlpha() {} ");
     assert_eq!(requests.next().now_or_never(), Some(Some(())));
-    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    cx.assert_editor_state("replacementˇ");
+}
+
+#[gpui::test]
+async fn test_dynamic_selection_ranges_refresh_without_cursor_motion(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(Default::default(), cx).await;
+    cx.set_state("fn alˇpha() {}");
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
+    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| async {
+        Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
+    });
+    let method = "textDocument/selectionRange";
+    cx.lsp
+        .request::<lsp::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "ranges".into(),
+                    method: method.into(),
+                    register_options: None,
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register selection ranges");
+    cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+    cx.run_until_parked();
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("fn a«ˇlph»a() {}");
+    cx.dispatch_action(SelectSmallerSyntaxNode);
+
+    cx.lsp
+        .request::<lsp::UnregisterCapability>(
+            lsp::UnregistrationParams {
+                unregisterations: vec![lsp::Unregistration {
+                    id: "ranges".into(),
+                    method: method.into(),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("unregister selection ranges");
+    cx.run_until_parked();
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("fn «ˇalpha»() {}");
 }
 
 #[gpui::test]

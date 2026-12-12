@@ -5104,6 +5104,7 @@ pub enum LspStoreEvent {
     RefreshDocumentHighlights {
         server_id: Option<LanguageServerId>,
     },
+    RefreshSelectionRanges,
     RefreshFoldingRanges {
         server_id: Option<LanguageServerId>,
     },

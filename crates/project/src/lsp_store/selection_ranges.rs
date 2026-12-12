@@ -1,11 +1,12 @@
-use super::{LspStore, text_document_capabilities_for_buffer};
-use crate::lsp_command::make_text_document_identifier;
+use super::{LspStore, should_log_lsp_response_error, text_document_capabilities_for_buffer};
+use crate::{lsp_command::make_text_document_identifier, project_settings::ProjectSettings};
 use anyhow::Result;
 use gpui::{Context, Entity, Task};
 use language::{Bias, Buffer, point_from_lsp, point_to_lsp};
 use lsp::request::{Request as _, SelectionRangeRequest};
-use std::{ops::Range, time::Duration};
-use util::ResultExt as _;
+use settings::Settings as _;
+use std::ops::Range;
+use util::{ConnectionResult, ResultExt as _};
 
 type SelectionRangeChain = Vec<Range<usize>>;
 
@@ -16,6 +17,9 @@ impl LspStore {
         offsets: Vec<usize>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<SelectionRangeChain>>>> {
+        if offsets.is_empty() {
+            return None;
+        }
         let local = self.as_local()?;
         let opened = local
             .buffers_opened_in_servers
@@ -54,6 +58,9 @@ impl LspStore {
             })
             .collect::<Option<_>>()?;
         let version = document.version();
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
         let buffer = buffer.clone();
         Some(cx.spawn(async move |_, cx| {
             if buffer.read_with(cx, |buffer, _| buffer.version() != version) {
@@ -65,12 +72,16 @@ impl LspStore {
                 work_done_progress_params: Default::default(),
                 partial_result_params: Default::default(),
             };
-            // A slow server should not block interactive selection expansion.
-            let selections = server
-                .request::<SelectionRangeRequest>(params, Duration::from_millis(500))
+            let selections = match server
+                .request::<SelectionRangeRequest>(params, timeout)
                 .await
-                .into_response()?
-                .unwrap_or_default();
+            {
+                ConnectionResult::Result(Ok(Some(selections))) => selections,
+                ConnectionResult::Result(Err(error)) if should_log_lsp_response_error(&error) => {
+                    return Err(error);
+                }
+                _ => return Ok(Vec::new()),
+            };
             Ok(buffer.read_with(cx, |buffer, _| {
                 if buffer.version() != version || selections.len() != offsets.len() {
                     return Vec::new();
