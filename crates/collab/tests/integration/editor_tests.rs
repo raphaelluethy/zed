@@ -1305,10 +1305,10 @@ async fn test_remote_rename_uses_server_that_prepared_it(
         });
     let _prepared_prepare_requests = prepared_server
         .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(|_, _| async move {
-            Ok(Some(lsp::PrepareRenameResponse::Range(lsp::Range::new(
-                lsp::Position::new(0, 6),
-                lsp::Position::new(0, 9),
-            ))))
+            Ok(Some(lsp::PrepareRenameResponse::RangeWithPlaceholder {
+                range: lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9)),
+                placeholder: "π_ONE".into(),
+            }))
         });
     let unprepared_rename_count = Arc::new(AtomicUsize::new(0));
     let _unprepared_rename_requests = unprepared_server
@@ -1323,7 +1323,12 @@ async fn test_remote_rename_uses_server_that_prepared_it(
     let _prepared_rename_requests = prepared_server
         .set_request_handler::<lsp::request::Rename, _, _>({
             let prepared_rename_count = prepared_rename_count.clone();
-            move |_, _| {
+            move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 6)
+                );
+                assert_eq!(params.new_name, "TWO");
                 prepared_rename_count.fetch_add(1, atomic::Ordering::SeqCst);
                 async move { Ok(None) }
             }
@@ -1331,20 +1336,25 @@ async fn test_remote_rename_uses_server_that_prepared_it(
 
     let prepare_rename = editor_b.update_in(cx_b, |editor, window, cx| {
         editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([MultiBufferOffset(7)..MultiBufferOffset(7)])
+            selections.select_ranges([MultiBufferOffset(7)..MultiBufferOffset(8)])
         });
         editor.rename(&Rename, window, cx).unwrap()
     });
     prepare_rename.await.unwrap();
     editor_b.update(cx_b, |editor, cx| {
         let rename = editor.pending_rename().unwrap();
+        assert_eq!(rename.old_name.as_ref(), "ONE");
         rename.editor.update(cx, |rename_editor, cx| {
+            assert_eq!(rename_editor.text(cx), "π_ONE");
+            let selection = rename_editor
+                .selections
+                .newest::<MultiBufferOffset>(&rename_editor.display_snapshot(cx));
+            assert_eq!(
+                selection.range(),
+                MultiBufferOffset(0)..MultiBufferOffset("π_ONE".len())
+            );
             rename_editor.buffer().update(cx, |rename_buffer, cx| {
-                rename_buffer.edit(
-                    [(MultiBufferOffset(0)..MultiBufferOffset(3), "TWO")],
-                    None,
-                    cx,
-                );
+                rename_buffer.edit([(selection.range(), "TWO")], None, cx);
             });
         });
     });
