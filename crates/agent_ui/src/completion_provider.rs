@@ -10,7 +10,7 @@ use crate::thread_metadata_store::{ThreadMetadata, ThreadMetadataStore};
 use acp_thread::MentionUri;
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
-use editor::{CompletionProvider, Editor, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
+use editor::{CompletionProvider, Editor, ToOffset, code_context_menus::COMPLETION_MENU_MAX_WIDTH};
 use fuzzy::{PathMatch, StringMatch, StringMatchCandidate};
 use gpui::{
     App, BackgroundExecutor, Entity, Focusable, Hsla, SharedString, Task, WeakEntity, Window,
@@ -659,10 +659,11 @@ impl PromptCompletionProvider {
         symbol: Symbol,
         source_range: Range<Anchor>,
         message_editor: WeakEntity<MessageEditor>,
-        project: &Entity<Project>,
+        workspace: &Entity<Workspace>,
         label_max_chars: usize,
         cx: &mut App,
     ) -> Option<Completion> {
+        let project = workspace.read(cx).project();
         let (abs_path, file_name) = match &symbol.path {
             SymbolLocation::InProject(project_path) => (
                 project.read(cx).absolute_path(&project_path, cx)?,
@@ -691,6 +692,9 @@ impl PromptCompletionProvider {
         let Some(range) = range else {
             // The mention link encodes the line numbers. Only replace the pending
             // text if it survived edits while the server resolved the symbol.
+            let editor = message_editor.upgrade()?.read(cx).editor().downgrade();
+            let project = project.clone();
+            let workspace = workspace.downgrade();
             let pending = format!("@{} ", symbol.name);
             let start = source_range.start;
             return Some(Completion {
@@ -711,12 +715,9 @@ impl PromptCompletionProvider {
                     });
                     let symbol = symbol.clone();
                     let abs_path = abs_path.clone();
-                    let source = source.clone();
+                    let message_editor = message_editor.clone();
                     let editor = editor.clone();
-                    let mention_set = mention_set.clone();
                     let pending = pending.clone();
-                    let notify = workspace.downgrade();
-                    let workspace = workspace.clone();
                     window
                         .spawn(cx, async move |cx| {
                             let _buffer = open.await?;
@@ -744,20 +745,17 @@ impl PromptCompletionProvider {
                                     [(offset..offset + pending.len(), format!("{link} "))],
                                     cx,
                                 );
-                                confirm_completion_callback(
+                                MessageEditor::confirm_completion_callback(
+                                    message_editor,
                                     symbol.name.into(),
                                     start,
                                     link.len(),
                                     uri,
-                                    source,
-                                    cx.entity().downgrade(),
-                                    mention_set,
-                                    workspace,
                                 )(intent, window, cx);
                             })?;
                             anyhow::Ok(())
                         })
-                        .detach_and_notify_err(notify, window, cx);
+                        .detach_and_notify_err(workspace.clone(), window, cx);
                     false
                 })),
             });
@@ -1632,7 +1630,7 @@ impl CompletionProvider for PromptCompletionProvider {
                                             symbol,
                                             source_range.clone(),
                                             message_editor.clone(),
-                                            &project,
+                                            &workspace,
                                             label_max_chars,
                                             cx,
                                         )
