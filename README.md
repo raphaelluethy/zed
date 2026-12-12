@@ -46,6 +46,8 @@ Support depends on the server’s capabilities. The [LSP coverage notes](./crate
 - Triple-click a line in a rendered Markdown code block to select just that line.
 - Install the Dev build alongside Nightly with a distinct icon and the `zed-fork` command on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
 
+![Zed screenshot](./assets/readme/screenshot.png)
+
 ---
 
 ## Upstream Zed

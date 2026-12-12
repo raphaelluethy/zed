@@ -25,6 +25,14 @@ message Envelope {
   optional uint32 ack_id = 266;
 
   oneof payload {
+    // Fork-only messages use a separate range so upstream can keep allocating sequential tags.
+    GetSelectionRanges get_selection_ranges = 10001;
+    GetSelectionRangesResponse get_selection_ranges_response = 10002;
+    GetMonikers get_monikers = 10003;
+    GetMonikersResponse get_monikers_response = 10004;
+    GetTypeHierarchy get_type_hierarchy = 10005;
+    GetTypeHierarchyResponse get_type_hierarchy_response = 10006;
+
     Hello hello = 4;
     Ack ack = 5;
     Error error = 6;
@@ -527,12 +535,8 @@ message Envelope {
     ResolveGlobalSkillPath resolve_global_skill_path = 502;
     ResolveGlobalSkillPathResponse resolve_global_skill_path_response = 503;
     ApplyGlobalSkillFileOperation apply_global_skill_file_operation = 504;
-    GetSelectionRanges get_selection_ranges = 505;
-    GetSelectionRangesResponse get_selection_ranges_response = 506;
-    GetMonikers get_monikers = 507;
-    GetMonikersResponse get_monikers_response = 508;
-    GetTypeHierarchy get_type_hierarchy = 509;
-    GetTypeHierarchyResponse get_type_hierarchy_response = 510; // current max
+    ResourceApprovalRequest resource_approval_request = 505;
+    ResourceApprovalResponse resource_approval_response = 506; // current max
   }
 
   reserved 87 to 88;
@@ -629,4 +633,13 @@ message SpawnKernelResponse {
 message KillKernel {
   string kernel_id = 1;
   uint64 project_id = 2;
+}
+
+message ResourceApprovalRequest {
+  uint64 project_id = 1;
+  string request_json = 2;
+}
+
+message ResourceApprovalResponse {
+  bool allowed = 1;
 }
