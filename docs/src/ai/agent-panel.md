@@ -75,7 +75,9 @@ You can also still interrupt the agent immediately if you want by either clickin
 
 ### Interactive code graphs {#code-graphs}
 
-Use a code graph to follow a request through your project. For example, ask “Where does the checkout decide whether delivery is free?” In the Agent Panel’s **…** menu, choose **Insert Code Graph Prompt**. Review the prompt and send it. The agent needs access to the relevant project files to identify the right lines.
+Ask “Map how checkout decides whether delivery is free. Link each step to its source.” The agent needs access to the relevant project files to identify the right lines.
+
+The built-in Ask and Write profiles include `render_code_graph`. You can also enable it in a custom profile. [Compatible external agents](./external-agents.md#interactive-graphs) receive the same tool through MCP. Existing Mermaid blocks still render.
 
 Hover over a node to highlight its connections. Drag the background to pan, use **−** and **+** to zoom, or click the percentage to fit the graph to the available width.
 
@@ -123,6 +125,40 @@ For file metrics, ask for a bar chart. Use `"kind": "bar"`, supply a nonnegative
 ```
 ````
 
+Ask “Show the thresholds in a table and link each rule to its implementation.” A table accepts one to six columns. The first column uses the node label. Supply a string in `cells` for each remaining column.
+
+````markdown
+```zed-graph
+{
+  "kind": "table",
+  "title": "Delivery rules",
+  "columns": ["Cart total", "Delivery"],
+  "nodes": [
+    {"id":"low","label":"Below $50","cells":["Standard"],"file":"delivery.go"},
+    {"id":"high","label":"$50 or more","cells":["Free"],"file":"delivery.go"}
+  ]
+}
+```
+````
+
+For a line chart or scatter plot, set `kind` to `line` or `scatter`. Each node takes numeric `x` and `value` coordinates. Line charts connect points in the supplied order. You can give each axis a unit and attach a file and line to any point.
+
+````markdown
+```zed-graph
+{
+  "kind": "line",
+  "title": "Sample build times",
+  "x_unit": "run",
+  "unit": "seconds",
+  "nodes": [
+    {"id":"a","label":"Cold","x":1,"value":18},
+    {"id":"b","label":"Warm","x":2,"value":6},
+    {"id":"c","label":"Incremental","x":3,"value":4}
+  ]
+}
+```
+````
+
 Each graph accepts up to 64 KiB of JSON, 64 nodes and 128 edges. Incomplete or invalid graphs remain visible as source code.
 
 ### Interactive agent responses {#a2ui}
@@ -146,6 +182,20 @@ For example, ask the agent to reply with **only** this fenced block, then handle
 Agents can also send an ACP text resource with MIME type `application/a2ui+json`. Each block accepts a JSON object, array, or newline-separated messages. In later replies, use the same `surfaceId` with `updateComponents`, `updateDataModel`, or `deleteSurface`. For example, send `{"version":"1.0","updateDataModel":{"surfaceId":"review","path":"/tests","value":false}}` in a new `a2ui` fence. The latest message shows the live form. Restoring history replays agent messages and discards local edits.
 
 Zed supports a subset of the Basic catalog for 1.0 and v0.9.x (use `path` instead of `@path` for v0.9.x). Use `Card`, `Column`, `Row`, `Divider`, plain `Text`, bound `CheckBox` and `TextField`, and event `Button` with a `Text` child. Zed does not run functions, fetch media, or share the full model. Invalid or unsupported blocks show their source. Limits include 64 KiB and 64 messages per block, 128 blocks totaling 256 KiB per thread, and eight live surfaces with up to 128 components each.
+
+This fork also supports `Table` and `Chart` as Zed extensions to A2UI. A surface can include up to four graphs or tables. Use a [graph object](#code-graphs) as `data` or bind it to a model path. For example, this table can be refreshed by sending `updateDataModel` for `/files`.
+
+````markdown
+```a2ui
+{"version":"1.0","createSurface":{
+  "surfaceId":"changes",
+  "dataModel":{"files":{"kind":"table","columns":["File","Status"],"nodes":[
+    {"id":"fee","label":"delivery.go","cells":["Modified"],"file":"delivery.go"}
+  ]}},
+  "components":[{"id":"root","component":"Table","data":{"@path":"/files"}}]
+}}
+```
+````
 
 ### Context Menu {#context-menu}
 

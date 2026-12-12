@@ -13,6 +13,12 @@ External Agents run through their own process and provider relationship. Billing
 
 For Zed-hosted models and Zed-managed AI features, see [AI Privacy](./privacy-and-security.md) and [Feedback and Training Data](./ai-improvement.md).
 
+## Interactive graphs {#interactive-graphs}
+
+Ask the agent to map a code path or show measurements in a table or chart. Zed offers the read-only `render_code_graph` tool through the `zed-code-graph` MCP server. Zed uses MCP over ACP when the agent supports it. For local projects, agents that accept stdio servers can launch a lightweight mode of the Zed executable. A user-configured server with the same name takes precedence.
+
+Agents decide which tools to use and which results to show. If an adapter hides the tool output or cannot use MCP, ask for the [graph in a `zed-graph` block](./agent-panel.md#code-graphs). Click a linked node, row, bar or point to open its source, then use **Back** to return.
+
 ## Install from the ACP Registry {#registry}
 
 The ACP Registry is the primary way to install common External Agents in Zed.

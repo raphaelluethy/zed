@@ -14,11 +14,13 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ### Interactive code graphs
 
-Ask the agent to map the dependencies behind a feature. Choose **Insert Code Graph Prompt** from the Agent Panel’s **…** menu, review the prompt and send it. Hover over a step to highlight its connections.
+Ask “Map the dependencies behind this feature and link each step to its source.” The built-in Ask and Write profiles and compatible ACP agents share the `render_code_graph` tool. Hover over a step to highlight its connections.
 
-Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also ask for a bar chart and click a bar to inspect the file behind a measurement.
+Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also click linked table rows, bars and points on line or scatter plots. The [dynamic_ui crate](./crates/dynamic_ui) renders graphs and A2UI components natively in GPUI.
 
-[Watch the agent reply pipeline walkthrough with a scripted agent (30s, MP4)](./.github/assets/interactive-code-graphs.mp4?raw=1) · [Try the graph and bar chart examples](./docs/src/ai/agent-panel.md#interactive-code-graphs-code-graphs)
+[Watch the agent reply pipeline walkthrough with a scripted agent (28s, MP4)](./.github/assets/interactive-code-graphs.mp4?raw=1) · [Try the graph and table examples](./docs/src/ai/agent-panel.md#interactive-code-graphs-code-graphs)
+
+![An interactive map of the agent reply pipeline beside a linked table of source files](./.github/assets/agent-graphs-and-tables.png)
 
 ### Agent tabs and interactive forms
 
