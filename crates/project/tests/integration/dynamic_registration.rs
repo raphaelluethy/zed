@@ -2951,6 +2951,256 @@ async fn test_multiple_did_change_watched_files_registrations(cx: &mut gpui::Tes
 }
 
 #[gpui::test]
+async fn test_static_open_close_and_preexisting_buffers(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/the-root"), json!({"a.rs": "fn main() {}"}))
+        .await;
+    let project = Project::test(fs, [path!("/the-root").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = Vec::new();
+    let options = |enabled| {
+        Some(lsp::TextDocumentSyncCapability::Options(
+            lsp::TextDocumentSyncOptions {
+                open_close: Some(enabled),
+                ..Default::default()
+            },
+        ))
+    };
+    for (name, text_document_sync, initially_open) in [
+        ("enabled", options(true), true),
+        ("disabled", options(false), false),
+        ("unspecified", None, true),
+        (
+            "none",
+            Some(lsp::TextDocumentSyncCapability::Kind(
+                lsp::TextDocumentSyncKind::NONE,
+            )),
+            false,
+        ),
+    ] {
+        let notifications = Arc::new(Mutex::new(Vec::new()));
+        let receiver = languages.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                name,
+                capabilities: lsp::ServerCapabilities {
+                    text_document_sync: text_document_sync.clone(),
+                    ..Default::default()
+                },
+                initializer: Some(Box::new({
+                    let notifications = notifications.clone();
+                    move |server| {
+                        server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+                            let notifications = notifications.clone();
+                            move |params, _| {
+                                notifications
+                                    .lock()
+                                    .push(("open", params.text_document.uri))
+                            }
+                        });
+                        server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+                            let notifications = notifications.clone();
+                            move |params, _| {
+                                notifications
+                                    .lock()
+                                    .push(("close", params.text_document.uri))
+                            }
+                        });
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+        servers.push((receiver, notifications, text_document_sync, initially_open));
+    }
+    let (buffer, handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open before initialization");
+    let uri = Uri::from_file_path(path!("/the-root/a.rs")).expect("file URI");
+    let mut running = Vec::new();
+    for (mut receiver, notifications, text_document_sync, initially_open) in servers {
+        let server = receiver.next().await.expect("running server");
+        cx.run_until_parked();
+        let associated = project.read_with(cx, |project, cx| {
+            project
+                .lsp_store()
+                .read(cx)
+                .relevant_server_ids_for_capability_check(&buffer, cx)
+        });
+        assert!(associated.contains(&server.server.server_id()));
+        if initially_open {
+            assert_eq!(*notifications.lock(), vec![("open", uri.clone())]);
+        } else {
+            assert!(notifications.lock().is_empty());
+        }
+        for method in ["textDocument/didOpen", "textDocument/didClose"] {
+            register_capability(
+                &server,
+                method,
+                "rust",
+                Some(json!({
+                    "documentSelector": [{"language": "rust", "scheme": "file"}]
+                })),
+            )
+            .await;
+        }
+        assert_eq!(
+            server_capabilities(&project, server.server.server_id(), cx).text_document_sync,
+            text_document_sync
+        );
+        running.push((server, notifications));
+    }
+    cx.update(|_| drop(handle));
+    cx.run_until_parked();
+    for (_, notifications) in running {
+        assert_eq!(
+            *notifications.lock(),
+            vec![("open", uri.clone()), ("close", uri.clone())]
+        );
+    }
+}
+
+#[gpui::test]
+async fn test_independent_open_close_selectors_and_late_registration(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let (project, mut server) = setup_dynamic_registration_test(
+        cx,
+        lsp::ServerCapabilities {
+            text_document_sync: Some(lsp::TextDocumentSyncCapability::Options(
+                lsp::TextDocumentSyncOptions {
+                    open_close: Some(false),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let opens = Arc::new(Mutex::new(Vec::new()));
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    server.handle_notification::<lsp::notification::DidOpenTextDocument, _>({
+        let opens = opens.clone();
+        move |params, _| opens.lock().push(params.text_document)
+    });
+    server.handle_notification::<lsp::notification::DidCloseTextDocument, _>({
+        let closes = closes.clone();
+        move |params, _| closes.lock().push(params.text_document.uri)
+    });
+    let open = |path: &'static str, cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path, cx)
+        })
+    };
+    let (buffer, first) = open(path!("/the-root/a.rs"), cx)
+        .await
+        .expect("first handle");
+    let (_, second) = open(path!("/the-root/a.rs"), cx)
+        .await
+        .expect("second handle");
+    buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "changed")], None, cx));
+    let uri = Uri::from_file_path(path!("/the-root/a.rs")).expect("file URI");
+    let selector = |pattern: &str| {
+        Some(json!({
+            "documentSelector": [{"scheme": "file", "language": "rust", "pattern": pattern}]
+        }))
+    };
+    let did_open = "textDocument/didOpen";
+    let did_close = "textDocument/didClose";
+    register_capability(&server, did_close, "shared", selector("**/b.rs")).await;
+    register_capability(&server, did_open, "shared", selector("**/other.rs")).await;
+    let (_, other) = open(path!("/the-root/b.rs"), cx)
+        .await
+        .expect("close-only document");
+    cx.update(|_| drop(other));
+    cx.run_until_parked();
+    assert!(opens.lock().is_empty());
+    assert!(closes.lock().is_empty());
+
+    register_capability(&server, did_open, "shared", selector("**/a.rs")).await;
+    cx.run_until_parked();
+    assert_eq!(opens.lock().len(), 1);
+    register_capability(&server, did_open, "overlap", None).await;
+    unregister_capabilities(&server, did_open, &["overlap"]).await;
+    cx.update(|_| drop(first));
+    cx.run_until_parked();
+    assert_eq!(
+        *opens.lock(),
+        vec![lsp::TextDocumentItem::new(
+            uri.clone(),
+            "rust".into(),
+            0,
+            "changed".into()
+        )]
+    );
+    assert!(closes.lock().is_empty());
+
+    cx.update(|_| drop(second));
+    cx.run_until_parked();
+    assert!(closes.lock().is_empty());
+    register_capability(
+        &server,
+        "textDocument/didChange",
+        "changes",
+        Some(json!({"syncKind": 2})),
+    )
+    .await;
+    let (_, reopened) = open(path!("/the-root/a.rs"), cx)
+        .await
+        .expect("reopen document");
+    let resumed = server
+        .receive_notification::<lsp::notification::DidChangeTextDocument>()
+        .await;
+    assert_eq!(
+        resumed.text_document,
+        lsp::VersionedTextDocumentIdentifier::new(uri.clone(), 1)
+    );
+    assert_eq!(
+        resumed.content_changes,
+        vec![lsp::TextDocumentContentChangeEvent {
+            range: None,
+            range_length: None,
+            text: "changed".into(),
+        }]
+    );
+    register_capability(&server, did_close, "shared", selector("**/a.rs")).await;
+    unregister_capabilities(&server, did_open, &["shared"]).await;
+    cx.run_until_parked();
+    assert_eq!(opens.lock().len(), 1);
+    assert!(closes.lock().is_empty());
+    cx.update(|_| drop(reopened));
+    cx.run_until_parked();
+    assert_eq!(*closes.lock(), vec![uri.clone()]);
+
+    let (_, disabled) = open(path!("/the-root/a.rs"), cx)
+        .await
+        .expect("open after unregister");
+    cx.update(|_| drop(disabled));
+    cx.run_until_parked();
+    assert_eq!(opens.lock().len(), 1);
+    assert_eq!(*closes.lock(), vec![uri.clone()]);
+
+    register_capability(&server, did_open, "shared", selector("**/a.rs")).await;
+    unregister_capabilities(&server, did_close, &["shared"]).await;
+    let (_, open_only) = open(path!("/the-root/a.rs"), cx)
+        .await
+        .expect("open-only document");
+    cx.update(|_| drop(open_only));
+    cx.run_until_parked();
+    assert_eq!(opens.lock().len(), 2);
+    assert_eq!(*closes.lock(), vec![uri.clone()]);
+    register_capability(&server, did_close, "late", None).await;
+    cx.run_until_parked();
+    assert_eq!(*closes.lock(), vec![uri.clone(), uri]);
+}
+
+#[gpui::test]
 async fn test_did_change_registration_respects_document_selector(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let (project, mut fake_server) = setup_dynamic_registration_test(
@@ -3711,6 +3961,72 @@ async fn test_dynamic_navigation_registration(cx: &mut gpui::TestAppContext) {
         .await
         .into_response()
         .expect("refresh folding ranges");
+}
+
+#[gpui::test]
+async fn test_selection_range_and_moniker_registration_selectors(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open buffer");
+    server.set_request_handler::<lsp::request::SelectionRangeRequest, _, _>(|_, _| async {
+        Ok(Some(vec![lsp::SelectionRange::default()]))
+    });
+    server.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _| async {
+        Ok(Some(vec![lsp::Moniker {
+            scheme: "rust".into(),
+            identifier: "symbol".into(),
+            unique: lsp::UniquenessLevel::Project,
+            kind: None,
+        }]))
+    });
+    let selections = |cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.selection_ranges(&buffer, vec![0], cx)
+        })
+    };
+    let monikers = |cx: &mut gpui::TestAppContext| {
+        project.update(cx, |project, cx| project.monikers(&buffer, 0usize, cx))
+    };
+
+    let methods = ["textDocument/selectionRange", "textDocument/moniker"];
+    for method in methods {
+        for (id, pattern) in [("matching", "**/a.rs"), ("other", "**/b.rs")] {
+            register_capability(
+                &server,
+                method,
+                id,
+                Some(json!({"documentSelector": [{"language": "rust", "pattern": pattern}]})),
+            )
+            .await;
+        }
+    }
+    let ranges = selections(cx)
+        .expect("matching selection range provider")
+        .await
+        .expect("selection ranges");
+    assert_eq!(ranges.len(), 1);
+    assert_eq!(monikers(cx).await.expect("monikers").len(), 1);
+
+    for method in methods {
+        unregister_capabilities(&server, method, &["matching"]).await;
+    }
+    let capabilities = server_capabilities(&project, server.server.server_id(), cx);
+    assert!(capabilities.selection_range_provider.is_some());
+    assert!(capabilities.moniker_provider.is_some());
+    assert!(selections(cx).is_none());
+    assert!(monikers(cx).await.expect("monikers").is_empty());
+
+    for method in methods {
+        unregister_capabilities(&server, method, &["other"]).await;
+    }
+    let capabilities = server_capabilities(&project, server.server.server_id(), cx);
+    assert!(capabilities.selection_range_provider.is_none());
+    assert!(capabilities.moniker_provider.is_none());
 }
 
 #[gpui::test]

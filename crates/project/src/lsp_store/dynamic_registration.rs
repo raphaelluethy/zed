@@ -249,8 +249,8 @@ impl LspStore {
         }))
     }
 
-    /// `didChange` and `didSave` registrations both carry their options in
-    /// `textDocumentSync`, so they cannot share the per-field bookkeeping of
+    /// Document synchronization methods share `textDocumentSync`, so they
+    /// cannot use the per-field bookkeeping of
     /// [`Self::register_dynamic_text_document_capability`].
     fn register_dynamic_text_document_sync(
         &mut self,
@@ -286,7 +286,7 @@ impl LspStore {
                     },
                 },
             );
-        self.mirror_dynamic_text_document_sync(server, cx)
+        self.mirror_dynamic_text_document_sync(server, method, cx)
     }
 
     fn unregister_dynamic_text_document_sync(
@@ -311,17 +311,20 @@ impl LspStore {
             );
             return Ok(());
         }
-        self.mirror_dynamic_text_document_sync(server, cx)
+        self.mirror_dynamic_text_document_sync(server, &unregistration.method, cx)
     }
 
-    /// Mirrors the most recent `didChange` and `didSave` registrations (or the static
-    /// options, without any) into the server's merged capabilities, for consumers that
-    /// cannot evaluate document selectors.
     fn mirror_dynamic_text_document_sync(
         &mut self,
         server: &LanguageServer,
+        method: &str,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        // A single openClose flag cannot represent two independent sets of selectors.
+        if is_open_close_notification(method) {
+            self.notify_server_capabilities_updated(server, cx);
+            return Ok(());
+        }
         let server_id = server.server_id();
         let local = self.as_local().context("Expected LSP Store to be local")?;
         let mut initial_capabilities = local
@@ -885,6 +888,16 @@ impl LspStore {
                         &mut capabilities.linked_editing_range_provider
                     })?
                 }
+                "textDocument/selectionRange" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.selection_range_provider
+                    })?
+                }
+                "textDocument/moniker" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.moniker_provider
+                    })?
+                }
                 "textDocument/documentHighlight" => {
                     let document_selector =
                         parse_text_document_registration(reg.register_options.as_ref())?;
@@ -997,13 +1010,18 @@ impl LspStore {
                         )?;
                     }
                 }
-                "textDocument/willSave" | "textDocument/willSaveWaitUntil" => {
+                "textDocument/didOpen"
+                | "textDocument/didClose"
+                | "textDocument/willSave"
+                | "textDocument/willSaveWaitUntil" => {
                     let selector = parse_text_document_registration(reg.register_options.as_ref())?;
                     let mut options = lsp::TextDocumentSyncOptions::default();
-                    if reg.method == "textDocument/willSave" {
-                        options.will_save = Some(true);
-                    } else {
-                        options.will_save_wait_until = Some(true);
+                    match reg.method.as_str() {
+                        "textDocument/willSave" => options.will_save = Some(true),
+                        "textDocument/willSaveWaitUntil" => {
+                            options.will_save_wait_until = Some(true)
+                        }
+                        _ => options.open_close = Some(true),
                     }
                     self.register_dynamic_text_document_sync(
                         &server,
@@ -1232,6 +1250,7 @@ impl LspStore {
         // Keep valid siblings even when a batch is partially invalid, but report its failures
         // to the server rather than acknowledging the whole batch as successful.
         let mut registration_errors = Vec::new();
+        let mut refresh_documents = false;
         for registration in params.registrations {
             let method = registration.method.clone();
             let registration_id = registration.id.clone();
@@ -1239,7 +1258,12 @@ impl LspStore {
                 registration_errors.push(format!(
                     "server {server_id}, method {method}, registration {registration_id:?}: {error:#}"
                 ));
+            } else if is_open_close_notification(&method) {
+                refresh_documents = true;
             }
+        }
+        if refresh_documents {
+            self.refresh_document_sync(&server, cx)?;
         }
         if !registration_errors.is_empty() {
             anyhow::bail!(
@@ -1260,6 +1284,7 @@ impl LspStore {
         let server = self
             .language_server_for_id(server_id)
             .with_context(|| format!("no server {server_id} found"))?;
+        let mut refresh_documents = false;
         for unreg in params.unregisterations.iter() {
             match unreg.method.as_str() {
                 "workspace/textDocumentContent" => {
@@ -1449,6 +1474,22 @@ impl LspStore {
                         |capabilities| &mut capabilities.linked_editing_range_provider,
                     )?;
                 }
+                "textDocument/selectionRange" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.selection_range_provider,
+                    )?;
+                }
+                "textDocument/moniker" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.moniker_provider,
+                    )?;
+                }
                 "textDocument/documentHighlight" => {
                     if self
                         .unregister_dynamic_text_document_capability(
@@ -1514,11 +1555,14 @@ impl LspStore {
                         self.refresh_semantic_tokens(server_id, cx);
                     }
                 }
-                "textDocument/didChange"
+                "textDocument/didOpen"
+                | "textDocument/didClose"
+                | "textDocument/didChange"
                 | "textDocument/didSave"
                 | "textDocument/willSave"
                 | "textDocument/willSaveWaitUntil" => {
                     self.unregister_dynamic_text_document_sync(&server, unreg, cx)?;
+                    refresh_documents |= is_open_close_notification(&unreg.method);
                 }
                 "textDocument/inlineValue" => {
                     if self
@@ -1646,9 +1690,15 @@ impl LspStore {
                 _ => log::warn!("unhandled capability unregistration: {unreg:?}"),
             }
         }
-
+        if refresh_documents {
+            self.refresh_document_sync(&server, cx)?;
+        }
         Ok(())
     }
+}
+
+fn is_open_close_notification(method: &str) -> bool {
+    matches!(method, "textDocument/didOpen" | "textDocument/didClose")
 }
 
 fn parse_text_document_registration(
