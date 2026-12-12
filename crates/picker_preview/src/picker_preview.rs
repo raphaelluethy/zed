@@ -12,7 +12,6 @@ use project::{Project, ProjectPath, Symbol, Worktree};
 use rope::Point;
 use settings::Settings;
 use ui::{ActiveTheme, Color, div, prelude::*, v_flex};
-use util::ResultExt as _;
 
 use editor::{Editor, EditorSettings, RowHighlightOptions, display_map::HighlightKey};
 use multi_buffer::{
@@ -212,13 +211,24 @@ impl EditorPreview {
         });
 
         self.pending_update = cx.spawn_in(window, async move |this, cx| {
-            let Some(buffer) = open_task.await.log_err() else {
-                return;
-            };
+            let result = open_task.await;
             this.update_in(cx, |this, window, cx| {
+                let buffer = match result {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        let mut message = HighlightedTextBuilder::default();
+                        message.push_plain(error.root_cause().to_string());
+                        this.message = Some(message.build());
+                        cx.notify();
+                        return;
+                    }
+                };
+                let Some(range) = symbol.range() else {
+                    return;
+                };
                 let snapshot = buffer.read(cx).text_snapshot();
-                let start = snapshot.clip_point_utf16(symbol.range.start, Bias::Left);
-                let end = snapshot.clip_point_utf16(symbol.range.end, Bias::Left);
+                let start = snapshot.clip_point_utf16(range.start, Bias::Left);
+                let end = snapshot.clip_point_utf16(range.end, Bias::Left);
                 let highlight = MatchLocation {
                     anchor_range: snapshot.anchor_before(start)..snapshot.anchor_after(end),
                     range: snapshot.point_utf16_to_offset(start)

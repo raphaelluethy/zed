@@ -1,4 +1,5 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
+use crate::item::ItemHandle;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
 use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
@@ -85,6 +86,10 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn pane(&self) -> Option<Entity<Pane>> {
         None
     }
+    /// The item currently hosting this panel in the workspace center, if any.
+    fn workspace_item(&self) -> Option<Box<dyn ItemHandle>> {
+        None
+    }
     fn remote_id() -> Option<proto::PanelId> {
         None
     }
@@ -112,6 +117,7 @@ pub trait PanelHandle: Send + Sync {
     fn set_active(&self, active: bool, window: &mut Window, cx: &mut App);
     fn remote_id(&self) -> Option<proto::PanelId>;
     fn pane(&self, cx: &App) -> Option<Entity<Pane>>;
+    fn workspace_item(&self, cx: &App) -> Option<Box<dyn ItemHandle>>;
     fn default_size(&self, window: &Window, cx: &App) -> Pixels;
     fn min_size(&self, window: &Window, cx: &App) -> Option<Pixels>;
     fn initial_size_state(&self, window: &Window, cx: &App) -> PanelSizeState;
@@ -257,6 +263,10 @@ where
 
     fn enabled(&self, cx: &App) -> bool {
         self.read(cx).enabled(cx)
+    }
+
+    fn workspace_item(&self, cx: &App) -> Option<Box<dyn ItemHandle>> {
+        self.read(cx).workspace_item()
     }
 
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
@@ -539,10 +549,14 @@ impl Dock {
             .map(|entry| &entry.panel)
     }
 
+    pub(crate) fn panel_at_index(&self, index: usize) -> Option<&Arc<dyn PanelHandle>> {
+        self.panel_entries.get(index).map(|entry| &entry.panel)
+    }
+
     pub fn first_enabled_panel_idx(&mut self, cx: &mut Context<Self>) -> anyhow::Result<usize> {
         self.panel_entries
             .iter()
-            .position(|entry| entry.panel.enabled(cx))
+            .position(|entry| entry.panel.enabled(cx) && entry.panel.workspace_item(cx).is_none())
             .with_context(|| {
                 format!(
                     "Couldn't find any enabled panel for the {} dock.",
@@ -919,6 +933,22 @@ impl Dock {
         self.panel_entries.len()
     }
 
+    pub fn deactivate_panel(
+        &mut self,
+        panel: &dyn PanelHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_panel()
+            .is_some_and(|active| active.panel_id() == panel.panel_id())
+        {
+            self.set_open(false, window, cx);
+            self.active_panel_index = None;
+            cx.notify();
+        }
+    }
+
     pub fn activate_panel(&mut self, panel_ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if Some(panel_ix) != self.active_panel_index {
             self.restoration.discard_pending();
@@ -932,6 +962,13 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .panel_entries
+            .get(panel_ix)
+            .is_some_and(|entry| entry.panel.workspace_item(cx).is_some())
+        {
+            return;
+        }
         if Some(panel_ix) != self.active_panel_index {
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);

@@ -871,7 +871,10 @@ impl Item for Editor {
     }
 
     fn can_save_as(&self, cx: &App) -> bool {
-        self.buffer.read(cx).is_singleton()
+        self.buffer
+            .read(cx)
+            .as_singleton()
+            .is_some_and(|buffer| buffer.read(cx).virtual_document_name().is_none())
     }
 
     fn can_split(&self) -> bool {
@@ -982,6 +985,16 @@ impl Item for Editor {
                 .collect()
         };
 
+        let reason = if !options.autosave {
+            lsp::TextDocumentSaveReason::MANUAL
+        } else if matches!(
+            WorkspaceSettings::get_global(cx).autosave,
+            settings::AutosaveSetting::AfterDelay { .. }
+        ) {
+            lsp::TextDocumentSaveReason::AFTER_DELAY
+        } else {
+            lsp::TextDocumentSaveReason::FOCUS_OUT
+        };
         let format_trigger = if options.force_format {
             FormatTrigger::Manual
         } else {
@@ -1010,7 +1023,7 @@ impl Item for Editor {
             if !buffers_to_save.is_empty() {
                 project
                     .update(cx, |project, cx| {
-                        project.save_buffers(buffers_to_save.clone(), cx)
+                        project.save_buffers_with_reason(buffers_to_save, reason, cx)
                     })
                     .await?;
             }

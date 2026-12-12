@@ -2249,6 +2249,10 @@ impl MultiBuffer {
                 return file.file_name(cx).into();
             }
 
+            if let Some(name) = buffer.virtual_document_name() {
+                return name.into();
+            }
+
             if let Some(title) = self.buffer_content_title(buffer) {
                 return title;
             }

@@ -3967,7 +3967,12 @@ impl StreamingTextBuffer {
     /// The time in milliseconds to reveal the entire pending text.
     const REVEAL_TARGET: f32 = 200.0;
 
-    fn reveal(&mut self, entries: &[AgentThreadEntry], max_bytes: usize, cx: &mut App) -> bool {
+    fn reveal(
+        &mut self,
+        entries: &[AgentThreadEntry],
+        max_bytes: usize,
+        cx: &mut Context<AcpThread>,
+    ) -> bool {
         let Some(content) = self.target.content(entries) else {
             return false;
         };
@@ -3976,9 +3981,16 @@ impl StreamingTextBuffer {
             return false;
         };
         if !revealed.is_empty() {
-            self.target
-                .markdown
-                .update(cx, |markdown, cx| markdown.append(&revealed, cx));
+            let update_entry = self.target.markdown.update(cx, |markdown, cx| {
+                markdown.append(&revealed, cx);
+                // A complete A2UI fence changes the row from Markdown to a native
+                // surface. The source update preceded this reveal, even on flush.
+                self.cursor.pending_bytes == 0 && markdown.source().starts_with("```a2ui")
+            });
+            if update_entry {
+                cx.emit(AcpThreadEvent::EntryUpdated(self.target.entry_index));
+                cx.notify();
+            }
         }
         true
     }
@@ -4371,6 +4383,11 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[AgentThreadEntry] {
         &self.entries
+    }
+
+    pub fn pending_streaming_markdown(&self) -> Option<&Entity<Markdown>> {
+        let buffer = self.streaming_text_buffer.as_ref()?;
+        (buffer.cursor.pending_bytes > 0).then_some(&buffer.target.markdown)
     }
 
     pub fn notices(&self) -> &[(usize, acp_v2::Notice)] {
@@ -10120,6 +10137,38 @@ mod tests {
                 "Unknown content type is not supported."
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_only_streamed_a2ui_remeasures_on_final_reveal(cx: &mut TestAppContext) {
+        init_test(cx);
+        let thread = new_test_thread(cx).await;
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let updates = updates.clone();
+            cx.subscribe(&thread, move |_, event, _| {
+                if let AcpThreadEvent::EntryUpdated(index) = event {
+                    updates.borrow_mut().push(*index);
+                }
+            })
+        });
+        for (prefix, suffix, expected) in [("```json", "\n{}\n```", 0), ("```a", "2ui\n{}\n```", 1)]
+        {
+            thread.update(cx, |thread, cx| {
+                thread.push_user_content_block(None, "prompt".into(), cx);
+                thread.push_assistant_content_block(prefix.into(), false, cx);
+                thread.push_assistant_content_block(suffix.into(), false, cx);
+            });
+            cx.run_until_parked();
+            updates.borrow_mut().clear();
+            cx.executor().advance_clock(Duration::from_millis(16));
+            assert!(updates.borrow().is_empty());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(updates.borrow().len(), expected);
+            thread.update(cx, |thread, cx| thread.flush_streaming_text(cx));
+            assert_eq!(updates.borrow().len(), expected);
+        }
     }
 
     #[gpui::test]

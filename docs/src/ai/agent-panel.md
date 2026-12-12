@@ -10,6 +10,10 @@ It's the core of Zed's AI code editing experience — use it for code generation
 
 Open it with {#action agent::NewThread} from [the Command Palette](../command-palette.md) or click the ✨ icon in the status bar.
 
+To work alongside your files, choose **Open Agent Panel in Tab** from the panel's `…` menu or the **View** menu, or run {#action agent::OpenAgentPanelInTab}.
+The tab keeps your current thread and unsent prompt. You can drag it to another pane, and running the action again focuses the same tab.
+Closing the tab returns the Agent Panel to its dock. Any running turn continues.
+
 ## Getting Started {#getting-started}
 
 If you're using the Agent Panel for the first time, configure either a model for the [Zed Agent](./zed-agent.md) or an [External Agent](./external-agents.md).
@@ -68,6 +72,28 @@ By default, queued messages get sent once the agent finishes generating. If you 
 
 You can edit or remove (an individual or all) queued messages.
 You can also still interrupt the agent immediately if you want by either clicking on the stop button or by clicking the "Send Now" (double-enter) on a queued message.
+
+### Interactive agent responses {#a2ui}
+
+An agent can reply with a native [A2UI](https://a2ui.org/concepts/messages/) form. Checkboxes and short text fields update the form locally. A button puts a JSON `action` in the empty message editor for you to review and send. It includes the event's resolved context. Leave secrets out of forms.
+
+For example, ask the agent to reply with **only** this fenced block, then handle the action in your next message.
+
+````markdown
+```a2ui
+{"version":"1.0","createSurface":{"surfaceId":"review","dataModel":{"tests":true},"components":[
+  {"id":"root","component":"Column","children":["title","tests","submit"]},
+  {"id":"title","component":"Text","text":"Review options","variant":"h3"},
+  {"id":"tests","component":"CheckBox","label":"Include tests","value":{"@path":"/tests"}},
+  {"id":"submit","component":"Button","child":"label","action":{"event":{"name":"review","context":{"tests":{"@path":"/tests"}}}}},
+  {"id":"label","component":"Text","text":"Prepare review"}
+]}}
+```
+````
+
+Agents can also send an ACP text resource with MIME type `application/a2ui+json`. Each block accepts a JSON object, array, or newline-separated messages. In later replies, use the same `surfaceId` with `updateComponents`, `updateDataModel`, or `deleteSurface`. For example, send `{"version":"1.0","updateDataModel":{"surfaceId":"review","path":"/tests","value":false}}` in a new `a2ui` fence. The latest message shows the live form. Restoring history replays agent messages and discards local edits.
+
+Zed supports a subset of the Basic catalog for 1.0 and v0.9.x (use `path` instead of `@path` for v0.9.x). Use `Card`, `Column`, `Row`, `Divider`, plain `Text`, bound `CheckBox` and `TextField`, and event `Button` with a `Text` child. Zed does not run functions, fetch media, or share the full model. Invalid or unsupported blocks show their source. Limits include 64 KiB and 64 messages per block, 128 blocks totaling 256 KiB per thread, and eight live surfaces with up to 128 components each.
 
 ### Context Menu {#context-menu}
 

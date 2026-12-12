@@ -57,6 +57,24 @@ message GetTypeDefinitionResponse {
   repeated LocationLink links = 1;
 }
 
+message GetTypeHierarchy {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  Anchor position = 3;
+  repeated VectorClockEntry version = 4;
+  Direction direction = 5;
+
+  enum Direction {
+    Supertypes = 0;
+    Subtypes = 1;
+  }
+}
+
+message GetTypeHierarchyResponse {
+  bool supported = 1;
+  repeated LocationLink links = 2;
+}
+
 message GetEditPredictionTypeDefinition {
   uint64 project_id = 1;
   uint64 buffer_id = 2;
@@ -115,6 +133,38 @@ message DocumentHighlight {
     Text = 0;
     Read = 1;
     Write = 2;
+  }
+}
+
+message GetMonikers {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  Anchor position = 3;
+  repeated VectorClockEntry version = 4;
+}
+
+message GetMonikersResponse {
+  repeated Moniker monikers = 1;
+}
+
+message Moniker {
+  string scheme = 1;
+  string identifier = 2;
+  UniquenessLevel unique = 3;
+  optional Kind kind = 4;
+
+  enum UniquenessLevel {
+    Document = 0;
+    Project = 1;
+    Group = 2;
+    Scheme = 3;
+    Global = 4;
+  }
+
+  enum Kind {
+    Import = 0;
+    Export = 1;
+    Local = 2;
   }
 }
 
@@ -197,6 +247,12 @@ message Symbol {
   bytes signature = 9;
   uint64 language_server_id = 10;
   optional string container_name = 11;
+  WorkspaceSymbolResolveData resolve_data = 12;
+}
+
+message WorkspaceSymbolResolveData {
+  bytes symbol = 1;
+  bytes signature = 2;
 }
 
 message GetDocumentSymbols {
@@ -405,6 +461,8 @@ message GetCodeActions {
   Anchor start = 3;
   Anchor end = 4;
   repeated VectorClockEntry version = 5;
+  bool automatic = 6;
+  repeated string kinds = 7;
 }
 
 message GetCodeActionsResponse {
@@ -509,6 +567,7 @@ message PrepareRenameResponse {
   repeated VectorClockEntry version = 4;
   bool only_unprepared_rename_supported = 5;
   optional uint64 language_server_id = 6;
+  optional string placeholder = 7;
 }
 
 message PerformRename {
@@ -530,6 +589,21 @@ message OnTypeFormatting {
 
 message OnTypeFormattingResponse {
   Transaction transaction = 1;
+}
+
+message GetSelectionRanges {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  repeated uint64 offsets = 3;
+  repeated VectorClockEntry version = 4;
+}
+
+message GetSelectionRangesResponse {
+  message Chain {
+    repeated Range ranges = 1;
+  }
+  repeated Chain chains = 1;
+  repeated VectorClockEntry version = 2;
 }
 
 message LinkedEditingRange {
@@ -912,6 +986,8 @@ message OpenBufferForSymbol {
 
 message OpenBufferForSymbolResponse {
   uint64 buffer_id = 1;
+  PointUtf16 start = 2;
+  PointUtf16 end = 3;
 }
 
 message BufferFormatRanges {

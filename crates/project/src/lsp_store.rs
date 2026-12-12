@@ -18,12 +18,19 @@ mod dynamic_registration;
 pub mod emmet_ext;
 mod folding_ranges;
 mod inlay_hints;
+pub mod inline_completion;
+mod inline_values;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
+pub mod notebook;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
+mod virtual_documents;
 pub mod vue_language_server_ext;
+mod workspace_symbols;
+
+pub(crate) use workspace_symbols::SymbolRange;
 
 use self::code_lens::CodeLensData;
 use self::document_colors::DocumentColorData;
@@ -172,6 +179,7 @@ pub use worktree::{
     Entry, EntryKind, FS_WATCH_LATENCY, File, LocalWorktree, PathChange, ProjectEntryId,
     UpdatedEntriesSet, UpdatedGitRepositoriesSet, Worktree, WorktreeId, WorktreeSettings,
 };
+use worktree::{FileOperation, FileOperationTask};
 
 const SERVER_LAUNCHING_BEFORE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SERVER_PROGRESS_THROTTLE_TIMEOUT: Duration = Duration::from_millis(100);
@@ -356,13 +364,13 @@ pub struct LocalLspStore {
     languages: Arc<LanguageRegistry>,
     language_server_ids: HashMap<LanguageServerSeed, UnifiedLanguageServer>,
     yarn: Entity<YarnPathStore>,
+    virtual_documents: HashMap<(LanguageServerId, Uri), virtual_documents::VirtualDocument>,
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
     language_server_watched_paths: HashMap<LanguageServerId, LanguageServerWatchedPaths>,
     watched_manifest_filenames: HashSet<ManifestName>,
-    language_server_paths_watched_for_rename:
-        HashMap<LanguageServerId, RenamePathsWatchedForServer>,
+    file_operation_filters: HashMap<LanguageServerId, FileOperationFilters>,
     language_server_dynamic_registrations: HashMap<LanguageServerId, DynamicRegistrations>,
     initial_server_capabilities: HashMap<LanguageServerId, lsp::ServerCapabilities>,
     supplementary_language_servers:
@@ -384,7 +392,9 @@ pub struct LocalLspStore {
     _binary_status_task: Task<()>,
     lsp_tree: LanguageServerTree,
     registered_buffers: HashMap<BufferId, usize>,
+    // Server associations also drive request routing, independently of didOpen/didClose.
     buffers_opened_in_servers: HashMap<BufferId, HashSet<LanguageServerId>>,
+    opened_documents: HashMap<LanguageServerId, HashMap<Uri, OpenedDocument>>,
     buffer_pull_diagnostics_result_ids: HashMap<
         LanguageServerId,
         HashMap<Option<SharedString>, HashMap<PathBuf, Option<SharedString>>>,
@@ -401,6 +411,21 @@ pub struct LocalLspStore {
     buffers_to_refresh_hash_set: HashSet<BufferId>,
     buffers_to_refresh_queue: VecDeque<BufferId>,
     _background_diagnostics_worker: Shared<Task<()>>,
+}
+
+fn workspace_configuration_section<'a>(
+    config: &'a Value,
+    section: Option<&str>,
+) -> Option<&'a Value> {
+    let Some(section) = section.filter(|section| !section.is_empty()) else {
+        return Some(config);
+    };
+    // Some adapters use literal dotted keys, while others return nested settings.
+    config.get(section).or_else(|| {
+        section
+            .split('.')
+            .try_fold(config, |value, key| value.get(key))
+    })
 }
 
 fn workspace_folder_uri(worktree: &Worktree, path: &RelPath) -> Option<Uri> {
@@ -634,6 +659,7 @@ impl LocalLspStore {
             let adapter = adapter.clone();
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
+            let is_remote_project = self.environment.read(cx).is_remote_project();
             let pull_diagnostics = ProjectSettings::get_global(cx)
                 .diagnostics
                 .lsp_pull_diagnostics
@@ -647,8 +673,11 @@ impl LocalLspStore {
                 .semantic_tokens
                 .use_tree_sitter();
             cx.spawn(async move |cx| {
+                // A server can register as soon as it receives initialized, before its
+                // static notebook selectors have been installed on the foreground thread.
+                let (ready, server_ready) = oneshot::channel();
                 let result = async {
-                    let language_server = pending_server.await?;
+                    let mut language_server = pending_server.await?;
 
                     let workspace_config = Self::workspace_configuration_for_adapter(
                         adapter.adapter.clone(),
@@ -674,7 +703,10 @@ impl LocalLspStore {
                         _ => {}
                     }
 
-                    let initialization_params = cx.update(|cx| {
+                    let mut initialization_params = cx.update(|cx| {
+                        if !is_remote_project && cx.has_global::<NotebookEditorRegistered>() {
+                            language_server.enable_notebook_sync();
+                        }
                         let mut params = language_server.default_initialize_params(
                             pull_diagnostics,
                             augments_syntax_tokens,
@@ -683,10 +715,23 @@ impl LocalLspStore {
                         params.initialization_options = initialization_options;
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
+                    // Inline requests and inline value refresh have no project RPC.
+                    if is_remote_project {
+                        if let Some(document) =
+                            &mut initialization_params.capabilities.text_document
+                        {
+                            document.inline_value = None;
+                            document.inline_completion = None;
+                        }
+                        if let Some(workspace) = &mut initialization_params.capabilities.workspace {
+                            workspace.inline_value = None;
+                        }
+                    }
 
                     Self::setup_lsp_messages(
                         lsp_store.clone(),
                         &language_server,
+                        server_ready.shared(),
                         delegate.clone(),
                         adapter.clone(),
                     );
@@ -740,6 +785,9 @@ impl LocalLspStore {
                                 );
                             })
                             .ok();
+                        if ready.send(()).is_err() {
+                            log::debug!("Server {server_id} dropped its registration handlers during initialization");
+                        }
                         stderr_capture.lock().take();
                         Some(server)
                     }
@@ -964,6 +1012,7 @@ impl LocalLspStore {
     fn setup_lsp_messages(
         lsp_store: WeakEntity<LspStore>,
         language_server: &LanguageServer,
+        server_ready: Shared<oneshot::Receiver<()>>,
         delegate: Arc<dyn LspAdapterDelegate>,
         adapter: Arc<CachedLspAdapter>,
     ) {
@@ -1048,19 +1097,17 @@ impl LocalLspStore {
                         Ok(params
                             .items
                             .into_iter()
-                            .filter_map(|item| {
-                                let workspace_config =
-                                    scope_uri_to_workspace_config.get(&item.scope_uri)?;
-                                if let Some(section) = &item.section {
-                                    Some(
-                                        workspace_config
-                                            .get(section)
-                                            .cloned()
-                                            .unwrap_or(serde_json::Value::Null),
-                                    )
-                                } else {
-                                    Some(workspace_config.clone())
-                                }
+                            .map(|item| {
+                                scope_uri_to_workspace_config
+                                    .get(&item.scope_uri)
+                                    .and_then(|config| {
+                                        workspace_configuration_section(
+                                            config,
+                                            item.section.as_deref(),
+                                        )
+                                    })
+                                    .cloned()
+                                    .unwrap_or(Value::Null)
                             })
                             .collect())
                     }
@@ -1118,10 +1165,19 @@ impl LocalLspStore {
         language_server
             .on_request::<lsp::request::RegisterCapability, _, _>({
                 let lsp_store = lsp_store.clone();
+                let server_ready = server_ready.clone();
                 move |params, cx| {
                     let lsp_store = lsp_store.clone();
                     let mut cx = cx.clone();
+                    let server_ready = server_ready.clone();
                     async move {
+                        if params
+                            .registrations
+                            .iter()
+                            .any(|registration| registration.method == notebook::SYNC_METHOD)
+                        {
+                            server_ready.await?;
+                        }
                         lsp_store.update(&mut cx, |lsp_store, cx| {
                             if lsp_store.as_local().is_some() {
                                 lsp_store
@@ -1142,7 +1198,15 @@ impl LocalLspStore {
                 move |params, cx| {
                     let lsp_store = lsp_store.clone();
                     let mut cx = cx.clone();
+                    let server_ready = server_ready.clone();
                     async move {
+                        if params
+                            .unregisterations
+                            .iter()
+                            .any(|registration| registration.method == notebook::SYNC_METHOD)
+                        {
+                            server_ready.await?;
+                        }
                         lsp_store
                             .update(&mut cx, |lsp_store, cx| {
                                 if lsp_store.as_local().is_some() {
@@ -1185,6 +1249,18 @@ impl LocalLspStore {
             .detach();
 
         language_server
+            .on_request::<lsp::request::InlineValueRefreshRequest, _, _>({
+                let lsp_store = lsp_store.clone();
+                move |(), cx| {
+                    let result = lsp_store.update(cx, |_, cx| {
+                        cx.emit(LspStoreEvent::RefreshInlineValues);
+                    });
+                    async move { result }
+                }
+            })
+            .detach();
+
+        language_server
             .on_request::<lsp::request::InlayHintRefreshRequest, _, _>({
                 let lsp_store = lsp_store.clone();
                 move |(), cx| {
@@ -1196,6 +1272,18 @@ impl LocalLspStore {
                         })?;
                         Ok(())
                     }
+                }
+            })
+            .detach();
+
+        language_server
+            .on_request::<lsp::FoldingRangeRefresh, _, _>({
+                let lsp_store = lsp_store.clone();
+                move |(), cx| {
+                    let result = lsp_store.update(cx, |store, cx| {
+                        store.refresh_folding_ranges(Some(server_id), cx);
+                    });
+                    async move { result }
                 }
             })
             .detach();
@@ -1224,6 +1312,19 @@ impl LocalLspStore {
                         })?;
                         Ok(())
                     }
+                }
+            })
+            .detach();
+
+        language_server
+            .on_request::<lsp::TextDocumentContentRefresh, _, _>({
+                let lsp_store = lsp_store.clone();
+                move |params, cx| {
+                    // A server may defer processing requests until we acknowledge the refresh.
+                    let result = lsp_store.update(cx, |store, cx| {
+                        store.refresh_virtual_document(server_id, params.uri, cx);
+                    });
+                    async move { result }
                 }
             })
             .detach();
@@ -1591,6 +1692,7 @@ impl LocalLspStore {
                     &lsp_store,
                     language_server.server_id(),
                     vec![kind.clone()],
+                    lsp::CodeActionTriggerKind::INVOKED,
                     buffer,
                     cx,
                 )
@@ -2207,6 +2309,10 @@ impl LocalLspStore {
                         &lsp_store,
                         language_server.server_id(),
                         vec![code_action_kind.clone()],
+                        match trigger {
+                            FormatTrigger::Save => lsp::CodeActionTriggerKind::AUTOMATIC,
+                            FormatTrigger::Manual => lsp::CodeActionTriggerKind::INVOKED,
+                        },
                         &buffer.handle,
                         cx,
                     )
@@ -2287,6 +2393,9 @@ impl LocalLspStore {
                         continue;
                     }
 
+                    if action.lsp_action.is_disabled() {
+                        continue;
+                    }
                     if let Some(edit) = action.lsp_action.edit().cloned() {
                         // NOTE: code below duplicated from `Self::deserialize_workspace_edit`
                         // but filters out and logs warnings for code actions that require unreasonably
@@ -2301,15 +2410,6 @@ impl LocalLspStore {
                         //   as the remote history through the ProjectTransaction
                         // - actions with snippet edits, as these simply don't make sense in the context of a format request
                         // Supporting these actions is not impossible, but not supported as of yet.
-                        if edit.changes.is_none() && edit.document_changes.is_none() {
-                            zlog::trace!(
-                                logger =>
-                                "No changes for code action. Skipping {}",
-                                describe_code_action(&action),
-                            );
-                            continue;
-                        }
-
                         let mut operations = Vec::new();
                         if let Some(document_changes) = edit.document_changes {
                             match document_changes {
@@ -2332,14 +2432,6 @@ impl LocalLspStore {
 
                         let mut edits = Vec::with_capacity(operations.len());
 
-                        if operations.is_empty() {
-                            zlog::trace!(
-                                logger =>
-                                "No changes for code action. Skipping {}",
-                                describe_code_action(&action),
-                            );
-                            continue;
-                        }
                         for operation in operations {
                             let op = match operation {
                                 lsp::DocumentChangeOperation::Edit(op) => op,
@@ -2418,20 +2510,17 @@ impl LocalLspStore {
                             edits.extend(resolved_edits);
                         }
 
-                        if edits.is_empty() {
-                            zlog::warn!(logger => "No edits resolved from LSP");
-                            continue;
+                        if !edits.is_empty() {
+                            extend_formatting_transaction(
+                                buffer,
+                                formatting_transaction_id,
+                                cx,
+                                |buffer, cx| {
+                                    zlog::trace!("Applying {} edits", edits.len());
+                                    buffer.edit(edits, None, cx);
+                                },
+                            )?;
                         }
-
-                        extend_formatting_transaction(
-                            buffer,
-                            formatting_transaction_id,
-                            cx,
-                            |buffer, cx| {
-                                zlog::trace!("Applying {} edits", edits.len());
-                                buffer.edit(edits, None, cx);
-                            },
-                        )?;
                     }
 
                     let Some(command) = action.lsp_action.command() else {
@@ -2573,24 +2662,23 @@ impl LocalLspStore {
         settings: &LanguageSettings,
         cx: &mut AsyncApp,
     ) -> Result<Option<Vec<(Range<Anchor>, Arc<str>)>>> {
-        let range_formatting_supported = this.read_with(cx, |this, cx| {
-            this.as_local().is_some_and(|local| {
-                buffer_supports_lsp_range_formatting(
-                    local,
-                    buffer_handle.read(cx),
-                    adapter,
-                    language_server,
-                    cx,
-                )
-            })
+        let method = this.read_with(cx, |this, cx| {
+            range_formatting_method_for_buffer(
+                this.as_local()?,
+                buffer_handle.read(cx),
+                adapter,
+                language_server,
+                ranges.len(),
+                cx,
+            )
         })?;
-        if !range_formatting_supported {
+        let Some(method) = method else {
             log::debug!(
                 "Skipping range formatting: language server {} does not support range formatting",
                 language_server.name()
             );
             return Ok(None);
-        }
+        };
 
         let uri = file_path_to_lsp_url(abs_path)?;
         let text_document = lsp::TextDocumentIdentifier::new(uri);
@@ -2616,79 +2704,96 @@ impl LocalLspStore {
                 anyhow::Ok(())
             })??;
 
-            let mut edits = None::<Vec<lsp::TextEdit>>;
-            for range in lsp_ranges {
-                if edits.as_ref().is_some_and(|edits| {
-                    edits
-                        .iter()
-                        .any(|kept| kept.range.start <= range.start && range.end <= kept.range.end)
-                }) {
-                    log::debug!(
-                        "language server {}: skipping range formatting request for {range:?}: an earlier response already covers it",
-                        language_server.name()
-                    );
-                    continue;
-                }
-                if let Some(range_edits) = language_server
-                    .request::<lsp::request::RangeFormatting>(
-                        lsp::DocumentRangeFormattingParams {
-                            text_document: text_document.clone(),
-                            range,
+            if lsp_ranges.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            if matches!(method, RangeFormattingMethod::Ranges) {
+                language_server
+                    .request::<lsp::RangesFormatting>(
+                        lsp::DocumentRangesFormattingParams {
+                            text_document,
+                            ranges: lsp_ranges,
                             options: lsp_command::lsp_formatting_options(settings),
-                            work_done_progress_params: Default::default(),
                         },
                         request_timeout,
                     )
                     .await
                     .into_response()?
-                {
-                    let kept_edits = edits.get_or_insert_with(Vec::new);
-                    let mut new_edits = Vec::new();
-                    let mut overlaps_earlier_response = false;
-                    for edit in range_edits {
-                        let is_duplicate = kept_edits
-                            .iter()
-                            .any(|kept| kept.range == edit.range && kept.new_text == edit.new_text);
-                        if is_duplicate {
-                            continue;
-                        }
-                        if kept_edits
-                            .iter()
-                            .any(|kept| lsp_ranges_conflict(&edit.range, &kept.range))
-                        {
-                            overlaps_earlier_response = true;
-                            break;
-                        }
-                        new_edits.push(edit);
-                    }
-                    if overlaps_earlier_response {
+            } else {
+                let mut edits = None::<Vec<lsp::TextEdit>>;
+                for range in lsp_ranges {
+                    if edits.as_ref().is_some_and(|edits| {
+                        edits.iter().any(|kept| {
+                            kept.range.start <= range.start && range.end <= kept.range.end
+                        })
+                    }) {
                         log::debug!(
-                            "language server {} returned range formatting edits for {range:?} that overlap an earlier response and differ; dropping the whole response",
+                            "language server {}: skipping range formatting request for {range:?}: an earlier response already covers it",
                             language_server.name()
                         );
                         continue;
                     }
-                    let response_start = kept_edits.len();
-                    let mut dropped_within_response = 0_usize;
-                    for edit in new_edits {
-                        if kept_edits[response_start..]
-                            .iter()
-                            .any(|kept| lsp_ranges_overlap(&edit.range, &kept.range))
-                        {
-                            dropped_within_response += 1;
+                    if let Some(range_edits) = language_server
+                        .request::<lsp::request::RangeFormatting>(
+                            lsp::DocumentRangeFormattingParams {
+                                text_document: text_document.clone(),
+                                range,
+                                options: lsp_command::lsp_formatting_options(settings),
+                                work_done_progress_params: Default::default(),
+                            },
+                            request_timeout,
+                        )
+                        .await
+                        .into_response()?
+                    {
+                        let kept_edits = edits.get_or_insert_with(Vec::new);
+                        let mut new_edits = Vec::new();
+                        let mut overlaps_earlier_response = false;
+                        for edit in range_edits {
+                            let is_duplicate = kept_edits.iter().any(|kept| {
+                                kept.range == edit.range && kept.new_text == edit.new_text
+                            });
+                            if is_duplicate {
+                                continue;
+                            }
+                            if kept_edits
+                                .iter()
+                                .any(|kept| lsp_ranges_conflict(&edit.range, &kept.range))
+                            {
+                                overlaps_earlier_response = true;
+                                break;
+                            }
+                            new_edits.push(edit);
+                        }
+                        if overlaps_earlier_response {
+                            log::debug!(
+                                "language server {} returned range formatting edits for {range:?} that overlap an earlier response and differ; dropping the whole response",
+                                language_server.name()
+                            );
                             continue;
                         }
-                        kept_edits.push(edit);
-                    }
-                    if dropped_within_response > 0 {
-                        log::debug!(
-                            "language server {} returned overlapping edits within one range formatting response for {range:?}; dropped {dropped_within_response} later edit(s)",
-                            language_server.name()
-                        );
+                        let response_start = kept_edits.len();
+                        let mut dropped_within_response = 0_usize;
+                        for edit in new_edits {
+                            if kept_edits[response_start..]
+                                .iter()
+                                .any(|kept| lsp_ranges_overlap(&edit.range, &kept.range))
+                            {
+                                dropped_within_response += 1;
+                                continue;
+                            }
+                            kept_edits.push(edit);
+                        }
+                        if dropped_within_response > 0 {
+                            log::debug!(
+                                "language server {} returned overlapping edits within one range formatting response for {range:?}; dropped {dropped_within_response} later edit(s)",
+                                language_server.name()
+                            );
+                        }
                     }
                 }
+                edits
             }
-            edits
         };
 
         if let Some(lsp_edits) = lsp_edits {
@@ -2720,26 +2825,32 @@ impl LocalLspStore {
         let logger = zlog::scoped!("lsp_format");
         zlog::debug!(logger => "Formatting via LSP");
 
+        let formatting_supported = this.read_with(cx, |this, cx| {
+            this.as_local().is_some_and(|local| {
+                buffer_supports_lsp_formatting(local, buffer.read(cx), adapter, language_server, cx)
+            })
+        })?;
+        if !formatting_supported {
+            let _timer = zlog::time!(logger => "format-range");
+            let range = buffer.read_with(cx, |buffer, _| {
+                buffer.anchor_before(0)..buffer.anchor_after(buffer.len())
+            });
+            return Ok(Self::format_ranges_via_lsp(
+                this,
+                buffer,
+                &[range],
+                abs_path,
+                adapter,
+                language_server,
+                settings,
+                cx,
+            )
+            .await?
+            .unwrap_or_default());
+        }
+
         let uri = file_path_to_lsp_url(abs_path)?;
         let text_document = lsp::TextDocumentIdentifier::new(uri);
-
-        let (formatting_supported, range_formatting_supported) =
-            this.read_with(cx, |this, cx| match this.as_local() {
-                Some(local) => {
-                    let buffer = buffer.read(cx);
-                    (
-                        buffer_supports_lsp_formatting(local, buffer, adapter, language_server, cx),
-                        buffer_supports_lsp_range_formatting(
-                            local,
-                            buffer,
-                            adapter,
-                            language_server,
-                            cx,
-                        ),
-                    )
-                }
-                None => (false, false),
-            })?;
 
         let request_timeout = cx.update(|app| {
             ProjectSettings::get_global(app)
@@ -2747,7 +2858,7 @@ impl LocalLspStore {
                 .get_request_timeout()
         });
 
-        let lsp_edits = if formatting_supported {
+        let lsp_edits = {
             let _timer = zlog::time!(logger => "format-full");
             let response = language_server
                 .request::<lsp::request::Formatting>(
@@ -2795,24 +2906,6 @@ impl LocalLspStore {
             } else {
                 Some(edits).filter(|edits| !edits.is_empty())
             }
-        } else if range_formatting_supported {
-            let _timer = zlog::time!(logger => "format-range");
-            let buffer_start = lsp::Position::new(0, 0);
-            let buffer_end = buffer.read_with(cx, |b, _| point_to_lsp(b.max_point_utf16()));
-            language_server
-                .request::<lsp::request::RangeFormatting>(
-                    lsp::DocumentRangeFormattingParams {
-                        text_document: text_document.clone(),
-                        range: lsp::Range::new(buffer_start, buffer_end),
-                        options: lsp_command::lsp_formatting_options(settings),
-                        work_done_progress_params: Default::default(),
-                    },
-                    request_timeout,
-                )
-                .await
-                .into_response()?
-        } else {
-            None
         };
 
         if let Some(lsp_edits) = lsp_edits {
@@ -2919,10 +3012,15 @@ impl LocalLspStore {
     ) -> anyhow::Result<()> {
         match &mut action.lsp_action {
             LspAction::Action(lsp_action) => {
+                let needs_resolution = match (&lsp_action.edit, &lsp_action.command) {
+                    (None, None) => true,
+                    (Some(_), Some(_)) => false,
+                    _ => lsp_action.data.is_some(),
+                };
                 if !action.resolved
                     && can_resolve
-                    && lsp_action.data.is_some()
-                    && (lsp_action.command.is_none() || lsp_action.edit.is_none())
+                    && lsp_action.disabled.is_none()
+                    && needs_resolution
                 {
                     **lsp_action = lang_server
                         .request::<lsp::request::CodeActionResolveRequest>(
@@ -3195,56 +3293,16 @@ impl LocalLspStore {
             .then_some((longest_line_length, maximum_line_length))
     }
 
-    fn register_buffer_with_language_servers(
+    fn start_servers_for_language(
         &mut self,
-        buffer_handle: &Entity<Buffer>,
+        worktree: Entity<Worktree>,
+        path: Arc<RelPath>,
+        language: &Language,
         only_register_servers: HashSet<LanguageServerSelector>,
         start_mode: LanguageServerStartMode,
         cx: &mut Context<LspStore>,
-    ) {
-        let buffer = buffer_handle.read(cx);
-        let buffer_id = buffer.remote_id();
-
-        let Some(file) = File::from_dyn(buffer.file()) else {
-            return;
-        };
-        if !file.is_local() {
-            return;
-        }
-
-        let abs_path = file.abs_path(cx);
-        if let Some((longest_line_length, maximum_line_length)) =
-            Self::language_server_line_length_limit_exceeded(buffer, cx)
-        {
-            log::debug!(
-                "not registering {} with language servers because its longest line has {} characters, exceeding the configured limit of {}",
-                abs_path.display(),
-                longest_line_length,
-                maximum_line_length,
-            );
-            return;
-        }
-        let Some(uri) = file_path_to_lsp_url(&abs_path).log_err() else {
-            return;
-        };
-        let initial_snapshot = buffer.text_snapshot();
-        let worktree_id = file.worktree_id(cx);
-
-        let Some(language) = buffer.language().cloned() else {
-            return;
-        };
-        let path: Arc<RelPath> = file
-            .path()
-            .parent()
-            .map(Arc::from)
-            .unwrap_or_else(|| file.path().clone());
-        let Some(worktree) = self
-            .worktree_store
-            .read(cx)
-            .worktree_for_id(worktree_id, cx)
-        else {
-            return;
-        };
+    ) -> Vec<(Arc<LanguageServer>, Arc<CachedLspAdapter>)> {
+        let worktree_id = worktree.read(cx).id();
         let language_name = language.name();
         let (delegate, servers) = self
             .reuse_existing_language_server(&self.lsp_tree, &worktree, &language_name, cx)
@@ -3266,7 +3324,7 @@ impl LocalLspStore {
                     .collect::<Vec<_>>();
                 (lsp_delegate, servers)
             });
-        let servers_and_adapters = servers
+        servers
             .into_iter()
             .filter_map(|server_node| {
                 if !only_register_servers.is_empty() {
@@ -3315,7 +3373,66 @@ impl LocalLspStore {
                     None
                 }
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn register_buffer_with_language_servers(
+        &mut self,
+        buffer_handle: &Entity<Buffer>,
+        only_register_servers: HashSet<LanguageServerSelector>,
+        start_mode: LanguageServerStartMode,
+        cx: &mut Context<LspStore>,
+    ) {
+        let buffer = buffer_handle.read(cx);
+        let buffer_id = buffer.remote_id();
+
+        let Some(file) = File::from_dyn(buffer.file()) else {
+            return;
+        };
+        if !file.is_local() {
+            return;
+        }
+
+        let abs_path = file.abs_path(cx);
+        if let Some((longest_line_length, maximum_line_length)) =
+            Self::language_server_line_length_limit_exceeded(buffer, cx)
+        {
+            log::debug!(
+                "not registering {} with language servers because its longest line has {} characters, exceeding the configured limit of {}",
+                abs_path.display(),
+                longest_line_length,
+                maximum_line_length,
+            );
+            return;
+        }
+        let Some(uri) = file_path_to_lsp_url(&abs_path).log_err() else {
+            return;
+        };
+        let worktree_id = file.worktree_id(cx);
+
+        let Some(language) = buffer.language().cloned() else {
+            return;
+        };
+        let path: Arc<RelPath> = file
+            .path()
+            .parent()
+            .map(Arc::from)
+            .unwrap_or_else(|| file.path().clone());
+        let Some(worktree) = self
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(worktree_id, cx)
+        else {
+            return;
+        };
+        let servers_and_adapters = self.start_servers_for_language(
+            worktree,
+            path,
+            &language,
+            only_register_servers,
+            start_mode,
+            cx,
+        );
         for (server, adapter) in servers_and_adapters {
             buffer_handle.update(cx, |buffer, cx| {
                 buffer.set_completion_triggers(
@@ -3331,33 +3448,7 @@ impl LocalLspStore {
                 );
             });
 
-            let snapshot = LspBufferSnapshot {
-                version: 0,
-                snapshot: initial_snapshot.clone(),
-            };
-
-            let mut registered = false;
-            self.buffer_snapshots
-                .entry(buffer_id)
-                .or_default()
-                .entry(server.server_id())
-                .or_insert_with(|| {
-                    registered = true;
-                    server.register_buffer(
-                        uri.clone(),
-                        adapter.language_id(&language.name()),
-                        0,
-                        initial_snapshot.text_with_line_endings(),
-                    );
-
-                    vec![snapshot]
-                });
-
-            self.buffers_opened_in_servers
-                .entry(buffer_id)
-                .or_default()
-                .insert(server.server_id());
-            if registered {
+            if self.attach_buffer_to_server(buffer_handle.read(cx), &uri, &adapter, &server, cx) {
                 cx.emit(LspStoreEvent::LanguageServerUpdate {
                     language_server_id: server.server_id(),
                     name: None,
@@ -3370,6 +3461,187 @@ impl LocalLspStore {
                 });
             }
         }
+    }
+
+    fn attach_buffer_to_server(
+        &mut self,
+        buffer: &Buffer,
+        uri: &Uri,
+        adapter: &CachedLspAdapter,
+        server: &LanguageServer,
+        cx: &App,
+    ) -> bool {
+        let buffer_id = buffer.remote_id();
+        let server_id = server.server_id();
+        if !self
+            .buffers_opened_in_servers
+            .entry(buffer_id)
+            .or_default()
+            .insert(server_id)
+        {
+            return false;
+        }
+        self.buffer_snapshots.entry(buffer_id).or_default().insert(
+            server_id,
+            vec![LspBufferSnapshot {
+                version: 0,
+                snapshot: buffer.text_snapshot(),
+            }],
+        );
+        self.open_document_if_needed(buffer, uri, adapter, server, cx)
+            .log_err();
+        true
+    }
+
+    fn clear_server_documents(&mut self, server_id: LanguageServerId) {
+        self.opened_documents.remove(&server_id);
+        for buffer_servers in self.buffers_opened_in_servers.values_mut() {
+            buffer_servers.remove(&server_id);
+        }
+        for snapshots in self.buffer_snapshots.values_mut() {
+            snapshots.remove(&server_id);
+        }
+    }
+
+    fn open_close_notification_enabled(
+        &self,
+        server_id: LanguageServerId,
+        method: &str,
+        context: &DocumentSelectorContext,
+    ) -> bool {
+        let static_sync = self
+            .initial_server_capabilities
+            .get(&server_id)
+            .and_then(|capabilities| capabilities.text_document_sync.as_ref())
+            .and_then(|sync| match sync {
+                lsp::TextDocumentSyncCapability::Kind(kind) => {
+                    Some(*kind != lsp::TextDocumentSyncKind::NONE)
+                }
+                lsp::TextDocumentSyncCapability::Options(options) => options.open_close,
+            });
+        let registrations = self
+            .language_server_dynamic_registrations
+            .get(&server_id)
+            .and_then(|registrations| registrations.text_documents.get(method))
+            .filter(|registrations| !registrations.is_empty());
+        // Historically Zed sends both notifications when the server omits openClose.
+        // An explicit selector replaces that fallback only for its own method.
+        static_sync.unwrap_or(registrations.is_none())
+            || registrations.is_some_and(|registrations| {
+                registrations.values().any(|registration| {
+                    document_selector_matches(registration.document_selector.as_ref(), context)
+                })
+            })
+    }
+
+    fn open_document_if_needed(
+        &mut self,
+        buffer: &Buffer,
+        uri: &Uri,
+        adapter: &CachedLspAdapter,
+        server: &LanguageServer,
+        cx: &App,
+    ) -> Result<()> {
+        let server_id = server.server_id();
+        let (context, previous_version) = match self
+            .opened_documents
+            .get(&server_id)
+            .and_then(|documents| documents.get(uri))
+        {
+            Some(document) => {
+                let Some(version) = document.detached_version else {
+                    return Ok(());
+                };
+                (document.context.clone(), Some(version))
+            }
+            None => {
+                let context = document_selector_context_for_buffer(buffer, adapter, cx);
+                if !self.open_close_notification_enabled(
+                    server_id,
+                    "textDocument/didOpen",
+                    &context,
+                ) {
+                    return Ok(());
+                }
+                (context, None)
+            }
+        };
+        let sync_kind = previous_version
+            .and_then(|_| text_document_sync_kind_for_buffer(self, buffer, adapter, server, cx));
+        let Some(snapshot) = self
+            .buffer_snapshots
+            .get_mut(&buffer.remote_id())
+            .and_then(|servers| servers.get_mut(&server_id))
+            .and_then(|snapshots| snapshots.last_mut())
+        else {
+            return Ok(());
+        };
+        // Changes before a late didOpen may not have been synchronized.
+        snapshot.snapshot = buffer.text_snapshot();
+        if let Some(version) = previous_version {
+            snapshot.version = version;
+            if matches!(
+                sync_kind,
+                Some(lsp::TextDocumentSyncKind::FULL | lsp::TextDocumentSyncKind::INCREMENTAL)
+            ) {
+                snapshot.version += 1;
+                server.notify::<lsp::notification::DidChangeTextDocument>(
+                    lsp::DidChangeTextDocumentParams {
+                        text_document: lsp::VersionedTextDocumentIdentifier::new(
+                            uri.clone(),
+                            snapshot.version,
+                        ),
+                        content_changes: vec![lsp::TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text: snapshot.snapshot.text_with_line_endings(),
+                        }],
+                    },
+                )?;
+            }
+        } else {
+            server.register_buffer(
+                uri.clone(),
+                context
+                    .language_id
+                    .clone()
+                    .context("missing document language")?,
+                snapshot.version,
+                snapshot.snapshot.text_with_line_endings(),
+            )?;
+        }
+        self.opened_documents.entry(server_id).or_default().insert(
+            uri.clone(),
+            OpenedDocument {
+                context,
+                detached_version: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn close_detached_document(&mut self, server_id: LanguageServerId, uri: &Uri) -> Result<()> {
+        let Some(document) = self
+            .opened_documents
+            .get(&server_id)
+            .and_then(|documents| documents.get(uri))
+        else {
+            return Ok(());
+        };
+        if document.detached_version.is_some()
+            && self.open_close_notification_enabled(
+                server_id,
+                "textDocument/didClose",
+                &document.context,
+            )
+            && let Some(LanguageServerState::Running { server, .. }) =
+                self.language_servers.get(&server_id)
+            && let Some(documents) = self.opened_documents.get_mut(&server_id)
+        {
+            server.unregister_buffer(uri.clone())?;
+            documents.remove(uri);
+        }
+        Ok(())
     }
 
     fn reuse_existing_language_server<'lang_name>(
@@ -3463,18 +3735,25 @@ impl LocalLspStore {
         let abs_path = file_url.to_file_path().ok();
         buffer.update(cx, |buffer, cx| {
             let buffer_id = buffer.remote_id();
-            let mut snapshots = self.buffer_snapshots.remove(&buffer_id);
-
             let mut detached_servers = Vec::new();
-            for (_, language_server) in self.language_servers_for_buffer(buffer, cx) {
-                let server_id = language_server.server_id();
-                if snapshots
-                    .as_mut()
-                    .is_some_and(|map| map.remove(&server_id).is_some())
-                {
-                    language_server.unregister_buffer(file_url.clone());
-                    detached_servers.push(server_id);
+            for (server_id, snapshots) in self
+                .buffer_snapshots
+                .remove(&buffer_id)
+                .into_iter()
+                .flatten()
+            {
+                if !self.language_servers.contains_key(&server_id) {
+                    continue;
                 }
+                if let Some(document) = self
+                    .opened_documents
+                    .get_mut(&server_id)
+                    .and_then(|documents| documents.get_mut(file_url))
+                {
+                    document.detached_version = snapshots.last().map(|snapshot| snapshot.version);
+                    self.close_detached_document(server_id, file_url).log_err();
+                }
+                detached_servers.push(server_id);
             }
 
             for &server_id in &detached_servers {
@@ -3540,6 +3819,7 @@ impl LocalLspStore {
         lsp_store: &WeakEntity<LspStore>,
         language_server_id: LanguageServerId,
         code_action_kinds: Vec<lsp::CodeActionKind>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         buffer: &Entity<Buffer>,
         cx: &mut AsyncApp,
     ) -> Result<Vec<CodeAction>> {
@@ -3548,6 +3828,7 @@ impl LocalLspStore {
                 let request = GetCodeActions {
                     range: text::Anchor::min_max_range_for_buffer(buffer.read(cx).remote_id()),
                     kinds: Some(code_action_kinds),
+                    trigger_kind,
                 };
                 let server = LanguageServerToQuery::Other(language_server_id);
                 this.request_lsp(buffer.clone(), server, request, cx)
@@ -3570,20 +3851,10 @@ impl LocalLspStore {
                 .global_lsp_settings
                 .get_request_timeout()
         });
-        let server_id = language_server.server_id();
-        let can_resolve_actions = lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.text_document_capability_matches_for_server(
-                buffer,
-                server_id,
-                "textDocument/codeAction",
-                |capabilities| {
-                    GetCodeActions::can_resolve_actions(capabilities.server_capabilities)
-                },
-                cx,
-            )
-        })?;
-
         for mut action in actions {
+            let can_resolve_actions = lsp_store.update(cx, |lsp_store, cx| {
+                lsp_store.can_resolve_lsp_action_for_buffer(buffer, &action, cx)
+            })?;
             Self::try_resolve_code_action(
                 language_server,
                 &mut action,
@@ -3591,13 +3862,14 @@ impl LocalLspStore {
                 request_timeout,
             )
             .await
-            .context("resolving a formatting code action")?;
+            .context("resolving a code action")?;
 
-            if let Some(edit) = action.lsp_action.edit() {
-                if edit.changes.is_none() && edit.document_changes.is_none() {
-                    continue;
-                }
-
+            if action.lsp_action.is_disabled() {
+                continue;
+            }
+            if let Some(edit) = action.lsp_action.edit()
+                && (edit.changes.is_some() || edit.document_changes.is_some())
+            {
                 let new = Self::deserialize_workspace_edit(
                     lsp_store.upgrade().context("project dropped")?,
                     edit.clone(),
@@ -3606,7 +3878,7 @@ impl LocalLspStore {
                     cx,
                 )
                 .await?;
-                project_transaction.0.extend(new.0);
+                Self::merge_code_action_edits(project_transaction, new, push_to_history, cx);
             }
 
             let Some(command) = action.lsp_action.command() else {
@@ -3647,18 +3919,47 @@ impl LocalLspStore {
                 .into_response()
                 .context("execute command")?;
 
-            lsp_store.update(cx, |this, _| {
-                if let LspStoreMode::Local(mode) = &mut this.mode {
-                    project_transaction.0.extend(
-                        mode.last_workspace_edits_by_language_server
-                            .remove(&language_server.server_id())
-                            .unwrap_or_default()
-                            .0,
-                    )
-                }
+            let command_edits = lsp_store.update(cx, |this, _| {
+                this.as_local_mut().and_then(|local| {
+                    local
+                        .last_workspace_edits_by_language_server
+                        .remove(&language_server.server_id())
+                })
             })?;
+            if let Some(command_edits) = command_edits {
+                Self::merge_code_action_edits(
+                    project_transaction,
+                    command_edits,
+                    push_to_history,
+                    cx,
+                );
+            }
         }
         Ok(())
+    }
+
+    fn merge_code_action_edits(
+        project_transaction: &mut ProjectTransaction,
+        edits: ProjectTransaction,
+        push_to_history: bool,
+        cx: &mut AsyncApp,
+    ) {
+        for (buffer, transaction) in edits.0 {
+            let previous = project_transaction.0.get_mut(&buffer);
+            if !push_to_history {
+                // workspace/applyEdit initially records command edits on the host, even for a guest action.
+                buffer.update(cx, |buffer, _| buffer.forget_transaction(transaction.id));
+            } else if let Some(previous) = &previous {
+                buffer.update(cx, |buffer, _| {
+                    buffer.merge_transactions(transaction.id, previous.id)
+                });
+            }
+            if let Some(previous) = previous {
+                previous.merge_in(transaction);
+            } else {
+                project_transaction.0.insert(buffer, transaction);
+            }
+        }
     }
 
     pub async fn deserialize_text_edits(
@@ -3815,6 +4116,15 @@ impl LocalLspStore {
             }));
         }
 
+        for operation in &operations {
+            if let lsp::DocumentChangeOperation::Edit(edit) = operation {
+                anyhow::ensure!(
+                    matches!(edit.text_document.uri.scheme(), "file" | "zip"),
+                    "cannot apply workspace edits to a virtual document"
+                );
+            }
+        }
+
         let mut project_transaction = ProjectTransaction::default();
         for operation in operations {
             match operation {
@@ -3827,7 +4137,7 @@ impl LocalLspStore {
                     if let Some(parent_path) = abs_path.parent() {
                         fs.create_dir(parent_path).await?;
                     }
-                    if abs_path.ends_with("/") {
+                    if op.uri.path().ends_with('/') {
                         fs.create_dir(&abs_path).await?;
                     } else {
                         fs.create_file(
@@ -3865,11 +4175,10 @@ impl LocalLspStore {
                         buffer.read(cx).is_dirty().then_some(buffer)
                     });
                     if let Some(buffer) = dirty_buffer {
-                        this.update(cx, |this, cx| {
-                            this.buffer_store()
-                                .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
-                        })
-                        .await?;
+                        let buffers = this.read_with(cx, |this, _| this.buffer_store());
+                        buffers
+                            .update(cx, |store, cx| store.save_buffer(buffer, cx))
+                            .await?;
                     }
 
                     let options = fs::RenameOptions {
@@ -3931,7 +4240,11 @@ impl LocalLspStore {
                             ignore_if_not_exists: options.ignore_if_not_exists.unwrap_or(false),
                         })
                         .unwrap_or_default();
-                    if abs_path.ends_with("/") {
+                    if fs
+                        .metadata(&abs_path)
+                        .await?
+                        .is_some_and(|metadata| metadata.is_dir && !metadata.is_symlink)
+                    {
                         fs.remove_dir(&abs_path, options).await?;
                     } else {
                         fs.remove_file(&abs_path, options).await?;
@@ -3949,8 +4262,8 @@ impl LocalLspStore {
                         })
                         .await?;
 
-                    let edits = this
-                        .update(cx, |this, cx| {
+                    let (edits, snippet_edits, most_recent_edit, version) =
+                        this.update(cx, |this, cx| {
                             let path = buffer_to_edit.read(cx).project_path(cx);
                             let active_entry = this.active_entry;
                             let is_active_entry = path.is_some_and(|project_path| {
@@ -3959,8 +4272,22 @@ impl LocalLspStore {
                                     .entry_for_path(&project_path, cx)
                                     .is_some_and(|entry| Some(entry.id) == active_entry)
                             });
-                            let local = this.as_local_mut().unwrap();
-
+                            let local =
+                                this.as_local_mut().context("Expected a local LSP store")?;
+                            let version = buffer_to_edit.read(cx).version();
+                            if let Some(expected) = op.text_document.version {
+                                let snapshot = local.buffer_snapshot_for_lsp_version(
+                                    &buffer_to_edit,
+                                    language_server.server_id(),
+                                    Some(expected),
+                                    cx,
+                                )?;
+                                anyhow::ensure!(
+                                    snapshot.version() == &version,
+                                    "Workspace edit targets stale document version {expected}"
+                                );
+                            }
+                            let most_recent_edit = version.most_recent();
                             let (mut edits, mut snippet_edits) = (vec![], vec![]);
                             for edit in op.edits {
                                 match edit {
@@ -3975,15 +4302,12 @@ impl LocalLspStore {
                                         }
                                     }
                                     Edit::Snippet(edit) => {
-                                        let Ok(snippet) = Snippet::parse(&edit.snippet.value)
-                                        else {
-                                            continue;
-                                        };
-
-                                        if is_active_entry {
+                                        let snippet = Snippet::parse(&edit.snippet.value)
+                                            .context("Invalid workspace snippet")?;
+                                        if is_active_entry && most_recent_edit.is_some() {
                                             snippet_edits.push((edit.range, snippet));
                                         } else {
-                                            // Since this buffer is not focused, apply a normal edit.
+                                            // A pristine buffer has no originating replica to receive a snippet event.
                                             let new_edit = TextEdit {
                                                 range: edit.range,
                                                 new_text: snippet.text,
@@ -3995,46 +4319,33 @@ impl LocalLspStore {
                                     }
                                 }
                             }
-                            if !snippet_edits.is_empty() {
-                                let buffer_id = buffer_to_edit.read(cx).remote_id();
-                                let version = if let Some(buffer_version) = op.text_document.version
-                                {
-                                    local
-                                        .buffer_snapshot_for_lsp_version(
-                                            &buffer_to_edit,
-                                            language_server.server_id(),
-                                            Some(buffer_version),
-                                            cx,
-                                        )
-                                        .ok()
-                                        .map(|snapshot| snapshot.version)
-                                } else {
-                                    Some(buffer_to_edit.read(cx).saved_version().clone())
-                                };
-
-                                let most_recent_edit =
-                                    version.and_then(|version| version.most_recent());
-                                // Check if the edit that triggered that edit has been made by this participant.
-
-                                if let Some(most_recent_edit) = most_recent_edit {
-                                    cx.emit(LspStoreEvent::SnippetEdit {
-                                        buffer_id,
-                                        edits: snippet_edits,
-                                        most_recent_edit,
-                                    });
-                                }
-                            }
-
-                            local.edits_from_lsp(
+                            let edits = local.edits_from_lsp(
                                 &buffer_to_edit,
                                 edits,
                                 language_server.server_id(),
                                 op.text_document.version,
                                 cx,
-                            )
-                        })
-                        .await?;
-
+                            );
+                            anyhow::Ok((edits, snippet_edits, most_recent_edit, version))
+                        })?;
+                    let edits = edits.await?;
+                    if op.text_document.version.is_some() {
+                        anyhow::ensure!(
+                            buffer_to_edit.read_with(cx, |buffer, _| buffer.version() == version),
+                            "Document changed while applying workspace edit"
+                        );
+                    }
+                    if !snippet_edits.is_empty()
+                        && let Some(most_recent_edit) = most_recent_edit
+                    {
+                        this.update(cx, |_, cx| {
+                            cx.emit(LspStoreEvent::SnippetEdit {
+                                buffer_id: buffer_to_edit.read(cx).remote_id(),
+                                edits: snippet_edits,
+                                most_recent_edit,
+                            });
+                        });
+                    }
                     let transaction = buffer_to_edit.update(cx, |buffer, cx| {
                         buffer.finalize_last_transaction();
                         buffer.start_transaction();
@@ -4067,25 +4378,33 @@ impl LocalLspStore {
         server_id: LanguageServerId,
         cx: &mut AsyncApp,
     ) -> Result<lsp::ApplyWorkspaceEditResponse> {
-        let this = this.upgrade().context("project project closed")?;
+        let this = this.upgrade().context("project closed")?;
         let language_server = this
             .read_with(cx, |this, _| this.language_server_for_id(server_id))
             .context("language server not found")?;
-        let transaction = Self::deserialize_workspace_edit(
+        let transaction = match Self::deserialize_workspace_edit(
             this.clone(),
             params.edit,
             true,
-            language_server.clone(),
+            language_server,
             cx,
         )
         .await
-        .log_err();
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                log::error!("failed to apply workspace edit from {server_id}: {error:#}");
+                return Ok(lsp::ApplyWorkspaceEditResponse {
+                    applied: false,
+                    failed_change: None,
+                    failure_reason: Some(format!("{error:#}")),
+                });
+            }
+        };
         this.update(cx, |this, cx| {
-            if let Some(transaction) = transaction {
-                cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
-
-                this.as_local_mut()
-                    .unwrap()
+            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
+            if let Some(local) = this.as_local_mut() {
+                local
                     .last_workspace_edits_by_language_server
                     .insert(server_id, transaction);
             }
@@ -4125,21 +4444,18 @@ impl LocalLspStore {
         for server_id_to_remove in &servers_to_remove {
             self.language_server_watched_paths
                 .remove(server_id_to_remove);
-            self.language_server_paths_watched_for_rename
-                .remove(server_id_to_remove);
+            self.file_operation_filters.remove(server_id_to_remove);
             self.last_workspace_edits_by_language_server
                 .remove(server_id_to_remove);
             self.language_servers.remove(server_id_to_remove);
             self.language_server_dynamic_registrations
                 .remove(server_id_to_remove);
             self.initial_server_capabilities.remove(server_id_to_remove);
+            self.clear_server_documents(*server_id_to_remove);
             self.buffer_pull_diagnostics_result_ids
                 .remove(server_id_to_remove);
             self.workspace_pull_diagnostics_result_ids
                 .remove(server_id_to_remove);
-            for buffer_servers in self.buffers_opened_in_servers.values_mut() {
-                buffer_servers.remove(server_id_to_remove);
-            }
             cx.emit(LspStoreEvent::LanguageServerRemoved(*server_id_to_remove));
         }
         servers_to_remove.into_iter().collect()
@@ -4153,6 +4469,11 @@ impl LocalLspStore {
         language_server_id: LanguageServerId,
         cx: &mut Context<LspStore>,
     ) {
+        let kind = watcher.kind.unwrap_or_else(lsp::WatchKind::all);
+        if kind.is_empty() {
+            return;
+        }
+
         let watched = self
             .language_server_watched_paths
             .entry(language_server_id)
@@ -4164,11 +4485,11 @@ impl LocalLspStore {
             if worktree.read(cx).as_local().is_some() {
                 if let Some(glob) = Glob::new(&pattern).log_err() {
                     let worktree_id = worktree.read(cx).id();
-                    watched
-                        .worktree_paths
-                        .entry(worktree_id)
-                        .or_default()
-                        .add(registration_id, glob);
+                    watched.worktree_paths.entry(worktree_id).or_default().add(
+                        registration_id,
+                        glob,
+                        kind,
+                    );
                     worktree.update(cx, |worktree, _| {
                         if let Some(tree) = worktree.as_local_mut() {
                             tree.add_path_prefix_to_scan(literal_prefix);
@@ -4238,7 +4559,7 @@ impl LocalLspStore {
                         .worktree_paths
                         .entry(worktree.read(cx).id())
                         .or_default()
-                        .add(registration_id, glob.clone());
+                        .add(registration_id, glob.clone(), kind);
                 }
             } else {
                 let abs_path: Arc<Path> = path.into();
@@ -4255,7 +4576,7 @@ impl LocalLspStore {
                         );
                         (LazyGlobSet::default(), task)
                     });
-                entry.0.add(registration_id, glob);
+                entry.0.add(registration_id, glob, kind);
             }
         }
     }
@@ -4611,6 +4932,10 @@ impl LspStoreMode {
     }
 }
 
+pub struct NotebookEditorRegistered;
+
+impl gpui::Global for NotebookEditorRegistered {}
+
 pub struct LspStore {
     mode: LspStoreMode,
     last_formatting_failure: Option<String>,
@@ -4733,6 +5058,7 @@ pub enum LspStoreEvent {
     },
     Notification(String),
     LanguageServerShowDocument(LanguageServerShowDocumentRequest),
+    RefreshInlineValues,
     RefreshInlayHints {
         server_id: LanguageServerId,
     },
@@ -4799,7 +5125,7 @@ struct CoreSymbol {
     pub path: SymbolLocation,
     pub name: String,
     pub kind: language::SymbolKind,
-    pub range: Range<Unclipped<PointUtf16>>,
+    pub range: SymbolRange,
     pub container_name: Option<String>,
 }
 
@@ -4828,16 +5154,26 @@ fn should_log_lsp_request_failure(message: &str) -> bool {
     !(message.ends_with("content modified") || message.ends_with("server cancelled the request"))
 }
 
+fn is_missing_license_error(error: &lsp::ResponseError) -> bool {
+    // JetBrains reports a missing license as ServerCancelled. Retrying the
+    // request cannot resolve it and can loop indefinitely for diagnostics.
+    error.code == lsp::ResponseErrorCode::ServerCancelled
+        && error
+            .message
+            .to_ascii_lowercase()
+            .contains("no active license")
+}
+
 fn should_log_lsp_response_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<lsp::ResponseError>()
-        .is_none_or(|response_error| !response_error.is_request_denied())
+        .is_none_or(|error| !error.is_request_denied() || is_missing_license_error(error))
 }
 
 fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<lsp::ResponseError>()
-        .is_some_and(|response_error| response_error.should_retrigger())
+        .is_some_and(|error| !is_missing_license_error(error) && error.should_retrigger())
 }
 
 impl LspStore {
@@ -4877,6 +5213,8 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_get_completions);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentHighlights>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
+        client.add_entity_request_handler(Self::handle_lsp_command::<GetMonikers>);
+        client.add_entity_request_handler(Self::handle_get_type_hierarchy);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(|lsp_store, envelope, cx| {
             Self::handle_routed_lsp_command::<PerformRename>(lsp_store, envelope, cx, |request| {
@@ -4886,6 +5224,7 @@ impl LspStore {
                     .unwrap_or(LanguageServerToQuery::FirstCapable)
             })
         });
+        client.add_entity_request_handler(Self::handle_lsp_command::<GetSelectionRanges>);
         client.add_entity_request_handler(Self::handle_lsp_command::<LinkedEditingRange>);
 
         client.add_entity_request_handler(Self::handle_execute_lsp_command);
@@ -4956,6 +5295,8 @@ impl LspStore {
         fs: Arc<dyn Fs>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = cx.weak_entity();
+        worktree_store.update(cx, |trees, cx| trees.set_lsp_store(store, cx));
         let yarn = YarnPathStore::new(fs.clone(), cx);
         cx.subscribe(&buffer_store, Self::on_buffer_store_event)
             .detach();
@@ -4985,7 +5326,7 @@ impl LspStore {
                 language_servers: Default::default(),
                 last_workspace_edits_by_language_server: Default::default(),
                 language_server_watched_paths: Default::default(),
-                language_server_paths_watched_for_rename: Default::default(),
+                file_operation_filters: Default::default(),
                 language_server_dynamic_registrations: Default::default(),
                 initial_server_capabilities: HashMap::default(),
                 buffers_being_formatted: Default::default(),
@@ -5013,7 +5354,9 @@ impl LspStore {
                 ),
                 toolchain_store,
                 registered_buffers: HashMap::default(),
+                virtual_documents: HashMap::default(),
                 buffers_opened_in_servers: HashMap::default(),
+                opened_documents: HashMap::default(),
                 buffer_pull_diagnostics_result_ids: HashMap::default(),
                 workspace_pull_diagnostics_result_ids: HashMap::default(),
                 restricted_worktrees_tasks: HashMap::default(),
@@ -5186,6 +5529,7 @@ impl LspStore {
             WorktreeStoreEvent::WorktreeReleased(..)
             | WorktreeStoreEvent::WorktreeOrderChanged
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
+            | WorktreeStoreEvent::EntryRenamed { .. }
             | WorktreeStoreEvent::WorktreeDeletedEntry(..)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(..) => {}
         }
@@ -5515,11 +5859,6 @@ impl LspStore {
                                 for buffer in buffer_store.buffers() {
                                     if let Some(f) = File::from_dyn(buffer.read(cx).file()).cloned()
                                     {
-                                        // Detach before the language is unassigned: the
-                                        // detachment resolves the buffer's servers through
-                                        // its current language, and with the language gone
-                                        // it skips didClose and leaks the per-server state
-                                        // while still dropping the snapshots.
                                         if let Some(local) = this.as_local_mut()
                                             && local
                                                 .registered_buffers
@@ -5847,7 +6186,7 @@ impl LspStore {
         }
     }
 
-    fn is_capable_for_proto_request<R>(
+    pub(super) fn is_capable_for_proto_request<R>(
         &self,
         buffer: &Entity<Buffer>,
         request: &R,
@@ -5880,23 +6219,56 @@ impl LspStore {
                 .collect();
         }
 
-        let Some(language) = buffer.read(cx).language().cloned() else {
-            return HashSet::default();
-        };
-        let registered_language_servers = self
-            .languages
-            .lsp_adapters(&language.name())
-            .into_iter()
-            .map(|lsp_adapter| lsp_adapter.name())
-            .collect::<HashSet<_>>();
+        let relevant_language_servers = self.relevant_language_server_names(buffer.read(cx), cx);
         self.language_server_statuses
             .iter()
             .filter_map(|(server_id, server_status)| {
-                registered_language_servers
+                relevant_language_servers
                     .contains(&server_status.name)
                     .then_some(*server_id)
             })
             .collect()
+    }
+
+    pub(super) fn relevant_language_server_names(
+        &self,
+        buffer: &Buffer,
+        cx: &App,
+    ) -> HashSet<LanguageServerName> {
+        let Some(language) = buffer.language().map(|language| language.name()) else {
+            return HashSet::default();
+        };
+        let adapters = self.languages.lsp_adapters(&language);
+        let is_ssh = self
+            .as_remote()
+            .and_then(|remote| remote.upstream_client.as_ref())
+            .is_some_and(|client| !client.is_via_collab());
+        if !is_ssh {
+            return adapters.into_iter().map(|adapter| adapter.name()).collect();
+        }
+
+        // StartLanguageServer only names the first language of a shared server.
+        // Additional languages can opt in by name, but a previous registration
+        // in another worktree must not make an opt-in adapter a wildcard default.
+        let settings = LanguageSettings::for_buffer(buffer, cx);
+        if !settings.enable_language_server {
+            return HashSet::default();
+        }
+        let explicit = settings.customized_language_servers(&[]);
+        let mut names = adapters
+            .into_iter()
+            .filter(|adapter| !adapter.is_opt_in_for(&language) || explicit.contains(&adapter.name))
+            .map(|adapter| adapter.name())
+            .collect::<HashSet<_>>();
+        if !explicit.is_empty() {
+            names.extend(
+                self.languages
+                    .available_lsp_adapter_names()
+                    .into_iter()
+                    .filter(|name| explicit.contains(name)),
+            );
+        }
+        names
     }
 
     fn synced_server_capabilities(&self, server: &LanguageServer) -> SyncedServerCapabilities {
@@ -5982,9 +6354,22 @@ impl LspStore {
         server_id: LanguageServerId,
         capabilities_json: &str,
     ) {
-        if let Some(capabilities) =
+        if let Some(mut capabilities) =
             serde_json::from_str::<SyncedServerCapabilities>(capabilities_json).log_err()
         {
+            if self.as_remote().is_some() {
+                // A collaboration host can use inline providers locally, but guests cannot.
+                for capabilities in iter::once(&mut capabilities.server_capabilities)
+                    .chain(capabilities.initial_server_capabilities.iter_mut())
+                {
+                    capabilities.inline_value_provider = None;
+                    capabilities.inline_completion_provider = None;
+                }
+                if let Some(registrations) = &mut capabilities.text_document_registrations {
+                    registrations.remove("textDocument/inlineValue");
+                    registrations.remove("textDocument/inlineCompletion");
+                }
+            }
             self.lsp_server_capabilities
                 .insert(server_id, capabilities.server_capabilities);
             match capabilities.initial_server_capabilities {
@@ -6052,10 +6437,9 @@ impl LspStore {
         // re-filters may fail open, while consumers of synced metadata must fail closed.
         let language_id = self
             .languages
-            .lsp_adapters(language)
-            .iter()
-            .find(|adapter| &adapter.name() == server_name)
-            .map(|adapter| adapter.language_id(language))?;
+            .lsp_adapter(language, server_name)
+            .or_else(|| self.languages.load_available_lsp_adapter(server_name))?
+            .language_id(language);
         Some(DocumentSelectorContext {
             language_id: Some(language_id),
             scheme: "file",
@@ -6166,49 +6550,38 @@ impl LspStore {
 
     pub fn supports_range_formatting(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
         let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
-        settings.formatter.as_ref().iter().any(|formatter| {
-            match formatter {
-                Formatter::None => false,
-                Formatter::Auto => {
-                    settings.prettier.allowed
-                        || self.check_if_any_relevant_text_document_server_matches(
-                            buffer,
-                            "textDocument/rangeFormatting",
-                            |_, capabilities| {
-                                server_capabilities_support_range_formatting(
-                                    &capabilities.server_capabilities,
-                                )
-                            },
-                            cx,
-                        )
-                }
-                Formatter::Prettier => true,
-                Formatter::External { .. } => false,
-                Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current) => {
-                    self.check_if_any_relevant_text_document_server_matches(
-                        buffer,
-                        "textDocument/rangeFormatting",
-                        |_, capabilities| {
-                            server_capabilities_support_range_formatting(
-                                &capabilities.server_capabilities,
-                            )
-                        },
-                        cx,
-                    )
-                }
-                Formatter::LanguageServer(
-                    settings::LanguageServerFormatterSpecifier::Specific { name },
-                ) => self.check_if_any_relevant_text_document_server_matches(
+        let supports_ranges = |name: Option<&str>| {
+            [
+                "textDocument/rangeFormatting",
+                "textDocument/rangesFormatting",
+            ]
+            .into_iter()
+            .any(|method| {
+                self.check_if_any_relevant_text_document_server_matches(
                     buffer,
-                    "textDocument/rangeFormatting",
+                    method,
                     |server_name, capabilities| {
-                        server_name.0.as_ref() == name
+                        name.is_none_or(|name| server_name.0.as_ref() == name)
                             && server_capabilities_support_range_formatting(
-                                &capabilities.server_capabilities,
+                                capabilities.server_capabilities,
                             )
                     },
                     cx,
-                ),
+                )
+            })
+        };
+        settings.formatter.as_ref().iter().any(|formatter| {
+            match formatter {
+                Formatter::None => false,
+                Formatter::Auto => settings.prettier.allowed || supports_ranges(None),
+                Formatter::Prettier => true,
+                Formatter::External { .. } => false,
+                Formatter::LanguageServer(settings::LanguageServerFormatterSpecifier::Current) => {
+                    supports_ranges(None)
+                }
+                Formatter::LanguageServer(
+                    settings::LanguageServerFormatterSpecifier::Specific { name },
+                ) => supports_ranges(Some(name)),
                 // `FormatSelections` should only surface when a formatter can honor the
                 // selected ranges. Code actions can still run as part of formatting, but
                 // they operate on the whole buffer rather than the selected text.
@@ -6632,10 +7005,13 @@ impl LspStore {
     pub fn apply_code_action(
         &self,
         buffer_handle: Entity<Buffer>,
-        mut action: CodeAction,
+        action: CodeAction,
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
+        if action.lsp_action.is_disabled() {
+            return Task::ready(Ok(ProjectTransaction::default()));
+        }
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = proto::ApplyCodeAction {
                 project_id,
@@ -6657,91 +7033,26 @@ impl LspStore {
                     .await
             })
         } else if self.mode.is_local() {
-            let can_resolve = self.can_resolve_lsp_action_for_buffer(&buffer_handle, &action, cx);
-            let Some((_, lang_server, request_timeout)) = buffer_handle.update(cx, |buffer, cx| {
-                let request_timeout = ProjectSettings::get_global(cx)
-                    .global_lsp_settings
-                    .get_request_timeout();
+            let Some(language_server) = buffer_handle.update(cx, |buffer, cx| {
                 self.language_server_for_local_buffer(buffer, action.server_id, cx)
-                    .map(|(adapter, server)| (adapter.clone(), server.clone(), request_timeout))
+                    .map(|(_, server)| server.clone())
             }) else {
                 return Task::ready(Ok(ProjectTransaction::default()));
             };
 
             cx.spawn(async move |this, cx| {
-                LocalLspStore::try_resolve_code_action(
-                    &lang_server,
-                    &mut action,
-                    can_resolve,
-                    request_timeout,
+                let mut transaction = ProjectTransaction::default();
+                LocalLspStore::execute_code_actions_on_server(
+                    &this,
+                    &language_server,
+                    &buffer_handle,
+                    vec![action],
+                    push_to_history,
+                    &mut transaction,
+                    cx,
                 )
-                .await
-                .context("resolving a code action")?;
-                if let Some(edit) = action.lsp_action.edit()
-                    && (edit.changes.is_some() || edit.document_changes.is_some())
-                {
-                    return LocalLspStore::deserialize_workspace_edit(
-                        this.upgrade().context("no app present")?,
-                        edit.clone(),
-                        push_to_history,
-                        lang_server.clone(),
-                        cx,
-                    )
-                    .await;
-                }
-
-                let Some(command) = action.lsp_action.command() else {
-                    return Ok(ProjectTransaction::default());
-                };
-
-                let server_capabilities = lang_server.capabilities();
-                let available_commands = server_capabilities
-                    .execute_command_provider
-                    .as_ref()
-                    .map(|options| options.commands.as_slice())
-                    .unwrap_or_default();
-
-                if !available_commands.contains(&command.command) {
-                    log::debug!(
-                        "Skipping executeCommand for {}, not listed in language server capabilities",
-                        command.command
-                    );
-                    return Ok(ProjectTransaction::default());
-                }
-
-                let request_timeout = cx.update(|app| {
-                    ProjectSettings::get_global(app)
-                        .global_lsp_settings
-                        .get_request_timeout()
-                });
-
-                this.update(cx, |this, _| {
-                    this.as_local_mut()
-                        .unwrap()
-                        .last_workspace_edits_by_language_server
-                        .remove(&lang_server.server_id());
-                })?;
-
-                let _result = lang_server
-                    .request::<lsp::request::ExecuteCommand>(
-                        lsp::ExecuteCommandParams {
-                            command: command.command.clone(),
-                            arguments: command.arguments.clone().unwrap_or_default(),
-                            ..lsp::ExecuteCommandParams::default()
-                        },
-                        request_timeout,
-                    )
-                    .await
-                    .into_response()
-                    .context("execute command")?;
-
-                return this.update(cx, |this, _| {
-                    this.as_local_mut()
-                        .unwrap()
-                        .last_workspace_edits_by_language_server
-                        .remove(&lang_server.server_id())
-                        .unwrap_or_default()
-                });
+                .await?;
+                Ok(transaction)
             })
         } else {
             Task::ready(Err(anyhow!("no upstream client and not local")))
@@ -7023,8 +7334,20 @@ impl LspStore {
                 buffer.update(cx, |buffer, cx| {
                     local
                         .language_servers_for_buffer(buffer, cx)
-                        .filter(|(_, server)| {
-                            LinkedEditingRange::check_server_capabilities(&server.capabilities())
+                        .filter(|(adapter, server)| {
+                            text_document_capabilities_for_buffer(
+                                local,
+                                "textDocument/linkedEditingRange",
+                                buffer,
+                                adapter,
+                                server,
+                                cx,
+                            )
+                            .any(|capabilities| {
+                                LinkedEditingRange::check_server_capabilities(
+                                    capabilities.server_capabilities,
+                                )
+                            })
                         })
                         .filter(|(adapter, _)| {
                             scope
@@ -7670,6 +7993,32 @@ impl LspStore {
         direction: TypeHierarchyDirection,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
+        if let Some((upstream_client, project_id)) = self.upstream_client() {
+            use proto::get_type_hierarchy::Direction;
+
+            let buffer = buffer.read(cx);
+            let request = upstream_client.request(proto::GetTypeHierarchy {
+                project_id,
+                buffer_id: buffer.remote_id().into(),
+                position: Some(serialize_anchor(&buffer.anchor_before(position))),
+                version: serialize_version(&buffer.version()),
+                direction: match direction {
+                    TypeHierarchyDirection::Supertypes => Direction::Supertypes as i32,
+                    TypeHierarchyDirection::Subtypes => Direction::Subtypes as i32,
+                },
+            });
+            return cx.spawn(async move |store, cx| {
+                let response = request.await?;
+                if !response.supported {
+                    return Ok(None);
+                }
+                let store = store.upgrade().context("LSP store was released")?;
+                location_links_from_proto(response.links, store, cx.clone())
+                    .await
+                    .map(Some)
+            });
+        }
+
         let Some(local) = self.as_local() else {
             return Task::ready(Ok(None));
         };
@@ -7686,7 +8035,17 @@ impl LspStore {
             local
                 .language_servers_for_buffer(buffer, cx)
                 .filter(|(adapter, server)| {
-                    server.supports_type_hierarchy()
+                    (server.supports_type_hierarchy()
+                        || local
+                            .language_server_dynamic_registrations
+                            .get(&server.server_id())
+                            .is_some_and(|registrations| {
+                                let context =
+                                    document_selector_context_for_buffer(buffer, adapter, cx);
+                                registrations.type_hierarchy.values().any(|selector| {
+                                    document_selector_matches(selector.as_ref(), &context)
+                                })
+                            }))
                         && scope
                             .as_ref()
                             .is_none_or(|scope| scope.language_allowed(&adapter.name))
@@ -7929,13 +8288,15 @@ impl LspStore {
         buffer: &Entity<Buffer>,
         range: Range<Anchor>,
         kinds: Option<Vec<CodeActionKind>>,
+        trigger_kind: lsp::CodeActionTriggerKind,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
+        let request = GetCodeActions {
+            range,
+            kinds,
+            trigger_kind,
+        };
         if let Some((upstream_client, project_id)) = self.upstream_client() {
-            let request = GetCodeActions {
-                range: range.clone(),
-                kinds: kinds.clone(),
-            };
             if !self.is_capable_for_proto_request(buffer, &request, cx) {
                 return Task::ready(Ok(None));
             }
@@ -7958,11 +8319,7 @@ impl LspStore {
                     return Ok(None);
                 };
                 let actions = join_all(responses.payload.into_iter().map(|response| {
-                    GetCodeActions {
-                        range: range.clone(),
-                        kinds: kinds.clone(),
-                    }
-                    .response_from_proto(
+                    request.clone().response_from_proto(
                         response.response,
                         lsp_store.clone(),
                         buffer.clone(),
@@ -7977,22 +8334,21 @@ impl LspStore {
                         .collect::<Result<Vec<Vec<_>>>>()?
                         .into_iter()
                         .flatten()
+                        .filter(|action| !action.lsp_action.is_disabled())
+                        .sorted_by_key(|action| !action.lsp_action.is_preferred())
                         .collect(),
                 ))
             })
         } else {
-            let all_actions_task = self.request_multiple_lsp_locally(
-                buffer,
-                Some(range.start),
-                GetCodeActions { range, kinds },
-                cx,
-            );
+            let all_actions_task =
+                self.request_multiple_lsp_locally(buffer, Some(request.range.start), request, cx);
             cx.background_spawn(async move {
                 Ok(Some(
                     all_actions_task
                         .await
                         .into_iter()
                         .flat_map(|(_, actions)| actions)
+                        .sorted_by_key(|action| !action.lsp_action.is_preferred())
                         .collect(),
                 ))
             })
@@ -8054,8 +8410,11 @@ impl LspStore {
                                 adapters
                                     .iter()
                                     .find(|adapter| adapter.name() == server_name)
-                                    .or_else(|| adapters.first())
                                     .cloned()
+                                    .or_else(|| {
+                                        language_registry.load_available_lsp_adapter(&server_name)
+                                    })
+                                    .or_else(|| adapters.first().cloned())
                             });
                             let upstream_client = upstream_client.clone();
                             let response = this
@@ -8593,23 +8952,14 @@ impl LspStore {
 
         let mut completions = completions.borrow_mut();
         let completion = &mut completions[completion_index];
-        completion.documentation = Some(documentation);
         if let CompletionSource::Lsp {
             insert_range,
             lsp_completion,
             resolved,
             server_id: completion_server_id,
-            lsp_defaults: _,
+            ..
         } = &mut completion.source
         {
-            if replace_range.is_some() {
-                let completion_insert_range = response
-                    .old_insert_start
-                    .and_then(deserialize_anchor)
-                    .zip(response.old_insert_end.and_then(deserialize_anchor));
-                *insert_range = completion_insert_range.map(|(start, end)| start..end);
-            }
-
             if *resolved {
                 return Ok(());
             }
@@ -8619,13 +8969,18 @@ impl LspStore {
             );
             **lsp_completion = resolved_lsp_completion;
             *resolved = true;
-        }
+            completion.documentation = Some(documentation);
 
-        if let Some((old_replace_start, old_replace_end)) = replace_range
-            && !response.new_text.is_empty()
-        {
-            completion.new_text = response.new_text;
-            completion.replace_range = old_replace_start..old_replace_end;
+            // The anchors indicate whether the server supplied an edit, even for empty text.
+            if let Some((start, end)) = replace_range {
+                completion.new_text = response.new_text;
+                completion.replace_range = start..end;
+                *insert_range = response
+                    .old_insert_start
+                    .and_then(deserialize_anchor)
+                    .zip(response.old_insert_end.and_then(deserialize_anchor))
+                    .map(|(start, end)| start..end);
+            }
         }
 
         Ok(())
@@ -8640,12 +8995,53 @@ impl LspStore {
         all_commit_ranges: Vec<Range<language::Anchor>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Transaction>>> {
+        let Some(server_id) = completions
+            .borrow()
+            .get(completion_index)
+            .and_then(|completion| completion.source.server_id())
+        else {
+            return Task::ready(Ok(None));
+        };
+        let can_resolve = self.text_document_capability_matches_for_server(
+            &buffer_handle,
+            server_id,
+            "textDocument/completion",
+            |capabilities| {
+                GetCompletions::can_resolve_completions(capabilities.server_capabilities)
+            },
+            cx,
+        );
+
         if let Some((client, project_id)) = self.upstream_client() {
             let buffer = buffer_handle.read(cx);
             let buffer_id = buffer.remote_id();
             cx.spawn(async move |_, cx| {
+                // Resolve on the accepting client so it also receives any command.
+                // ApplyCompletionAdditionalEdits only returns a transaction.
+                if can_resolve {
+                    Self::resolve_completion_remote(
+                        project_id,
+                        server_id,
+                        buffer_id,
+                        completions.clone(),
+                        completion_index,
+                        client.clone(),
+                    )
+                    .await?;
+                }
                 let request = {
-                    let completion = completions.borrow()[completion_index].clone();
+                    let completions = completions.borrow();
+                    let completion = completions
+                        .get(completion_index)
+                        .context("missing completion")?;
+                    if !completion.source.lsp_completion(false).is_some_and(|item| {
+                        item.additional_text_edits
+                            .as_ref()
+                            .is_some_and(|edits| !edits.is_empty())
+                    }) {
+                        return Ok(None);
+                    }
+                    let completion = completion.clone();
                     proto::ApplyCompletionAdditionalEdits {
                         project_id,
                         buffer_id: buffer_id.into(),
@@ -8685,18 +9081,6 @@ impl LspStore {
                 .global_lsp_settings
                 .get_request_timeout();
 
-            let Some(server_id) = completions.borrow()[completion_index].source.server_id() else {
-                return Task::ready(Ok(None));
-            };
-            let can_resolve = self.text_document_capability_matches_for_server(
-                &buffer_handle,
-                server_id,
-                "textDocument/completion",
-                |capabilities| {
-                    GetCompletions::can_resolve_completions(capabilities.server_capabilities)
-                },
-                cx,
-            );
             let Some(server) = buffer_handle.update(cx, |buffer, cx| {
                 self.language_server_for_local_buffer(buffer, server_id, cx)
                     .map(|(_, server)| server.clone())
@@ -9533,7 +9917,7 @@ impl LspStore {
                 server_id: LanguageServerId,
                 lsp_adapter: Arc<CachedLspAdapter>,
                 worktree: WeakEntity<Worktree>,
-                lsp_symbols: Vec<(String, language::SymbolKind, lsp::Location, Option<String>)>,
+                lsp_symbols: Vec<lsp::WorkspaceSymbol>,
             }
 
             let mut requests = Vec::new();
@@ -9583,7 +9967,7 @@ impl LspStore {
                 let server_id = server.server_id();
                 requests.push(
                     server
-                        .request::<lsp::request::WorkspaceSymbolRequest>(
+                        .request::<workspace_symbols::WorkspaceSymbols>(
                             lsp::WorkspaceSymbolParams {
                                 query: query.to_string(),
                                 ..Default::default()
@@ -9596,45 +9980,6 @@ impl LspStore {
                                 .context("workspace symbols request")
                                 .log_err()
                                 .flatten()
-                                .map(|symbol_response| match symbol_response {
-                                    lsp::WorkspaceSymbolResponse::Flat(flat_responses) => {
-                                        flat_responses
-                                            .into_iter()
-                                            .map(|lsp_symbol| {
-                                                (
-                                                    lsp_symbol.name,
-                                                    lsp_to_symbol_kind(lsp_symbol.kind),
-                                                    lsp_symbol.location,
-                                                    lsp_symbol.container_name,
-                                                )
-                                            })
-                                            .collect::<Vec<_>>()
-                                    }
-                                    lsp::WorkspaceSymbolResponse::Nested(nested_responses) => {
-                                        nested_responses
-                                            .into_iter()
-                                            .filter_map(|lsp_symbol| {
-                                                let location = match lsp_symbol.location {
-                                                    OneOf::Left(location) => location,
-                                                    OneOf::Right(_) => {
-                                                        log::error!(
-                                                            "Unexpected: client capabilities \
-                                                            forbid symbol resolutions in \
-                                                            workspace.symbol.resolveSupport"
-                                                        );
-                                                        return None;
-                                                    }
-                                                };
-                                                Some((
-                                                    lsp_symbol.name,
-                                                    lsp_to_symbol_kind(lsp_symbol.kind),
-                                                    location,
-                                                    lsp_symbol.container_name,
-                                                ))
-                                            })
-                                            .collect::<Vec<_>>()
-                                    }
-                                })
                                 .unwrap_or_default();
 
                             WorkspaceSymbolsResult {
@@ -9660,40 +10005,44 @@ impl LspStore {
                         result
                             .lsp_symbols
                             .into_iter()
-                            .filter_map(
-                                |(symbol_name, symbol_kind, symbol_location, container_name)| {
-                                    let abs_path = symbol_location.uri.to_file_path().ok()?;
-                                    let source_worktree = result.worktree.upgrade()?;
-                                    let source_worktree_id = source_worktree.read(cx).id();
+                            .filter_map(|symbol| {
+                                let uri = match &symbol.location {
+                                    OneOf::Left(location) => &location.uri,
+                                    OneOf::Right(location) => &location.uri,
+                                };
+                                let abs_path = uri.to_file_path().ok()?;
+                                let source_worktree = result.worktree.upgrade()?;
+                                let source_worktree_id = source_worktree.read(cx).id();
 
-                                    let path = if let Some((tree, rel_path)) =
-                                        this.worktree_store.read(cx).find_worktree(&abs_path, cx)
-                                    {
-                                        let worktree_id = tree.read(cx).id();
-                                        SymbolLocation::InProject(ProjectPath {
-                                            worktree_id,
-                                            path: rel_path,
-                                        })
-                                    } else {
-                                        SymbolLocation::OutsideProject {
-                                            signature: this.symbol_signature(&abs_path),
-                                            abs_path: abs_path.into(),
-                                        }
-                                    };
-
-                                    Some(CoreSymbol {
-                                        source_language_server_id: result.server_id,
-                                        language_server_name: result.lsp_adapter.name.clone(),
-                                        source_worktree_id,
-                                        path,
-                                        kind: symbol_kind,
-                                        name: collapse_newlines(&symbol_name, "↵ "),
-                                        range: range_from_lsp(symbol_location.range),
-                                        container_name: container_name
-                                            .map(|c| collapse_newlines(&c, "↵ ")),
+                                let path = if let Some((tree, rel_path)) =
+                                    this.worktree_store.read(cx).find_worktree(&abs_path, cx)
+                                {
+                                    let worktree_id = tree.read(cx).id();
+                                    SymbolLocation::InProject(ProjectPath {
+                                        worktree_id,
+                                        path: rel_path,
                                     })
-                                },
-                            )
+                                } else {
+                                    SymbolLocation::OutsideProject {
+                                        signature: this.symbol_signature(&abs_path),
+                                        abs_path: abs_path.into(),
+                                    }
+                                };
+
+                                Some(CoreSymbol {
+                                    source_language_server_id: result.server_id,
+                                    language_server_name: result.lsp_adapter.name.clone(),
+                                    source_worktree_id,
+                                    path,
+                                    kind: lsp_to_symbol_kind(symbol.kind),
+                                    name: collapse_newlines(&symbol.name, "↵ "),
+                                    container_name: symbol
+                                        .container_name
+                                        .as_deref()
+                                        .map(|name| collapse_newlines(name, "↵ ")),
+                                    range: SymbolRange::from_lsp(symbol),
+                                })
+                            })
                             .collect::<Vec<_>>()
                     });
 
@@ -9789,6 +10138,44 @@ impl LspStore {
             })
     }
 
+    fn refresh_document_sync(&mut self, server: &LanguageServer, cx: &App) -> Result<()> {
+        let server_id = server.server_id();
+        let buffer_store = self.buffer_store.clone();
+        let Some(local) = self.as_local_mut() else {
+            return Ok(());
+        };
+        let Some(LanguageServerState::Running { adapter, .. }) =
+            local.language_servers.get(&server_id)
+        else {
+            return Ok(());
+        };
+        let adapter = adapter.clone();
+        let detached = local
+            .opened_documents
+            .get(&server_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, document)| document.detached_version.is_some())
+            .map(|(uri, _)| uri.clone())
+            .collect::<Vec<_>>();
+        for uri in detached {
+            local.close_detached_document(server_id, &uri)?;
+        }
+        for handle in buffer_store.read(cx).buffers() {
+            let buffer = handle.read(cx);
+            if local
+                .buffers_opened_in_servers
+                .get(&buffer.remote_id())
+                .is_some_and(|servers| servers.contains(&server_id))
+                && let Some(file) = File::from_dyn(buffer.file())
+                && let Some(uri) = file_path_to_lsp_url(&file.abs_path(cx)).log_err()
+            {
+                local.open_document_if_needed(buffer, &uri, &adapter, server, cx)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn on_buffer_edited(
         &mut self,
         buffer: Entity<Buffer>,
@@ -9819,11 +10206,31 @@ impl LspStore {
         let line_ending = next_snapshot.line_ending();
 
         for (language_server, document_sync_kind) in language_servers {
-            let buffer_snapshots = self
-                .as_local_mut()?
+            let local = self.as_local_mut()?;
+            let server_id = language_server.server_id();
+            let opened = local
+                .opened_documents
+                .get(&server_id)
+                .is_some_and(|documents| documents.contains_key(&uri));
+            let registrations = local.language_server_dynamic_registrations.get(&server_id);
+            // A didOpen selector limits the documents we can synchronize. Servers
+            // that opt into changes alone have no open notification to wait for.
+            if !opened
+                && registrations
+                    .and_then(|registrations| {
+                        registrations.text_documents.get("textDocument/didOpen")
+                    })
+                    .is_some_and(|providers| !providers.is_empty())
+            {
+                continue;
+            }
+            let Some(buffer_snapshots) = local
                 .buffer_snapshots
                 .get_mut(&buffer.remote_id())
-                .and_then(|m| m.get_mut(&language_server.server_id()))?;
+                .and_then(|servers| servers.get_mut(&server_id))
+            else {
+                continue;
+            };
             let previous_snapshot = buffer_snapshots.last()?;
 
             // If the line ending differs from what this server was last sent, the LF-normalized
@@ -9873,40 +10280,170 @@ impl LspStore {
             let content_changes: Vec<_> = match document_sync_kind {
                 Some(lsp::TextDocumentSyncKind::FULL) => build_full_change(),
                 Some(lsp::TextDocumentSyncKind::INCREMENTAL) => build_change(),
-                _ => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        build_change()
-                    }
-
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    {
-                        continue;
-                    }
+                // The fake-server default must not override a selector or an unregistration.
+                #[cfg(any(test, feature = "test-support"))]
+                None if opened
+                    && !registrations.is_some_and(|registrations| {
+                        registrations
+                            .text_documents
+                            .contains_key("textDocument/didChange")
+                    }) =>
+                {
+                    build_change()
                 }
+                _ => continue,
             };
 
             let next_version = previous_snapshot.version + 1;
+            if let Err(error) = language_server.notify::<lsp::notification::DidChangeTextDocument>(
+                lsp::DidChangeTextDocumentParams {
+                    text_document: lsp::VersionedTextDocumentIdentifier::new(
+                        uri.clone(),
+                        next_version,
+                    ),
+                    content_changes,
+                },
+            ) {
+                log::error!("Failed to send didChange to {server_id}: {error:#}");
+                continue;
+            }
             buffer_snapshots.push(LspBufferSnapshot {
                 version: next_version,
                 snapshot: next_snapshot.clone(),
             });
-
-            language_server
-                .notify::<lsp::notification::DidChangeTextDocument>(
-                    lsp::DidChangeTextDocumentParams {
-                        text_document: lsp::VersionedTextDocumentIdentifier::new(
-                            uri.clone(),
-                            next_version,
-                        ),
-                        content_changes,
-                    },
-                )
-                .ok();
-            self.pull_workspace_diagnostics(language_server.server_id());
+            self.pull_workspace_diagnostics(server_id);
         }
 
         None
+    }
+
+    fn file_operation_timeout(cx: &App) -> Duration {
+        // Disabling general request timeouts must not allow a server to block a user action.
+        let budget = Duration::from_millis(1500);
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        if timeout.is_zero() {
+            budget
+        } else {
+            timeout.min(budget)
+        }
+    }
+
+    pub(super) fn will_save_buffer(
+        &self,
+        buffer: &Entity<Buffer>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<()>> {
+        let local = self.as_local()?;
+        let document = buffer.read(cx);
+        let file = File::from_dyn(document.file())?;
+        let path = file.as_local()?.abs_path(cx);
+        let opened = local.buffers_opened_in_servers.get(&document.remote_id())?;
+        let mut providers = Vec::new();
+        for server_id in opened {
+            let Some(LanguageServerState::Running {
+                adapter, server, ..
+            }) = local.language_servers.get(server_id)
+            else {
+                continue;
+            };
+            let supports =
+                |method: &str, enabled: fn(&lsp::TextDocumentSyncOptions) -> Option<bool>| {
+                    text_document_capabilities_for_buffer(
+                        local, method, document, adapter, server, cx,
+                    )
+                    .any(|capabilities| {
+                        match &capabilities.server_capabilities.text_document_sync {
+                            Some(lsp::TextDocumentSyncCapability::Options(options)) => {
+                                enabled(options) == Some(true)
+                            }
+                            _ => false,
+                        }
+                    })
+                };
+            let notify = supports("textDocument/willSave", |options| options.will_save);
+            let wait = supports("textDocument/willSaveWaitUntil", |options| {
+                options.will_save_wait_until
+            });
+            if notify || wait {
+                providers.push((server.clone(), notify, wait));
+            }
+        }
+        if providers.is_empty() {
+            return None;
+        }
+        providers.sort_by_key(|(server, _, _)| server.server_id());
+        let params = lsp::WillSaveTextDocumentParams {
+            text_document: lsp::TextDocumentIdentifier::new(file_path_to_lsp_url(&path).log_err()?),
+            reason,
+        };
+        let buffer = buffer.clone();
+        let timeout = Self::file_operation_timeout(cx);
+        Some(cx.spawn(async move |store, cx| {
+            let start = Instant::now();
+            for (server, notify, wait) in providers {
+                if notify {
+                    server
+                        .notify::<lsp::notification::WillSaveTextDocument>(params.clone())
+                        .log_err();
+                }
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if !wait || remaining.is_zero() {
+                    continue;
+                }
+                let version = buffer.read_with(cx, |buffer, _| buffer.version());
+                let Some(edits) = server
+                    .request::<lsp::WillSaveWaitUntil>(params.clone(), remaining)
+                    .await
+                    .into_response()
+                    .context("requesting edits before saving")
+                    .log_err()
+                    .flatten()
+                else {
+                    continue;
+                };
+                if edits.is_empty() || buffer.read_with(cx, |buffer, _| buffer.version() != version)
+                {
+                    continue;
+                }
+                if edits.iter().any(|edit| edit.range.start > edit.range.end) {
+                    log::warn!("Ignoring reversed edit range in willSaveWaitUntil response");
+                    continue;
+                }
+                let Some(edits) = store
+                    .update(cx, |store, cx| {
+                        let local = store.as_local_mut().context("Expected a local LSP store")?;
+                        anyhow::Ok(local.edits_from_lsp(
+                            &buffer,
+                            edits,
+                            server.server_id(),
+                            None,
+                            cx,
+                        ))
+                    })
+                    .and_then(|result| result)
+                    .log_err()
+                else {
+                    continue;
+                };
+                let Some(edits) = edits.await.context("mapping edits before saving").log_err()
+                else {
+                    continue;
+                };
+                buffer.update(cx, |buffer, cx| {
+                    if buffer.version() == version
+                        && !buffer.read_only()
+                        && File::from_dyn(buffer.file())
+                            .and_then(File::as_local)
+                            .is_some_and(|file| file.abs_path(cx) == path)
+                    {
+                        buffer.edit(edits, None, cx);
+                    }
+                });
+            }
+        }))
     }
 
     pub fn on_buffer_saved(
@@ -9926,6 +10463,7 @@ impl LspStore {
         // so every server of the worktree is a candidate.
         let servers_to_notify = local
             .language_servers_for_worktree(worktree_id)
+            .unique_by(|server| server.server_id())
             .filter_map(|server| {
                 let LanguageServerState::Running { adapter, .. } =
                     local.language_servers.get(&server.server_id())?
@@ -9939,7 +10477,7 @@ impl LspStore {
             .collect::<Vec<_>>();
         for (server, include_text) in servers_to_notify {
             let text = if include_text {
-                Some(buffer.read(cx).text())
+                Some(buffer.read(cx).text_snapshot().text_with_line_endings())
             } else {
                 None
             };
@@ -10067,6 +10605,37 @@ impl LspStore {
 
             anyhow::Ok(())
         })
+    }
+
+    pub fn notebook_language_servers(
+        &mut self,
+        notebook: &ProjectPath,
+        language: &Language,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Arc<LanguageServer>, Arc<CachedLspAdapter>)> {
+        let Some(local) = self.as_local_mut() else {
+            return Vec::new();
+        };
+        let Some(worktree) = local
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(notebook.worktree_id, cx)
+        else {
+            return Vec::new();
+        };
+        let directory = notebook
+            .path
+            .parent()
+            .map(Arc::from)
+            .unwrap_or_else(|| notebook.path.clone());
+        local.start_servers_for_language(
+            worktree,
+            directory,
+            language,
+            HashSet::default(),
+            LanguageServerStartMode::Automatic,
+            cx,
+        )
     }
 
     pub fn running_language_servers_for_local_buffer<'a>(
@@ -10623,13 +11192,19 @@ impl LspStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
         if let Some((client, project_id)) = self.upstream_client() {
+            let serialized = match self.serialize_symbol(symbol) {
+                Ok(serialized) => serialized,
+                Err(error) => return Task::ready(Err(error)),
+            };
+            let range = symbol.range.clone();
             let request = client.request(proto::OpenBufferForSymbol {
                 project_id,
-                symbol: Some(Self::serialize_symbol(symbol)),
+                symbol: Some(serialized),
             });
             cx.spawn(async move |this, cx| {
                 let response = request.await?;
                 let buffer_id = BufferId::new(response.buffer_id)?;
+                range.apply_remote_resolution(response)?;
                 this.update(cx, |this, cx| this.wait_for_remote_buffer(buffer_id, cx))?
                     .await
             })
@@ -10666,7 +11241,18 @@ impl LspStore {
                 return Task::ready(Err(anyhow!("invalid symbol path")));
             };
 
-            self.open_local_buffer_via_lsp(symbol_uri, symbol.source_language_server_id, cx)
+            let server_id = symbol.source_language_server_id;
+            if symbol.range().is_some() {
+                return self.open_local_buffer_via_lsp(symbol_uri, server_id, cx);
+            }
+            let resolve = self.resolve_workspace_symbol(symbol, &symbol_uri, cx);
+            cx.spawn(async move |this, cx| {
+                resolve?.await?;
+                this.update(cx, |this, cx| {
+                    this.open_local_buffer_via_lsp(symbol_uri, server_id, cx)
+                })?
+                .await
+            })
         } else {
             Task::ready(Err(anyhow!("no upstream client or local store")))
         }
@@ -10678,6 +11264,10 @@ impl LspStore {
         language_server_id: LanguageServerId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
+        if !matches!(abs_path.scheme(), "file" | "zip") {
+            return self.open_virtual_document(language_server_id, abs_path, cx);
+        }
+
         let path_style = self.worktree_store.read(cx).path_style();
         cx.spawn(async move |lsp_store, cx| {
             // Escape percent-encoded string.
@@ -10971,6 +11561,68 @@ impl LspStore {
                 &buffer_handle.read(cx).version(),
                 cx,
             ))
+        })
+    }
+
+    async fn handle_get_type_hierarchy(
+        store: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetTypeHierarchy>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetTypeHierarchyResponse> {
+        use proto::get_type_hierarchy::Direction;
+
+        let peer_id = envelope.original_sender_id().unwrap_or_default();
+        let request = envelope.payload;
+        let direction = match Direction::try_from(request.direction)? {
+            Direction::Supertypes => TypeHierarchyDirection::Supertypes,
+            Direction::Subtypes => TypeHierarchyDirection::Subtypes,
+        };
+        let position = request
+            .position
+            .and_then(deserialize_anchor)
+            .context("invalid type hierarchy position")?;
+        let buffer_id = BufferId::new(request.buffer_id)?;
+        let buffer = store.read_with(&cx, |store, cx| {
+            let buffer = store.buffer_store.read(cx).get_existing(buffer_id)?;
+            anyhow::ensure!(
+                !buffer.read(cx).file().is_some_and(|file| file.is_private()),
+                ErrorCode::UnsharedItem
+            );
+            Ok(buffer)
+        })?;
+        buffer
+            .update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&request.version))
+            })
+            .await?;
+        let position = buffer
+            .read_with(&cx, |buffer, _| {
+                buffer
+                    .can_resolve(&position)
+                    .then(|| position.to_point_utf16(buffer))
+            })
+            .context("unresolved type hierarchy position")?;
+        let Some(mut links) = store
+            .update(&mut cx, |store, cx| {
+                store.type_hierarchy_locations(&buffer, position, direction, cx)
+            })
+            .await?
+        else {
+            return Ok(proto::GetTypeHierarchyResponse::default());
+        };
+        store.update(&mut cx, |store, cx| {
+            links.retain(|link| {
+                !link
+                    .target
+                    .buffer
+                    .read(cx)
+                    .file()
+                    .is_some_and(|file| file.is_private())
+            });
+            Ok(proto::GetTypeHierarchyResponse {
+                supported: true,
+                links: location_links_to_proto(links, store, peer_id, cx),
+            })
         })
     }
 
@@ -11380,8 +12032,9 @@ impl LspStore {
                 .await?;
                 let for_server = semantic_tokens.for_server.map(LanguageServerId::from_proto);
                 lsp_store.update(&mut cx, |lsp_store, cx| {
-                    let semantic_tokens_task =
-                        lsp_store.fetch_semantic_tokens_for_buffer(&buffer, for_server, cx);
+                    let servers = lsp_store.semantic_token_servers_for_buffer(&buffer, cx);
+                    let semantic_tokens_task = lsp_store
+                        .fetch_semantic_tokens_for_buffer(&buffer, servers, for_server, cx);
                     lsp_store.serve_lsp_query::<SemanticTokensFull>(
                         server_id,
                         sender_id,
@@ -11499,61 +12152,10 @@ impl LspStore {
     async fn handle_rename_project_entry(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::RenameProjectEntry>,
-        mut cx: AsyncApp,
+        cx: AsyncApp,
     ) -> Result<proto::ProjectEntryResponse> {
-        let entry_id = ProjectEntryId::from_proto(envelope.payload.entry_id);
-        let new_worktree_id = WorktreeId::from_proto(envelope.payload.new_worktree_id);
-        let new_path =
-            RelPath::from_unix_str(&envelope.payload.new_path).context("invalid relative path")?;
-
-        let (worktree_store, old_worktree, new_worktree, old_entry) = this
-            .update(&mut cx, |this, cx| {
-                let (worktree, entry) = this
-                    .worktree_store
-                    .read(cx)
-                    .worktree_and_entry_for_id(entry_id, cx)?;
-                let new_worktree = this
-                    .worktree_store
-                    .read(cx)
-                    .worktree_for_id(new_worktree_id, cx)?;
-                Some((
-                    this.worktree_store.clone(),
-                    worktree,
-                    new_worktree,
-                    entry.clone(),
-                ))
-            })
-            .context("worktree not found")?;
-        let (old_abs_path, old_worktree_id) = old_worktree.read_with(&cx, |worktree, _| {
-            (worktree.absolutize(&old_entry.path), worktree.id())
-        });
-        let new_abs_path =
-            new_worktree.read_with(&cx, |worktree, _| worktree.absolutize(&new_path));
-
-        let _transaction = Self::will_rename_entry(
-            this.downgrade(),
-            old_worktree_id,
-            &old_abs_path,
-            &new_abs_path,
-            old_entry.is_dir(),
-            cx.clone(),
-        )
-        .await;
-        let response = WorktreeStore::handle_rename_project_entry(
-            worktree_store,
-            envelope.payload,
-            cx.clone(),
-        )
-        .await;
-        this.read_with(&cx, |this, _| {
-            this.did_rename_entry(
-                old_worktree_id,
-                &old_abs_path,
-                &new_abs_path,
-                old_entry.is_dir(),
-            );
-        });
-        response
+        let worktrees = this.read_with(&cx, |store, _| store.worktree_store.clone());
+        WorktreeStore::handle_rename_project_entry(worktrees, envelope.payload, cx).await
     }
 
     async fn handle_update_diagnostic_summary(
@@ -12032,137 +12634,211 @@ impl LspStore {
         })
     }
 
-    pub(super) fn did_rename_entry(
+    pub(super) fn file_operation(
         &self,
+        operation: FileOperation,
         worktree_id: WorktreeId,
-        old_path: &Path,
-        new_path: &Path,
+        path: &Path,
         is_dir: bool,
-    ) {
-        maybe!({
-            let local_store = self.as_local()?;
-
-            let old_uri = lsp::Uri::from_file_path(old_path)
-                .ok()
-                .map(|uri| uri.to_string())?;
-            let new_uri = lsp::Uri::from_file_path(new_path)
-                .ok()
-                .map(|uri| uri.to_string())?;
-
-            for language_server in local_store.language_servers_for_worktree(worktree_id) {
-                let Some(filter) = local_store
-                    .language_server_paths_watched_for_rename
-                    .get(&language_server.server_id())
-                else {
-                    continue;
-                };
-
-                if filter.should_send_did_rename(&old_uri, is_dir) {
-                    language_server
-                        .notify::<DidRenameFiles>(RenameFilesParams {
-                            files: vec![FileRename {
-                                old_uri: old_uri.clone(),
-                                new_uri: new_uri.clone(),
-                            }],
-                        })
-                        .ok();
-                }
+        cx: &App,
+    ) -> Option<FileOperationTask> {
+        let local = self.as_local()?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for server in local
+            .language_servers_for_worktree(worktree_id)
+            .unique_by(|server| server.server_id())
+        {
+            let Some(filters) = local.file_operation_filters.get(&server.server_id()) else {
+                continue;
+            };
+            let (will, did) = match operation {
+                FileOperation::Create => (&filters.will_create, &filters.did_create),
+                FileOperation::Delete => (&filters.will_delete, &filters.did_delete),
+            };
+            if will.iter().any(|predicate| predicate.eval(path, is_dir)) {
+                before.push(server.clone());
             }
-            Some(())
-        });
+            if did.iter().any(|predicate| predicate.eval(path, is_dir)) {
+                after.push(server.clone());
+            }
+        }
+        if before.is_empty() && after.is_empty() {
+            return None;
+        }
+        let uri = file_path_to_lsp_url(path).log_err()?.to_string();
+        let timeout = Self::file_operation_timeout(cx);
+        let store = local.weak.clone();
+        let mut cx = cx.to_async();
+        Some(
+            async move {
+                let create_params = {
+                    let uri = uri.clone();
+                    move || lsp::CreateFilesParams {
+                        files: vec![lsp::FileCreate { uri: uri.clone() }],
+                    }
+                };
+                let delete_params = move || lsp::DeleteFilesParams {
+                    files: vec![lsp::FileDelete { uri: uri.clone() }],
+                };
+                let start = Instant::now();
+                for server in before {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let edit = match operation {
+                        FileOperation::Create => {
+                            server
+                                .request::<lsp::WillCreateFiles>(create_params(), remaining)
+                                .await
+                        }
+                        FileOperation::Delete => {
+                            server
+                                .request::<lsp::WillDeleteFiles>(delete_params(), remaining)
+                                .await
+                        }
+                    };
+                    if let Some(edit) = edit
+                        .into_response()
+                        .context("requesting workspace edits before a file operation")
+                        .log_err()
+                        .flatten()
+                    {
+                        let Some(store) = store.upgrade() else { break };
+                        let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
+                            store.clone(),
+                            edit,
+                            true,
+                            server,
+                            &mut cx,
+                        )
+                        .await
+                        .context("applying edits before a file operation")
+                        .log_err() else {
+                            continue;
+                        };
+                        store.update(&mut cx, |_, cx| {
+                            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction))
+                        });
+                    }
+                }
+                Ok(Box::new(move || {
+                    for server in after {
+                        match operation {
+                            FileOperation::Create => {
+                                server.notify::<lsp::notification::DidCreateFiles>(create_params())
+                            }
+                            FileOperation::Delete => {
+                                server.notify::<lsp::notification::DidDeleteFiles>(delete_params())
+                            }
+                        }
+                        .log_err();
+                    }
+                }) as Box<dyn FnOnce()>)
+            }
+            .boxed_local(),
+        )
     }
 
-    pub(super) fn will_rename_entry(
-        this: WeakEntity<Self>,
-        worktree_id: WorktreeId,
+    pub(super) fn rename_operation(
+        &self,
+        old_worktree_id: WorktreeId,
+        new_worktree_id: WorktreeId,
         old_path: &Path,
         new_path: &Path,
         is_dir: bool,
-        cx: AsyncApp,
-    ) -> Task<ProjectTransaction> {
-        let old_uri = lsp::Uri::from_file_path(old_path)
-            .ok()
-            .map(|uri| uri.to_string());
-        let new_uri = lsp::Uri::from_file_path(new_path)
-            .ok()
-            .map(|uri| uri.to_string());
-        cx.spawn(async move |cx| {
-            let mut tasks = vec![];
-            this.update(cx, |this, cx| {
-                let local_store = this.as_local()?;
-                let old_uri = old_uri?;
-                let new_uri = new_uri?;
-                for language_server in local_store.language_servers_for_worktree(worktree_id) {
-                    let Some(filter) = local_store
-                        .language_server_paths_watched_for_rename
-                        .get(&language_server.server_id())
+        cx: &App,
+    ) -> Option<FileOperationTask<ProjectTransaction>> {
+        let local = self.as_local()?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let matches = |predicate: &FileOperationPredicate| {
+            predicate.eval(old_path, is_dir) || predicate.eval(new_path, is_dir)
+        };
+        for server in local
+            .language_servers_for_worktree(old_worktree_id)
+            .chain(local.language_servers_for_worktree(new_worktree_id))
+            .unique_by(|server| server.server_id())
+        {
+            let Some(filters) = local.file_operation_filters.get(&server.server_id()) else {
+                continue;
+            };
+            if filters.will_rename.iter().any(matches) {
+                before.push(server.clone());
+            }
+            if filters.did_rename.iter().any(matches) {
+                after.push(server.clone());
+            }
+        }
+        if before.is_empty() && after.is_empty() {
+            return None;
+        }
+        let params = RenameFilesParams {
+            files: vec![FileRename {
+                old_uri: file_path_to_lsp_url(old_path).log_err()?.to_string(),
+                new_uri: file_path_to_lsp_url(new_path).log_err()?.to_string(),
+            }],
+        };
+        let store = local.weak.clone();
+        let timeout = Self::file_operation_timeout(cx);
+        let mut cx = cx.to_async();
+        Some(
+            async move {
+                let mut merged = ProjectTransaction::default();
+                let start = Instant::now();
+                for server in before {
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Some(edit) = server
+                        .request::<WillRenameFiles>(params.clone(), remaining)
+                        .await
+                        .into_response()
+                        .context("requesting edits before rename")
+                        .log_err()
+                        .flatten()
                     else {
                         continue;
                     };
-
-                    if !filter.should_send_will_rename(&old_uri, is_dir) {
-                        continue;
-                    }
-                    let request_timeout = ProjectSettings::get_global(cx)
-                        .global_lsp_settings
-                        .get_request_timeout();
-
-                    let apply_edit = cx.spawn({
-                        let old_uri = old_uri.clone();
-                        let new_uri = new_uri.clone();
-                        let language_server = language_server.clone();
-                        async move |this, cx| {
-                            let edit = language_server
-                                .request::<WillRenameFiles>(
-                                    RenameFilesParams {
-                                        files: vec![FileRename { old_uri, new_uri }],
-                                    },
-                                    request_timeout,
-                                )
-                                .await
-                                .into_response()
-                                .context("will rename files")
-                                .log_err()
-                                .flatten()?;
-
-                            LocalLspStore::deserialize_workspace_edit(
-                                this.upgrade()?,
-                                edit,
-                                false,
-                                language_server.clone(),
-                                cx,
-                            )
-                            .await
-                            .ok()
-                        }
-                    });
-                    tasks.push(apply_edit);
-                }
-                Some(())
-            })
-            .ok()
-            .flatten();
-            let mut merged_transaction = ProjectTransaction::default();
-            for task in tasks {
-                // Await on tasks sequentially so that the order of application of edits is deterministic
-                // (at least with regards to the order of registration of language servers)
-                if let Some(transaction) = task.await {
-                    for (buffer, buffer_transaction) in transaction.0 {
-                        merged_transaction.0.insert(buffer, buffer_transaction);
+                    let Some(store) = store.upgrade() else { break };
+                    if let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
+                        store, edit, false, server, &mut cx,
+                    )
+                    .await
+                    .context("applying edits before rename")
+                    .log_err()
+                    {
+                        merged.0.extend(transaction.0);
                     }
                 }
+                Ok(Box::new(move || {
+                    for server in after {
+                        server.notify::<DidRenameFiles>(params.clone()).log_err();
+                    }
+                    merged
+                })
+                    as Box<dyn FnOnce() -> ProjectTransaction>)
             }
-            merged_transaction
-        })
+            .boxed_local(),
+        )
     }
 
     fn lsp_notify_abs_paths_changed(
         &mut self,
         server_id: LanguageServerId,
+        abs_path: &Path,
         changes: Vec<PathEvent>,
-    ) {
-        maybe!({
-            let server = self.language_server_for_id(server_id)?;
+    ) -> Option<()> {
+        let local = self.as_local_mut()?;
+        let server = local.language_server_for_id(server_id);
+        let (globs, _) = local
+            .language_server_watched_paths
+            .get_mut(&server_id)?
+            .abs_paths
+            .get_mut(abs_path)?;
+        if let Some(server) = server {
             let changes = changes
                 .into_iter()
                 .filter_map(|event| {
@@ -12173,6 +12849,9 @@ impl LspStore {
                             lsp::FileChangeType::CHANGED
                         }
                     };
+                    if !globs.is_match(event.path.strip_prefix(abs_path).ok()?, typ) {
+                        return None;
+                    }
                     Some(lsp::FileEvent {
                         uri: file_path_to_lsp_url(&event.path).log_err()?,
                         typ,
@@ -12184,10 +12863,10 @@ impl LspStore {
                     .notify::<lsp::notification::DidChangeWatchedFiles>(
                         lsp::DidChangeWatchedFilesParams { changes },
                     )
-                    .ok();
+                    .log_err();
             }
-            Some(())
-        });
+        }
+        Some(())
     }
 
     pub fn language_server_for_id(&self, id: LanguageServerId) -> Option<Arc<LanguageServer>> {
@@ -12576,23 +13255,20 @@ impl LspStore {
             }
             Ok(())
         })?;
+        let symbol = Symbol {
+            language_server_name: symbol.language_server_name,
+            source_worktree_id: symbol.source_worktree_id,
+            source_language_server_id: symbol.source_language_server_id,
+            path: symbol.path,
+            name: symbol.name,
+            kind: symbol.kind,
+            range: symbol.range,
+            label: CodeLabel::default(),
+            container_name: symbol.container_name,
+        };
+        let needs_range = symbol.range().is_none();
         let buffer = this
-            .update(&mut cx, |this, cx| {
-                this.open_buffer_for_symbol(
-                    &Symbol {
-                        language_server_name: symbol.language_server_name,
-                        source_worktree_id: symbol.source_worktree_id,
-                        source_language_server_id: symbol.source_language_server_id,
-                        path: symbol.path,
-                        name: symbol.name,
-                        kind: symbol.kind,
-                        range: symbol.range,
-                        label: CodeLabel::default(),
-                        container_name: symbol.container_name,
-                    },
-                    cx,
-                )
-            })
+            .update(&mut cx, |this, cx| this.open_buffer_for_symbol(&symbol, cx))
             .await?;
 
         this.update(&mut cx, |this, cx| {
@@ -12610,7 +13286,16 @@ impl LspStore {
                     })
                     .detach_and_log_err(cx);
                 let buffer_id = buffer.read(cx).remote_id().to_proto();
-                Ok(proto::OpenBufferForSymbolResponse { buffer_id })
+                let (start, end) = if needs_range {
+                    symbol.range.to_proto_points()
+                } else {
+                    (None, None)
+                };
+                Ok(proto::OpenBufferForSymbolResponse {
+                    buffer_id,
+                    start,
+                    end,
+                })
             }
         })
     }
@@ -12634,7 +13319,12 @@ impl LspStore {
             .await?;
 
         Ok(proto::GetProjectSymbolsResponse {
-            symbols: symbols.iter().map(Self::serialize_symbol).collect(),
+            symbols: this.read_with(&cx, |this, _| {
+                symbols
+                    .iter()
+                    .map(|symbol| this.serialize_symbol(symbol))
+                    .collect::<Result<_>>()
+            })?,
         })
     }
 
@@ -13166,9 +13856,7 @@ impl LspStore {
             });
         }
         local.language_server_watched_paths.remove(&server_id);
-        local
-            .language_server_paths_watched_for_rename
-            .remove(&server_id);
+        local.file_operation_filters.remove(&server_id);
         local
             .language_server_dynamic_registrations
             .remove(&server_id);
@@ -13743,6 +14431,16 @@ impl LspStore {
             .initial_server_capabilities
             .insert(server_id, server_capabilities.clone());
 
+        if let Some(options) = language_server.notebook_document_sync() {
+            local
+                .language_server_dynamic_registrations
+                .entry(server_id)
+                .or_default()
+                .notebooks
+                .register(None, options.clone())
+                .log_err();
+        }
+
         let workspace_diagnostics_refresh_tasks = server_capabilities
             .diagnostic_provider
             .clone()
@@ -13764,22 +14462,14 @@ impl LspStore {
             },
         );
         local.update_binary_status(adapter.name(), BinaryStatus::None);
-        if let Some(file_ops_caps) = language_server
-            .capabilities()
+        if let Some(options) = server_capabilities
             .workspace
             .as_ref()
-            .and_then(|ws| ws.file_operations.as_ref())
+            .and_then(|workspace| workspace.file_operations.as_ref())
         {
-            let did_rename_caps = file_ops_caps.did_rename.as_ref();
-            let will_rename_caps = file_ops_caps.will_rename.as_ref();
-            if did_rename_caps.or(will_rename_caps).is_some() {
-                let watcher = RenamePathsWatchedForServer::default()
-                    .with_did_rename_patterns(did_rename_caps)
-                    .with_will_rename_patterns(will_rename_caps);
-                local
-                    .language_server_paths_watched_for_rename
-                    .insert(server_id, watcher);
-            }
+            local
+                .file_operation_filters
+                .insert(server_id, FileOperationFilters::new(options));
         }
 
         self.language_server_statuses.insert(
@@ -13872,7 +14562,6 @@ impl LspStore {
                 {
                     continue;
                 }
-                // didOpen
                 let file = match file.as_local() {
                     Some(file) => file,
                     None => continue,
@@ -13891,39 +14580,9 @@ impl LspStore {
                         }
                     };
 
-                    let versions = local
-                        .buffer_snapshots
-                        .entry(buffer_id)
-                        .or_default()
-                        .entry(server_id)
-                        .and_modify(|_| {
-                            assert!(
-                            false,
-                            "There should not be an existing snapshot for a newly inserted buffer"
-                        )
-                        })
-                        .or_insert_with(|| {
-                            vec![LspBufferSnapshot {
-                                version: 0,
-                                snapshot: buffer.text_snapshot(),
-                            }]
-                        });
-
-                    let snapshot = versions.last().unwrap();
-                    let version = snapshot.version;
-                    let initial_snapshot = &snapshot.snapshot;
-                    language_server.register_buffer(
-                        uri,
-                        adapter.language_id(&language.name()),
-                        version,
-                        initial_snapshot.text_with_line_endings(),
-                    );
-                    buffer_paths_registered.push((buffer_id, abs_path));
-                    local
-                        .buffers_opened_in_servers
-                        .entry(buffer_id)
-                        .or_default()
-                        .insert(server_id);
+                    if local.attach_buffer_to_server(buffer, &uri, &adapter, &language_server, cx) {
+                        buffer_paths_registered.push((buffer_id, abs_path));
+                    }
                 }
                 buffer_handle.update(cx, |buffer, cx| {
                     buffer.set_completion_triggers(
@@ -14166,7 +14825,7 @@ impl LspStore {
                                 PathChange::Updated => lsp::FileChangeType::CHANGED,
                                 PathChange::AddedOrUpdated => lsp::FileChangeType::CHANGED,
                             };
-                            if !watched_paths.is_match(path.as_std_path()) {
+                            if !watched_paths.is_match(path.as_std_path(), typ) {
                                 return None;
                             }
                             let uri = lsp::Uri::from_file_path(
@@ -14204,21 +14863,17 @@ impl LspStore {
         })
     }
 
-    fn serialize_symbol(symbol: &Symbol) -> proto::Symbol {
+    fn serialize_symbol(&self, symbol: &Symbol) -> Result<proto::Symbol> {
+        let (start, end) = symbol.range.to_proto_points();
         let mut result = proto::Symbol {
             language_server_name: symbol.language_server_name.0.to_string(),
             source_worktree_id: symbol.source_worktree_id.to_proto(),
             language_server_id: symbol.source_language_server_id.to_proto(),
             name: symbol.name.clone(),
             kind: symbol.kind.to_proto(),
-            start: Some(proto::PointUtf16 {
-                row: symbol.range.start.0.row,
-                column: symbol.range.start.0.column,
-            }),
-            end: Some(proto::PointUtf16 {
-                row: symbol.range.end.0.row,
-                column: symbol.range.end.0.column,
-            }),
+            start,
+            end,
+            resolve_data: self.workspace_symbol_resolve_data(symbol)?,
             worktree_id: Default::default(),
             path: Default::default(),
             signature: Default::default(),
@@ -14237,7 +14892,7 @@ impl LspStore {
                 result.signature = signature.to_vec();
             }
         }
-        result
+        Ok(result)
     }
 
     fn deserialize_symbol(serialized_symbol: proto::Symbol) -> Result<CoreSymbol> {
@@ -14262,8 +14917,11 @@ impl LspStore {
             }
         };
 
-        let start = serialized_symbol.start.context("invalid start")?;
-        let end = serialized_symbol.end.context("invalid end")?;
+        let range = SymbolRange::from_proto(
+            serialized_symbol.start,
+            serialized_symbol.end,
+            serialized_symbol.resolve_data,
+        )?;
         Ok(CoreSymbol {
             language_server_name: LanguageServerName(serialized_symbol.language_server_name.into()),
             source_worktree_id,
@@ -14272,8 +14930,7 @@ impl LspStore {
             ),
             path,
             name: serialized_symbol.name,
-            range: Unclipped(PointUtf16::new(start.row, start.column))
-                ..Unclipped(PointUtf16::new(end.row, end.column)),
+            range,
             kind,
             container_name: serialized_symbol.container_name,
         })
@@ -14467,13 +15124,14 @@ impl LspStore {
             lsp_data.remove_server_data(for_server);
         }
         if let Some(local) = self.as_local_mut() {
+            local
+                .virtual_documents
+                .retain(|(server_id, _), _| *server_id != for_server);
+            local.clear_server_documents(for_server);
             local.buffer_pull_diagnostics_result_ids.remove(&for_server);
             local
                 .workspace_pull_diagnostics_result_ids
                 .remove(&for_server);
-            for buffer_servers in local.buffers_opened_in_servers.values_mut() {
-                buffer_servers.remove(&for_server);
-            }
         }
     }
 
@@ -15773,7 +16431,23 @@ fn buffer_supports_lsp_range_formatting(
     server: &LanguageServer,
     cx: &App,
 ) -> bool {
-    text_document_capabilities_for_buffer(
+    range_formatting_method_for_buffer(local, buffer, adapter, server, 1, cx).is_some()
+}
+
+enum RangeFormattingMethod {
+    Range,
+    Ranges,
+}
+
+fn range_formatting_method_for_buffer(
+    local: &LocalLspStore,
+    buffer: &Buffer,
+    adapter: &CachedLspAdapter,
+    server: &LanguageServer,
+    range_count: usize,
+    cx: &App,
+) -> Option<RangeFormattingMethod> {
+    let supports_range = text_document_capabilities_for_buffer(
         local,
         "textDocument/rangeFormatting",
         buffer,
@@ -15783,7 +16457,36 @@ fn buffer_supports_lsp_range_formatting(
     )
     .any(|capabilities| {
         server_capabilities_support_range_formatting(capabilities.server_capabilities)
-    })
+    });
+    if supports_range && range_count == 1 {
+        return Some(RangeFormattingMethod::Range);
+    }
+    let supports_ranges = server.supports_ranges_formatting()
+        || local
+            .language_server_dynamic_registrations
+            .get(&server.server_id())
+            .is_some_and(|registrations| {
+                let explicit = registrations
+                    .text_documents
+                    .get("textDocument/rangesFormatting")
+                    .into_iter()
+                    .flat_map(|providers| providers.values());
+                let single = registrations
+                    .text_documents
+                    .get("textDocument/rangeFormatting");
+                let with_ranges_support = registrations
+                    .range_formatting_with_ranges_support
+                    .iter()
+                    .filter_map(|id| single?.get(id));
+                explicit.chain(with_ranges_support).any(|provider| {
+                    dynamic_text_document_registration_allows_buffer(provider, buffer, adapter, cx)
+                })
+            });
+    if supports_ranges {
+        Some(RangeFormattingMethod::Ranges)
+    } else {
+        supports_range.then_some(RangeFormattingMethod::Range)
+    }
 }
 
 fn completion_trigger_characters_for_buffer(
@@ -16493,53 +17196,50 @@ enum LanguageServerQueryOutcome<T> {
 }
 
 #[derive(Default)]
-struct RenamePathsWatchedForServer {
-    did_rename: Vec<RenameActionPredicate>,
-    will_rename: Vec<RenameActionPredicate>,
+struct FileOperationFilters {
+    will_create: Vec<FileOperationPredicate>,
+    did_create: Vec<FileOperationPredicate>,
+    will_rename: Vec<FileOperationPredicate>,
+    did_rename: Vec<FileOperationPredicate>,
+    will_delete: Vec<FileOperationPredicate>,
+    did_delete: Vec<FileOperationPredicate>,
 }
 
-impl RenamePathsWatchedForServer {
-    fn with_did_rename_patterns(
-        mut self,
-        did_rename: Option<&FileOperationRegistrationOptions>,
-    ) -> Self {
-        if let Some(did_rename) = did_rename {
-            self.did_rename = did_rename
-                .filters
+impl FileOperationFilters {
+    fn new(options: &lsp::WorkspaceFileOperationsServerCapabilities) -> Self {
+        fn compile(
+            options: &Option<FileOperationRegistrationOptions>,
+        ) -> Vec<FileOperationPredicate> {
+            options
                 .iter()
+                .flat_map(|options| &options.filters)
+                .filter(|filter| {
+                    filter
+                        .scheme
+                        .as_deref()
+                        .is_none_or(|scheme| scheme.eq_ignore_ascii_case("file"))
+                })
                 .filter_map(|filter| filter.try_into().log_err())
-                .collect();
+                .collect()
         }
-        self
-    }
-    fn with_will_rename_patterns(
-        mut self,
-        will_rename: Option<&FileOperationRegistrationOptions>,
-    ) -> Self {
-        if let Some(will_rename) = will_rename {
-            self.will_rename = will_rename
-                .filters
-                .iter()
-                .filter_map(|filter| filter.try_into().log_err())
-                .collect();
+        Self {
+            will_create: compile(&options.will_create),
+            did_create: compile(&options.did_create),
+            will_rename: compile(&options.will_rename),
+            did_rename: compile(&options.did_rename),
+            will_delete: compile(&options.will_delete),
+            did_delete: compile(&options.did_delete),
         }
-        self
-    }
-
-    fn should_send_did_rename(&self, path: &str, is_dir: bool) -> bool {
-        self.did_rename.iter().any(|pred| pred.eval(path, is_dir))
-    }
-    fn should_send_will_rename(&self, path: &str, is_dir: bool) -> bool {
-        self.will_rename.iter().any(|pred| pred.eval(path, is_dir))
     }
 }
 
-impl TryFrom<&FileOperationFilter> for RenameActionPredicate {
+impl TryFrom<&FileOperationFilter> for FileOperationPredicate {
     type Error = globset::Error;
     fn try_from(ops: &FileOperationFilter) -> Result<Self, globset::Error> {
         Ok(Self {
             kind: ops.pattern.matches.clone(),
             glob: GlobBuilder::new(&ops.pattern.glob)
+                .literal_separator(true)
                 .case_insensitive(
                     ops.pattern
                         .options
@@ -16551,14 +17251,13 @@ impl TryFrom<&FileOperationFilter> for RenameActionPredicate {
         })
     }
 }
-struct RenameActionPredicate {
+struct FileOperationPredicate {
     glob: GlobMatcher,
     kind: Option<FileOperationPatternKind>,
 }
 
-impl RenameActionPredicate {
-    // Returns true if language server should be notified
-    fn eval(&self, path: &str, is_dir: bool) -> bool {
+impl FileOperationPredicate {
+    fn eval(&self, path: &Path, is_dir: bool) -> bool {
         self.kind.as_ref().is_none_or(|kind| {
             let expected_kind = if is_dir {
                 FileOperationPatternKind::Folder
@@ -16579,23 +17278,22 @@ struct LanguageServerWatchedPaths {
 #[derive(Default)]
 struct LazyGlobSet {
     /// Globs keyed by registration ID.
-    globs: HashMap<String, Vec<Glob>>,
-    /// Compiled from `globs`, lazily on `is_match`. `None` when stale.
-    compiled: Option<GlobSet>,
+    globs: HashMap<String, Vec<(Glob, lsp::WatchKind)>>,
+    compiled: HashMap<lsp::WatchKind, GlobSet>,
 }
 
 impl LazyGlobSet {
-    fn add(&mut self, registration_id: &str, glob: Glob) {
+    fn add(&mut self, registration_id: &str, glob: Glob, kind: lsp::WatchKind) {
         self.globs
             .entry(registration_id.to_string())
             .or_default()
-            .push(glob);
-        self.compiled = None;
+            .push((glob, kind));
+        self.compiled.clear();
     }
 
     fn remove(&mut self, registration_id: &str) {
         if self.globs.remove(registration_id).is_some() {
-            self.compiled = None;
+            self.compiled.clear();
         }
     }
 
@@ -16603,11 +17301,19 @@ impl LazyGlobSet {
         self.globs.is_empty()
     }
 
-    fn is_match<P: AsRef<Path>>(&mut self, path: P) -> bool {
-        let compiled = self.compiled.get_or_insert_with(|| {
+    fn is_match(&mut self, path: &Path, change: lsp::FileChangeType) -> bool {
+        let kind = match change {
+            lsp::FileChangeType::CREATED => lsp::WatchKind::Create,
+            lsp::FileChangeType::CHANGED => lsp::WatchKind::Change,
+            lsp::FileChangeType::DELETED => lsp::WatchKind::Delete,
+            _ => return false,
+        };
+        let compiled = self.compiled.entry(kind).or_insert_with(|| {
             let mut builder = GlobSetBuilder::new();
-            for glob in self.globs.values().flatten() {
-                builder.add(glob.clone());
+            for (glob, kinds) in self.globs.values().flatten() {
+                if kinds.contains(kind) {
+                    builder.add(glob.clone());
+                }
             }
             builder.build().log_err().unwrap_or_default()
         });
@@ -16635,35 +17341,15 @@ impl LanguageServerWatchedPaths {
                         })
                         .await;
                     while let Some(update) = push_updates.0.next().await {
-                        let action = lsp_store
+                        lsp_store
                             .update(cx, |this, _| {
-                                let Some(local) = this.as_local_mut() else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some(watcher) = local
-                                    .language_server_watched_paths
-                                    .get_mut(&language_server_id)
-                                else {
-                                    return ControlFlow::Break(());
-                                };
-                                let Some((globs, _)) = watcher.abs_paths.get_mut(&abs_path) else {
-                                    return ControlFlow::Break(());
-                                };
-                                let matching_entries = update
-                                    .into_iter()
-                                    .filter(|event| globs.is_match(&event.path))
-                                    .collect::<Vec<_>>();
                                 this.lsp_notify_abs_paths_changed(
                                     language_server_id,
-                                    matching_entries,
-                                );
-                                ControlFlow::Continue(())
+                                    &abs_path,
+                                    update,
+                                )
                             })
-                            .ok()?;
-
-                        if action.is_break() {
-                            break;
-                        }
+                            .ok()??;
                     }
                     Some(())
                 })
@@ -16671,6 +17357,13 @@ impl LanguageServerWatchedPaths {
             }
         })
     }
+}
+
+struct OpenedDocument {
+    context: DocumentSelectorContext,
+    // A didOpen-only registration can outlive the editor handle. Keep the URI and
+    // version until the server accepts didClose, without retaining the buffer.
+    detached_version: Option<i32>,
 }
 
 struct LspBufferSnapshot {
@@ -17693,6 +18386,31 @@ mod tests {
     use gpui::TestAppContext;
     use settings::SettingsStore;
     use text::Point;
+
+    #[test]
+    fn configuration_sections_support_nested_and_literal_keys() {
+        let config = serde_json::json!({"go": {"format": true, "path": 1}, "go.path": 2});
+        assert_eq!(
+            workspace_configuration_section(&config, None),
+            Some(&config)
+        );
+        assert_eq!(
+            workspace_configuration_section(&config, Some("")),
+            Some(&config)
+        );
+        assert_eq!(
+            workspace_configuration_section(&config, Some("go.format")),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(
+            workspace_configuration_section(&config, Some("go.path")),
+            Some(&Value::from(2))
+        );
+        assert_eq!(
+            workspace_configuration_section(&config, Some("go.missing")),
+            None
+        );
+    }
 
     #[gpui::test]
     fn test_inlay_hint_server_removal_retires_ids_and_resolves(cx: &mut TestAppContext) {
@@ -18913,8 +19631,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_license_is_logged_without_retriggering_diagnostics() {
+        let error = anyhow::Error::new(lsp::ResponseError::new(
+            lsp::ResponseErrorCode::from(-32802),
+            "No active license for GoLand",
+        ))
+        .context("request via goland failed");
+        assert!(should_log_lsp_response_error(&error));
+        assert!(!lsp_pull_cancelled_with_retrigger(&error));
+    }
+
+    #[test]
     fn should_log_lsp_response_error_suppresses_denied_requests() {
         assert!(!should_log_lsp_response_error(&server_cancellation(None)));
+        assert!(!should_log_lsp_response_error(&anyhow::Error::new(
+            lsp::ResponseError::new(
+                lsp::ResponseErrorCode::ServerCancelled,
+                "Cancelled request for LICENSE",
+            )
+        )));
+        assert!(!should_log_lsp_response_error(&anyhow::Error::new(
+            lsp::ResponseError::new(lsp::ResponseErrorCode::RequestCancelled, "cancelled")
+        )));
         assert!(!should_log_lsp_response_error(&anyhow::Error::new(
             lsp::ResponseError::new(
                 lsp::ResponseErrorCode::ContentModified,

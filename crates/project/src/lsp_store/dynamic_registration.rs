@@ -15,8 +15,9 @@ use lsp::{
 };
 
 use crate::lsp_store::{
-    CompiledDocumentSelector, LanguageServerState, LspStore, RenamePathsWatchedForServer,
+    CompiledDocumentSelector, FileOperationFilters, LanguageServerState, LspStore,
     completion_trigger_characters_for_buffer, lsp_workspace_diagnostics_refresh,
+    notebook::{self, NotebookRegistrations, NotebookSyncChanged},
 };
 
 #[derive(Debug)]
@@ -64,15 +65,44 @@ pub(super) type TextDocumentRegistrations =
 
 #[derive(Default, Debug)]
 pub(super) struct DynamicRegistrations {
+    pub(super) notebooks: NotebookRegistrations,
     pub(super) did_change_watched_files: HashSet<String>,
     pub(super) text_documents: TextDocumentRegistrations,
+    pub(super) text_document_content: HashMap<String, lsp::TextDocumentContentOptions>,
+    pub(super) type_hierarchy: HashMap<String, Option<CompiledDocumentSelector>>,
+    pub(super) range_formatting_with_ranges_support: HashSet<String>,
     workspace_folders: CapabilityRegistrations<lsp::WorkspaceFoldersServerCapabilities>,
     workspace_symbol: CapabilityRegistrations<OneOf<bool, lsp::WorkspaceSymbolOptions>>,
-    file_operations: CapabilityRegistrations<lsp::WorkspaceFileOperationsServerCapabilities>,
+    file_operations: HashMap<(String, String), lsp::WorkspaceFileOperationsServerCapabilities>,
     execute_command: CapabilityRegistrations<lsp::ExecuteCommandOptions>,
 }
 
 impl LspStore {
+    fn register_navigation_provider<T: Clone + PartialEq + serde::de::DeserializeOwned>(
+        &mut self,
+        server: &LanguageServer,
+        registration: lsp::Registration,
+        cx: &mut Context<Self>,
+        capability_of: impl Fn(&mut lsp::ServerCapabilities) -> &mut Option<T>,
+    ) -> Result<()> {
+        let selector = parse_text_document_registration(registration.register_options.as_ref())?;
+        let options = serde_json::from_value(
+            registration
+                .register_options
+                .unwrap_or(serde_json::Value::Bool(true)),
+        )?;
+        self.register_dynamic_text_document_capability(
+            server,
+            &registration.method,
+            registration.id,
+            options,
+            selector,
+            cx,
+            capability_of,
+        )?;
+        Ok(())
+    }
+
     fn register_dynamic_text_document_capability<T: Clone + PartialEq>(
         &mut self,
         server: &LanguageServer,
@@ -198,7 +228,23 @@ impl LspStore {
             .any(|remaining| remaining == &removed);
         let new_active_envelope = registrations
             .last()
-            .map(|(_, registration)| registration.server_capabilities.clone());
+            .map(|(_, registration)| registration.server_capabilities.clone())
+            .or_else(|| {
+                // Both formatting methods share one provider field, but registrations
+                // and their IDs belong to the individual methods.
+                let other_method = match unregistration.method.as_str() {
+                    "textDocument/rangeFormatting" => "textDocument/rangesFormatting",
+                    "textDocument/rangesFormatting" => "textDocument/rangeFormatting",
+                    _ => return None,
+                };
+                local
+                    .language_server_dynamic_registrations
+                    .get(&server_id)?
+                    .text_documents
+                    .get(other_method)?
+                    .last()
+                    .map(|(_, registration)| registration.server_capabilities.clone())
+            });
         let new_active = match new_active_envelope {
             Some(mut envelope) => capability_of(&mut envelope).take(),
             None => local
@@ -221,8 +267,8 @@ impl LspStore {
         }))
     }
 
-    /// `didChange` and `didSave` registrations both carry their options in
-    /// `textDocumentSync`, so they cannot share the per-field bookkeeping of
+    /// Document synchronization methods share `textDocumentSync`, so they
+    /// cannot use the per-field bookkeeping of
     /// [`Self::register_dynamic_text_document_capability`].
     fn register_dynamic_text_document_sync(
         &mut self,
@@ -258,7 +304,7 @@ impl LspStore {
                     },
                 },
             );
-        self.mirror_dynamic_text_document_sync(server, cx)
+        self.mirror_dynamic_text_document_sync(server, method, cx)
     }
 
     fn unregister_dynamic_text_document_sync(
@@ -283,17 +329,20 @@ impl LspStore {
             );
             return Ok(());
         }
-        self.mirror_dynamic_text_document_sync(server, cx)
+        self.mirror_dynamic_text_document_sync(server, &unregistration.method, cx)
     }
 
-    /// Mirrors the most recent `didChange` and `didSave` registrations (or the static
-    /// options, without any) into the server's merged capabilities, for consumers that
-    /// cannot evaluate document selectors.
     fn mirror_dynamic_text_document_sync(
         &mut self,
         server: &LanguageServer,
+        method: &str,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        // A single openClose flag cannot represent two independent sets of selectors.
+        if is_open_close_notification(method) {
+            self.notify_server_capabilities_updated(server, cx);
+            return Ok(());
+        }
         let server_id = server.server_id();
         let local = self.as_local().context("Expected LSP Store to be local")?;
         let mut initial_capabilities = local
@@ -319,6 +368,12 @@ impl LspStore {
         };
         if let Some(options) = latest_sync_options("textDocument/didChange") {
             sync_options.change = options.change;
+        }
+        if let Some(options) = latest_sync_options("textDocument/willSave") {
+            sync_options.will_save = options.will_save;
+        }
+        if let Some(options) = latest_sync_options("textDocument/willSaveWaitUntil") {
+            sync_options.will_save_wait_until = options.will_save_wait_until;
         }
         if let Some(options) = latest_sync_options("textDocument/didSave") {
             sync_options.save = options.save;
@@ -426,36 +481,52 @@ impl LspStore {
         Ok(Some(true))
     }
 
-    fn update_paths_watched_for_rename(&mut self, server: &LanguageServer) {
-        let Some(local) = self.as_local_mut() else {
-            return;
-        };
-        let watcher = server
-            .capabilities()
-            .workspace
-            .and_then(|workspace| workspace.file_operations)
-            .and_then(|file_operations| {
-                let did_rename_caps = file_operations.did_rename.as_ref();
-                let will_rename_caps = file_operations.will_rename.as_ref();
-                did_rename_caps.or(will_rename_caps)?;
-                Some(
-                    RenamePathsWatchedForServer::default()
-                        .with_did_rename_patterns(did_rename_caps)
-                        .with_will_rename_patterns(will_rename_caps),
-                )
-            });
-        match watcher {
-            Some(watcher) => {
-                local
-                    .language_server_paths_watched_for_rename
-                    .insert(server.server_id(), watcher);
-            }
-            None => {
-                local
-                    .language_server_paths_watched_for_rename
-                    .remove(&server.server_id());
+    fn update_file_operation_filters(
+        &mut self,
+        server: &LanguageServer,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let local = self.as_local_mut().context("Expected a local LSP store")?;
+        let server_id = server.server_id();
+        let mut merged = local
+            .initial_server_capabilities
+            .get(&server_id)
+            .and_then(|capabilities| capabilities.workspace.as_ref()?.file_operations.clone());
+        if let Some(registrations) = local.language_server_dynamic_registrations.get(&server_id) {
+            for options in registrations.file_operations.values() {
+                let capabilities = merged.get_or_insert_default();
+                for (target, source) in [
+                    (&mut capabilities.will_create, &options.will_create),
+                    (&mut capabilities.did_create, &options.did_create),
+                    (&mut capabilities.will_rename, &options.will_rename),
+                    (&mut capabilities.did_rename, &options.did_rename),
+                    (&mut capabilities.will_delete, &options.will_delete),
+                    (&mut capabilities.did_delete, &options.did_delete),
+                ] {
+                    if let Some(source) = source {
+                        target
+                            .get_or_insert_default()
+                            .filters
+                            .extend_from_slice(&source.filters);
+                    }
+                }
             }
         }
+        if let Some(options) = &merged {
+            local
+                .file_operation_filters
+                .insert(server_id, FileOperationFilters::new(options));
+        } else {
+            local.file_operation_filters.remove(&server_id);
+        }
+        server.update_capabilities(|capabilities| {
+            capabilities
+                .workspace
+                .get_or_insert_default()
+                .file_operations = merged;
+        });
+        self.notify_server_capabilities_updated(server, cx);
+        Ok(())
     }
 
     fn apply_completion_triggers(&self, server_id: LanguageServerId, cx: &mut Context<Self>) {
@@ -499,6 +570,37 @@ impl LspStore {
             .with_context(|| format!("no server {server_id} found"))?;
         let mut register_capability = |reg: lsp::Registration| -> Result<()> {
             match reg.method.as_str() {
+                notebook::SYNC_METHOD => {
+                    anyhow::ensure!(
+                        server.notebook_sync_enabled(),
+                        "notebook synchronization is disabled"
+                    );
+                    self.as_local_mut()
+                        .context("expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .notebooks
+                        .register(
+                            Some(reg.id),
+                            reg.register_options
+                                .context("missing notebook synchronization options")?,
+                        )?;
+                    cx.emit(NotebookSyncChanged);
+                }
+                "workspace/textDocumentContent" => {
+                    let options = serde_json::from_value(
+                        reg.register_options
+                            .context("missing text document content options")?,
+                    )?;
+                    self.as_local_mut()
+                        .context("expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .text_document_content
+                        .insert(reg.id, options);
+                }
                 "workspace/didChangeWatchedFiles" => {
                     if let Some(options) = reg.register_options {
                         let notify = if let Some(local_lsp_store) = self.as_local_mut() {
@@ -550,26 +652,47 @@ impl LspStore {
                         |capabilities| &mut capabilities.workspace_symbol_provider,
                     )?;
                 }
-                "workspace/fileOperations" => {
-                    if let Some(options) = reg.register_options {
-                        let caps = serde_json::from_value(options)?;
-                        if self.register_dynamic_capability(
-                            &server,
-                            &reg.method,
-                            reg.id,
-                            caps,
-                            cx,
-                            |registrations| &mut registrations.file_operations,
-                            |capabilities| {
-                                &mut capabilities
-                                    .workspace
-                                    .get_or_insert_default()
-                                    .file_operations
-                            },
-                        )? {
-                            self.update_paths_watched_for_rename(&server);
+                "workspace/fileOperations"
+                | "workspace/willCreateFiles"
+                | "workspace/didCreateFiles"
+                | "workspace/willRenameFiles"
+                | "workspace/didRenameFiles"
+                | "workspace/willDeleteFiles"
+                | "workspace/didDeleteFiles" => {
+                    let options = reg
+                        .register_options
+                        .context("file operations require filters")?;
+                    let mut capabilities =
+                        lsp::WorkspaceFileOperationsServerCapabilities::default();
+                    match reg.method.as_str() {
+                        "workspace/willCreateFiles" => {
+                            capabilities.will_create = Some(serde_json::from_value(options)?)
                         }
+                        "workspace/didCreateFiles" => {
+                            capabilities.did_create = Some(serde_json::from_value(options)?)
+                        }
+                        "workspace/willRenameFiles" => {
+                            capabilities.will_rename = Some(serde_json::from_value(options)?)
+                        }
+                        "workspace/didRenameFiles" => {
+                            capabilities.did_rename = Some(serde_json::from_value(options)?)
+                        }
+                        "workspace/willDeleteFiles" => {
+                            capabilities.will_delete = Some(serde_json::from_value(options)?)
+                        }
+                        "workspace/didDeleteFiles" => {
+                            capabilities.did_delete = Some(serde_json::from_value(options)?)
+                        }
+                        _ => capabilities = serde_json::from_value(options)?,
                     }
+                    self.as_local_mut()
+                        .context("Expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .file_operations
+                        .insert((reg.method, reg.id), capabilities);
+                    self.update_file_operation_filters(&server, cx)?;
                 }
                 "workspace/executeCommand" => {
                     if let Some(options) = reg.register_options {
@@ -585,19 +708,39 @@ impl LspStore {
                         )?;
                     }
                 }
-                "textDocument/rangeFormatting" => {
+                "textDocument/rangeFormatting" | "textDocument/rangesFormatting" => {
                     let document_selector =
                         parse_text_document_registration(reg.register_options.as_ref())?;
+                    let ranges_support = reg
+                        .register_options
+                        .as_ref()
+                        .and_then(|options| options.get("rangesSupport"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
                     let options = parse_register_capabilities(reg.register_options)?;
                     self.register_dynamic_text_document_capability(
                         &server,
                         &reg.method,
-                        reg.id,
+                        reg.id.clone(),
                         options,
                         document_selector,
                         cx,
                         |capabilities| &mut capabilities.document_range_formatting_provider,
                     )?;
+                    if reg.method == "textDocument/rangeFormatting" {
+                        let registrations = &mut self
+                            .as_local_mut()
+                            .context("Expected a local LSP store")?
+                            .language_server_dynamic_registrations
+                            .entry(server_id)
+                            .or_default()
+                            .range_formatting_with_ranges_support;
+                        if ranges_support {
+                            registrations.insert(reg.id);
+                        } else {
+                            registrations.remove(&reg.id);
+                        }
+                    }
                 }
                 "textDocument/onTypeFormatting" => {
                     let document_selector =
@@ -645,6 +788,25 @@ impl LspStore {
                         cx,
                         |capabilities| &mut capabilities.rename_provider,
                     )?;
+                }
+                "textDocument/inlineValue" => {
+                    let document_selector =
+                        parse_text_document_registration(reg.register_options.as_ref())?;
+                    let options = parse_register_capabilities(reg.register_options)?;
+                    if self
+                        .register_dynamic_text_document_capability(
+                            &server,
+                            &reg.method,
+                            reg.id,
+                            options,
+                            document_selector,
+                            cx,
+                            |capabilities| &mut capabilities.inline_value_provider,
+                        )?
+                        .applicability_may_have_changed()
+                    {
+                        cx.emit(super::LspStoreEvent::RefreshInlineValues);
+                    }
                 }
                 "textDocument/inlayHint" => {
                     let document_selector =
@@ -722,19 +884,57 @@ impl LspStore {
                         |capabilities| &mut capabilities.call_hierarchy_provider,
                     )?;
                 }
+                "textDocument/prepareTypeHierarchy" => {
+                    let selector = parse_text_document_registration(reg.register_options.as_ref())?
+                        .map(CompiledDocumentSelector::new)
+                        .transpose()?;
+                    self.as_local_mut()
+                        .context("Expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .type_hierarchy
+                        .insert(reg.id, selector);
+                }
                 "textDocument/definition" => {
-                    let document_selector =
-                        parse_text_document_registration(reg.register_options.as_ref())?;
-                    let options = parse_register_capabilities(reg.register_options)?;
-                    self.register_dynamic_text_document_capability(
-                        &server,
-                        &reg.method,
-                        reg.id,
-                        options,
-                        document_selector,
-                        cx,
-                        |capabilities| &mut capabilities.definition_provider,
-                    )?;
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.definition_provider
+                    })?
+                }
+                "textDocument/declaration" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.declaration_provider
+                    })?
+                }
+                "textDocument/typeDefinition" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.type_definition_provider
+                    })?
+                }
+                "textDocument/implementation" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.implementation_provider
+                    })?
+                }
+                "textDocument/references" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.references_provider
+                    })?
+                }
+                "textDocument/linkedEditingRange" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.linked_editing_range_provider
+                    })?
+                }
+                "textDocument/selectionRange" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.selection_range_provider
+                    })?
+                }
+                "textDocument/moniker" => {
+                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.moniker_provider
+                    })?
                 }
                 "textDocument/documentHighlight" => {
                     let document_selector =
@@ -754,6 +954,20 @@ impl LspStore {
                     {
                         self.refresh_document_highlights(Some(server_id), cx);
                     }
+                }
+                "textDocument/inlineCompletion" => {
+                    let document_selector =
+                        parse_text_document_registration(reg.register_options.as_ref())?;
+                    let options = parse_register_capabilities(reg.register_options)?;
+                    self.register_dynamic_text_document_capability(
+                        &server,
+                        &reg.method,
+                        reg.id,
+                        options,
+                        document_selector,
+                        cx,
+                        |capabilities| &mut capabilities.inline_completion_provider,
+                    )?;
                 }
                 "textDocument/completion" => {
                     if let Some(registration_options) = reg
@@ -833,6 +1047,28 @@ impl LspStore {
                             cx,
                         )?;
                     }
+                }
+                "textDocument/didOpen"
+                | "textDocument/didClose"
+                | "textDocument/willSave"
+                | "textDocument/willSaveWaitUntil" => {
+                    let selector = parse_text_document_registration(reg.register_options.as_ref())?;
+                    let mut options = lsp::TextDocumentSyncOptions::default();
+                    match reg.method.as_str() {
+                        "textDocument/willSave" => options.will_save = Some(true),
+                        "textDocument/willSaveWaitUntil" => {
+                            options.will_save_wait_until = Some(true)
+                        }
+                        _ => options.open_close = Some(true),
+                    }
+                    self.register_dynamic_text_document_sync(
+                        &server,
+                        &reg.method,
+                        reg.id,
+                        selector,
+                        options,
+                        cx,
+                    )?;
                 }
                 "textDocument/didSave" => {
                     let document_selector =
@@ -1019,7 +1255,12 @@ impl LspStore {
                         parse_text_document_registration(reg.register_options.as_ref())?;
                     if let Some(caps) = reg
                         .register_options
-                        .map(serde_json::from_value::<lsp::SemanticTokensRegistrationOptions>)
+                        .map(|mut options| {
+                            lsp::normalize_semantic_tokens_options(&mut options);
+                            serde_json::from_value::<lsp::SemanticTokensRegistrationOptions>(
+                                options,
+                            )
+                        })
                         .transpose()?
                     {
                         if self.register_dynamic_text_document_capability(
@@ -1047,6 +1288,7 @@ impl LspStore {
         // Keep valid siblings even when a batch is partially invalid, but report its failures
         // to the server rather than acknowledging the whole batch as successful.
         let mut registration_errors = Vec::new();
+        let mut refresh_documents = false;
         for registration in params.registrations {
             let method = registration.method.clone();
             let registration_id = registration.id.clone();
@@ -1054,7 +1296,12 @@ impl LspStore {
                 registration_errors.push(format!(
                     "server {server_id}, method {method}, registration {registration_id:?}: {error:#}"
                 ));
+            } else if is_open_close_notification(&method) {
+                refresh_documents = true;
             }
+        }
+        if refresh_documents {
+            self.refresh_document_sync(&server, cx)?;
         }
         if !registration_errors.is_empty() {
             anyhow::bail!(
@@ -1075,8 +1322,28 @@ impl LspStore {
         let server = self
             .language_server_for_id(server_id)
             .with_context(|| format!("no server {server_id} found"))?;
+        let mut refresh_documents = false;
         for unreg in params.unregisterations.iter() {
             match unreg.method.as_str() {
+                notebook::SYNC_METHOD => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) && registrations.notebooks.unregister(&unreg.id)
+                    {
+                        cx.emit(NotebookSyncChanged);
+                    }
+                }
+                "workspace/textDocumentContent" => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) {
+                        registrations.text_document_content.remove(&unreg.id);
+                    }
+                }
                 "workspace/didChangeWatchedFiles" => {
                     let notify = if let Some(local_lsp_store) = self.as_local_mut() {
                         local_lsp_store
@@ -1115,21 +1382,23 @@ impl LspStore {
                         |capabilities| &mut capabilities.workspace_symbol_provider,
                     )?;
                 }
-                "workspace/fileOperations" => {
-                    if self.unregister_dynamic_capability(
-                        &server,
-                        unreg,
-                        cx,
-                        |registrations| &mut registrations.file_operations,
-                        |capabilities| {
-                            &mut capabilities
-                                .workspace
-                                .get_or_insert_default()
-                                .file_operations
-                        },
-                    )? == Some(true)
+                "workspace/fileOperations"
+                | "workspace/willCreateFiles"
+                | "workspace/didCreateFiles"
+                | "workspace/willRenameFiles"
+                | "workspace/didRenameFiles"
+                | "workspace/willDeleteFiles"
+                | "workspace/didDeleteFiles" => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) && registrations
+                        .file_operations
+                        .remove(&(unreg.method.clone(), unreg.id.clone()))
+                        .is_some()
                     {
-                        self.update_paths_watched_for_rename(&server);
+                        self.update_file_operation_filters(&server, cx)?;
                     }
                 }
                 "workspace/executeCommand" => {
@@ -1141,7 +1410,18 @@ impl LspStore {
                         |capabilities| &mut capabilities.execute_command_provider,
                     )?;
                 }
-                "textDocument/rangeFormatting" => {
+                "textDocument/rangeFormatting" | "textDocument/rangesFormatting" => {
+                    if unreg.method == "textDocument/rangeFormatting"
+                        && let Some(registrations) = self.as_local_mut().and_then(|local| {
+                            local
+                                .language_server_dynamic_registrations
+                                .get_mut(&server_id)
+                        })
+                    {
+                        registrations
+                            .range_formatting_with_ranges_support
+                            .remove(&unreg.id);
+                    }
                     self.unregister_dynamic_text_document_capability(
                         &server,
                         unreg,
@@ -1189,12 +1469,77 @@ impl LspStore {
                         |capabilities| &mut capabilities.call_hierarchy_provider,
                     )?;
                 }
+                "textDocument/prepareTypeHierarchy" => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) {
+                        registrations.type_hierarchy.remove(&unreg.id);
+                    }
+                }
                 "textDocument/definition" => {
                     self.unregister_dynamic_text_document_capability(
                         &server,
                         unreg,
                         cx,
                         |capabilities| &mut capabilities.definition_provider,
+                    )?;
+                }
+                "textDocument/declaration" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.declaration_provider,
+                    )?;
+                }
+                "textDocument/typeDefinition" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.type_definition_provider,
+                    )?;
+                }
+                "textDocument/implementation" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.implementation_provider,
+                    )?;
+                }
+                "textDocument/references" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.references_provider,
+                    )?;
+                }
+                "textDocument/linkedEditingRange" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.linked_editing_range_provider,
+                    )?;
+                }
+                "textDocument/selectionRange" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.selection_range_provider,
+                    )?;
+                }
+                "textDocument/moniker" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.moniker_provider,
                     )?;
                 }
                 "textDocument/documentHighlight" => {
@@ -1209,6 +1554,14 @@ impl LspStore {
                     {
                         self.refresh_document_highlights(Some(server_id), cx);
                     }
+                }
+                "textDocument/inlineCompletion" => {
+                    self.unregister_dynamic_text_document_capability(
+                        &server,
+                        unreg,
+                        cx,
+                        |capabilities| &mut capabilities.inline_completion_provider,
+                    )?;
                 }
                 "textDocument/completion" => {
                     if self
@@ -1254,8 +1607,27 @@ impl LspStore {
                         self.refresh_semantic_tokens(server_id, cx);
                     }
                 }
-                "textDocument/didChange" | "textDocument/didSave" => {
+                "textDocument/didOpen"
+                | "textDocument/didClose"
+                | "textDocument/didChange"
+                | "textDocument/didSave"
+                | "textDocument/willSave"
+                | "textDocument/willSaveWaitUntil" => {
                     self.unregister_dynamic_text_document_sync(&server, unreg, cx)?;
+                    refresh_documents |= is_open_close_notification(&unreg.method);
+                }
+                "textDocument/inlineValue" => {
+                    if self
+                        .unregister_dynamic_text_document_capability(
+                            &server,
+                            unreg,
+                            cx,
+                            |capabilities| &mut capabilities.inline_value_provider,
+                        )?
+                        .is_some_and(CapabilityRegistrationChange::applicability_may_have_changed)
+                    {
+                        cx.emit(super::LspStoreEvent::RefreshInlineValues);
+                    }
                 }
                 "textDocument/inlayHint" => {
                     if self
@@ -1370,9 +1742,15 @@ impl LspStore {
                 _ => log::warn!("unhandled capability unregistration: {unreg:?}"),
             }
         }
-
+        if refresh_documents {
+            self.refresh_document_sync(&server, cx)?;
+        }
         Ok(())
     }
+}
+
+fn is_open_close_notification(method: &str) -> bool {
+    matches!(method, "textDocument/didOpen" | "textDocument/didClose")
 }
 
 fn parse_text_document_registration(

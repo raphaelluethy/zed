@@ -113,6 +113,7 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
     let provider = settings.provider;
     match provider {
         EditPredictionProvider::None => None,
+        EditPredictionProvider::Lsp => Some(EditPredictionProviderConfig::Lsp),
         EditPredictionProvider::Copilot => Some(EditPredictionProviderConfig::Copilot),
         EditPredictionProvider::Zed => {
             Some(EditPredictionProviderConfig::Zed(EditPredictionModel::Zeta))
@@ -156,6 +157,7 @@ fn edit_prediction_provider_config_for_settings(cx: &App) -> Option<EditPredicti
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum EditPredictionProviderConfig {
+    Lsp,
     Copilot,
     Codestral,
     Zed(EditPredictionModel),
@@ -164,6 +166,7 @@ enum EditPredictionProviderConfig {
 impl EditPredictionProviderConfig {
     fn name(&self) -> &'static str {
         match self {
+            EditPredictionProviderConfig::Lsp => "LSP",
             EditPredictionProviderConfig::Copilot => "Copilot",
             EditPredictionProviderConfig::Codestral => "Codestral",
             EditPredictionProviderConfig::Zed(model) => match model {
@@ -227,6 +230,13 @@ fn assign_edit_prediction_provider(
             editor.set_edit_prediction_provider::<ZedEditPredictionDelegate>(
                 None, trigger, window, cx,
             );
+        }
+        Some(EditPredictionProviderConfig::Lsp) => {
+            let provider = editor.project().map(|project| {
+                let store = project.read(cx).lsp_store();
+                cx.new(|_| editor::LspEditPredictionDelegate::new(store))
+            });
+            editor.set_edit_prediction_provider(provider, trigger, window, cx);
         }
         Some(EditPredictionProviderConfig::Copilot) => {
             let ep_store = edit_prediction::EditPredictionStore::global(client, &user_store, cx);

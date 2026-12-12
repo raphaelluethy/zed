@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use client::proto::ViewId;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use editor::DisplayPoint;
 use feature_flags::{FeatureFlagAppExt as _, NotebookFeatureFlag};
 use futures::FutureExt;
@@ -16,14 +16,17 @@ use gpui::{
 use jupyter_protocol::JupyterKernelspec;
 use language::{Language, LanguageRegistry};
 use log;
-use project::{Project, ProjectEntryId, ProjectPath};
+use project::{Project, ProjectEntryId, ProjectPath, lsp_store::NotebookEditorRegistered};
 use settings::Settings as _;
 use ui::{CommonAnimationExt, KeyBinding, Tooltip, prelude::*};
+use util::ResultExt as _;
 use workspace::item::{ItemEvent, SaveOptions, TabContentParams};
 use workspace::searchable::SearchableItemHandle;
 use workspace::{Item, ItemHandle, Pane, ProjectItem, ToolbarItemLocation};
 
+use super::sync::{CellDocument, NotebookSync};
 use super::{Cell, CellEvent, CellPosition, MarkdownCellEvent, RenderableCell};
+use project::lsp_store::notebook::NotebookSyncChanged;
 
 use nbformat::v4::CellId;
 use nbformat::v4::Metadata as NotebookMetadata;
@@ -71,12 +74,14 @@ const NOTEBOOK_EXTENSION: &str = "ipynb";
 pub fn init(cx: &mut App) {
     if cx.has_flag::<NotebookFeatureFlag>() || std::env::var("LOCAL_NOTEBOOK_DEV").is_ok() {
         workspace::register_project_item::<NotebookEditor>(cx);
+        cx.set_global(NotebookEditorRegistered);
     }
 
     cx.observe_flag::<NotebookFeatureFlag, _>({
         move |flag, cx| {
             if *flag {
                 workspace::register_project_item::<NotebookEditor>(cx);
+                cx.set_global(NotebookEditorRegistered);
             } else {
                 // todo: there is no way to unregister a project item, so if the feature flag
                 // gets turned off they need to restart Zed.
@@ -100,9 +105,12 @@ pub struct NotebookEditor {
     cell_order: Vec<CellId>,
     original_cell_order: Vec<CellId>,
     cell_map: HashMap<CellId, Cell>,
+    cell_subscriptions: Vec<gpui::Subscription>,
+    sync_scheduled: bool,
     kernel: Kernel,
     kernel_specification: Option<KernelSpecification>,
     execution_requests: HashMap<String, CellId>,
+    last_execution_order: i32,
     kernel_picker_handle: PopoverMenuHandle<Picker<KernelPickerDelegate>>,
 }
 
@@ -220,11 +228,29 @@ impl NotebookEditor {
             cell_order: cell_order.clone(),
             original_cell_order: cell_order.clone(),
             cell_map: cell_map.clone(),
+            cell_subscriptions: Vec::new(),
+            sync_scheduled: false,
             kernel: Kernel::Shutdown,
             kernel_specification: None,
             execution_requests: HashMap::default(),
+            last_execution_order: 0,
             kernel_picker_handle: PopoverMenuHandle::default(),
         };
+        editor.observe_cell_buffers(cx);
+        let lsp_store = editor.project.read(cx).lsp_store();
+        cx.subscribe(&lsp_store, |this, _, _: &NotebookSyncChanged, cx| {
+            this.schedule_notebook_sync(cx);
+        })
+        .detach();
+        cx.subscribe(&editor.project, |this, _, event, cx| match event {
+            project::Event::LanguageServerAdded(_, _, _) => this.schedule_notebook_sync(cx),
+            project::Event::LanguageServerRemoved(id) => {
+                this.notebook_item
+                    .update(cx, |item, _| item.sync.remove(*id));
+            }
+            _ => {}
+        })
+        .detach();
         editor.launch_kernel(window, cx);
         editor.refresh_language(cx);
         editor.refresh_kernelspecs(cx);
@@ -235,6 +261,158 @@ impl NotebookEditor {
         .detach();
 
         editor
+    }
+
+    fn observe_cell_buffers(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<NotebookEditorRegistered>() || !self.project.read(cx).is_local() {
+            return;
+        }
+        self.cell_subscriptions.clear();
+        for (id, cell) in &self.cell_map {
+            if let Some(summary) = cell.execution_summary(cx) {
+                self.last_execution_order = self.last_execution_order.max(summary.execution_order);
+            }
+            let Some(buffer) = cell
+                .editor(cx)
+                .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+            else {
+                continue;
+            };
+            let id = id.to_string();
+            self.cell_subscriptions
+                .push(
+                    cx.subscribe(&buffer, move |this, buffer, event, cx| match event {
+                        language::BufferEvent::LanguageChanged(_) => {
+                            this.schedule_notebook_sync(cx)
+                        }
+                        language::BufferEvent::Edited { .. } => {
+                            this.notebook_item.update(cx, |item, cx| {
+                                item.sync.edit(&id, &buffer.read(cx).text());
+                            });
+                        }
+                        _ => {}
+                    }),
+                );
+        }
+        self.schedule_notebook_sync(cx);
+    }
+
+    fn schedule_notebook_sync(&mut self, cx: &mut Context<Self>) {
+        // Language detection can finish for every cell in the same update.
+        if self.sync_scheduled
+            || !cx.has_global::<NotebookEditorRegistered>()
+            || !self.project.read(cx).is_local()
+        {
+            return;
+        }
+        self.sync_scheduled = true;
+        let editor = cx.weak_entity();
+        cx.defer(move |cx| {
+            if let Some(editor) = editor.upgrade() {
+                editor.update(cx, |editor, cx| {
+                    editor.sync_scheduled = false;
+                    editor.synchronize_notebook(cx).log_err();
+                });
+            }
+        });
+    }
+
+    fn synchronize_notebook(&self, cx: &mut Context<Self>) -> Result<()> {
+        let project = self.project.read(cx);
+        let path = self.notebook_item.read(cx).project_path.clone();
+        let Some(absolute_path) = project.absolute_path(&path, cx) else {
+            return Ok(());
+        };
+        let uri = project::lsp_command::file_path_to_lsp_url(&absolute_path)?;
+        let lsp_store = project.lsp_store();
+        let mut languages = HashMap::default();
+        let cells = self
+            .cell_order
+            .iter()
+            .filter_map(|id| {
+                let cell = self.cell_map.get(id)?;
+                let language = cell
+                    .editor(cx)
+                    .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
+                    .and_then(|buffer| buffer.read(cx).language().cloned());
+                let name = if let Some(language) = language {
+                    let name = language.name();
+                    languages.insert(name.clone(), language);
+                    name
+                } else {
+                    match cell {
+                        Cell::Markdown(_) => "Markdown".into(),
+                        Cell::Code(_) => language::LanguageName::new(
+                            self.notebook_item
+                                .read(cx)
+                                .language_name()
+                                .as_deref()
+                                .unwrap_or("plaintext"),
+                        ),
+                        Cell::Raw(_) => "plaintext".into(),
+                    }
+                };
+                Some((id, cell, name))
+            })
+            .collect::<Vec<_>>();
+        if let Some(Some(language)) = self.notebook_language.peek() {
+            languages.insert(language.name(), language.clone());
+        }
+        let servers = lsp_store.update(cx, |store, cx| {
+            languages
+                .values()
+                .flat_map(|language| store.notebook_language_servers(&path, language, cx))
+                .collect::<Vec<_>>()
+        });
+        let mut active_servers = HashSet::default();
+        for (server, adapter) in servers {
+            if active_servers.contains(&server.server_id()) {
+                continue;
+            }
+            let languages = cells
+                .iter()
+                .map(|(_, _, language)| adapter.language_id(language))
+                .collect::<Vec<_>>();
+            let Some(selection) =
+                lsp_store
+                    .read(cx)
+                    .notebook_selection(server.server_id(), &uri, &languages)
+            else {
+                continue;
+            };
+            let mut documents = Vec::new();
+            for (((id, cell, _), language_id), selected) in
+                cells.iter().zip(languages).zip(selection.cells)
+            {
+                if selected {
+                    let cell_uri = format!(
+                        "zed-notebook-cell:{}#{id}",
+                        uri.as_str().trim_start_matches("file:")
+                    )
+                    .parse()?;
+                    documents.push(CellDocument {
+                        code: matches!(cell, Cell::Code(_)),
+                        metadata: serde_json::to_value(cell.metadata(cx))?,
+                        execution_summary: cell.execution_summary(cx),
+                        document: lsp::TextDocumentItem::new(
+                            cell_uri,
+                            language_id,
+                            0,
+                            cell.current_source(cx),
+                        ),
+                    });
+                }
+            }
+            active_servers.insert(server.server_id());
+            let metadata = serde_json::to_value(&self.notebook_item.read(cx).notebook.metadata)?;
+            self.notebook_item.update(cx, |item, _| {
+                item.sync
+                    .synchronize(&server, &uri, selection.save, metadata, documents)
+            });
+        }
+        self.notebook_item
+            .update(cx, |item, _| item.sync.retain(&active_servers));
+        Ok(())
     }
 
     fn refresh_kernelspecs(&mut self, cx: &mut Context<Self>) {
@@ -251,10 +429,16 @@ impl NotebookEditor {
 
     fn refresh_language(&mut self, cx: &mut Context<Self>) {
         let notebook_language = self.notebook_item.read(cx).notebook_language();
-        let task = cx.spawn(async move |this, cx| {
-            let language = notebook_language.await;
+        self.notebook_language = cx.spawn(async move |_, _| notebook_language.await).shared();
+        // With no code cells, nothing else awaits the language that starts the notebook server.
+        let notebook_language = self.notebook_language.clone();
+        cx.spawn(async move |this, cx| {
+            let language = notebook_language.clone().await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |this, cx| {
+                    if !this.notebook_language.ptr_eq(&notebook_language) {
+                        return;
+                    }
                     for cell in this.cell_map.values() {
                         if let Cell::Code(code_cell) = cell {
                             code_cell.update(cx, |cell, cx| {
@@ -262,11 +446,11 @@ impl NotebookEditor {
                             });
                         }
                     }
+                    this.schedule_notebook_sync(cx);
                 });
             }
-            language
-        });
-        self.notebook_language = task.shared();
+        })
+        .detach();
     }
 
     fn has_structural_changes(&self) -> bool {
@@ -349,6 +533,7 @@ impl NotebookEditor {
         let project_path = self.notebook_item.read(cx).project_path.clone();
 
         self.mark_as_saved(cx);
+        let notebook_item = self.notebook_item.clone();
 
         cx.spawn(async move |this, cx| {
             let json =
@@ -382,10 +567,17 @@ impl NotebookEditor {
                             if let Some(entry_id) = entry_id {
                                 notebook_item.id = entry_id;
                             }
-                        })
+                        });
+                        if cx.has_global::<NotebookEditorRegistered>()
+                            && this.project.read(cx).is_local()
+                        {
+                            this.synchronize_notebook(cx).log_err();
+                        }
                     })
                 }
-            }
+            }?;
+            notebook_item.read_with(cx, |item, _| item.sync.save());
+            Ok(())
         })
     }
 
@@ -800,6 +992,7 @@ impl NotebookEditor {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index - 1);
             self.selected_cell_index -= 1;
+            self.schedule_notebook_sync(cx);
             cx.notify();
         }
     }
@@ -810,6 +1003,7 @@ impl NotebookEditor {
             self.cell_order
                 .swap(self.selected_cell_index, self.selected_cell_index + 1);
             self.selected_cell_index += 1;
+            self.schedule_notebook_sync(cx);
             cx.notify();
         }
     }
@@ -821,6 +1015,7 @@ impl NotebookEditor {
         let index = self.selected_cell_index.min(self.cell_order.len() - 1);
         let cell_id = self.cell_order.remove(index);
         self.cell_map.remove(&cell_id);
+        self.observe_cell_buffers(cx);
         self.cell_list.splice(index..index + 1, 0);
 
         if self.cell_order.is_empty() {
@@ -887,6 +1082,7 @@ impl NotebookEditor {
         .detach();
 
         self.insert_cell_at_current_position(new_cell_id, Cell::Markdown(markdown_cell.clone()));
+        self.observe_cell_buffers(cx);
         markdown_cell.update(cx, |cell, cx| {
             cell.set_editing(true);
             cx.notify();
@@ -938,6 +1134,7 @@ impl NotebookEditor {
         .detach();
 
         self.insert_cell_at_current_position(new_cell_id, Cell::Code(code_cell.clone()));
+        self.observe_cell_buffers(cx);
         let editor = code_cell.read(cx).editor().clone();
         window.focus(&editor.focus_handle(cx), cx);
         self.notebook_mode = NotebookMode::Edit;
@@ -1632,6 +1829,7 @@ impl Focusable for NotebookEditor {
 
 // Intended to be a NotebookBuffer
 pub struct NotebookItem {
+    sync: NotebookSync,
     project_path: ProjectPath,
     languages: Arc<LanguageRegistry>,
     // Raw notebook data
@@ -1705,6 +1903,7 @@ impl project::ProjectItem for NotebookItem {
                     .context("Entry not found")?;
 
                 Ok(cx.new(|_| NotebookItem {
+                    sync: NotebookSync::default(),
                     project_path: path,
                     languages,
                     notebook,
@@ -1919,7 +2118,6 @@ impl Item for NotebookEditor {
     ) -> Task<Result<()>> {
         let project_path = self.notebook_item.read(cx).project_path.clone();
         let languages = self.languages.clone();
-        let notebook_language = self.notebook_language.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let buffer = this
@@ -1946,6 +2144,10 @@ impl Item for NotebookEditor {
                 .and_then(upgrade_notebook)?;
 
             this.update_in(cx, |this, window, cx| {
+                this.notebook_item.update(cx, |item, _| {
+                    item.notebook = notebook.clone();
+                });
+                this.refresh_language(cx);
                 let mut cell_order = vec![];
                 let mut cell_map = HashMap::default();
 
@@ -1953,13 +2155,14 @@ impl Item for NotebookEditor {
                     let cell_id = cell.id();
                     cell_order.push(cell_id.clone());
                     let cell_entity =
-                        Cell::load(cell, &languages, notebook_language.clone(), window, cx);
+                        Cell::load(cell, &languages, this.notebook_language.clone(), window, cx);
                     cell_map.insert(cell_id.clone(), cell_entity);
                 }
 
                 this.cell_order = cell_order.clone();
                 this.original_cell_order = cell_order;
                 this.cell_map = cell_map;
+                this.observe_cell_buffers(cx);
                 this.cell_list =
                     ListState::new(this.cell_order.len(), gpui::ListAlignment::Top, px(1000.));
                 cx.notify();
@@ -2011,13 +2214,20 @@ impl KernelSession for NotebookEditor {
         }
 
         // Handle cell-specific messages
-        if let Some(parent_header) = &message.parent_header {
-            if let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id) {
-                if let Some(Cell::Code(cell)) = self.cell_map.get(cell_id) {
-                    cell.update(cx, |cell, cx| {
-                        cell.handle_message(message, window, cx);
-                    });
-                }
+        if let Some(parent_header) = &message.parent_header
+            && let Some(cell_id) = self.execution_requests.get(&parent_header.msg_id)
+            && let Some(Cell::Code(cell)) = self.cell_map.get(cell_id)
+        {
+            let summary_changed = cell.update(cx, |cell, cx| {
+                cell.handle_message(message, window, cx);
+                cell.update_execution_summary(
+                    &parent_header.msg_id,
+                    &message.content,
+                    &mut self.last_execution_order,
+                )
+            });
+            if summary_changed {
+                self.schedule_notebook_sync(cx);
             }
         }
     }
@@ -2294,6 +2504,373 @@ mod tests {
         notebook_item.read_with(cx, |item, _| {
             assert_eq!(item.notebook.cells.len(), 1);
         });
+    }
+
+    async fn open_notebook_for_sync(
+        cx: &mut TestAppContext,
+        capabilities: serde_json::Value,
+    ) -> (
+        &mut gpui::VisualTestContext,
+        Entity<Project>,
+        Entity<NotebookEditor>,
+        lsp::FakeLanguageServer,
+    ) {
+        use futures::StreamExt as _;
+        use serde_json::Value;
+
+        enum Initialize {}
+        impl lsp::request::Request for Initialize {
+            type Params = Value;
+            type Result = Value;
+            const METHOD: &'static str = "initialize";
+        }
+
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(NotebookEditorRegistered);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let mut notebook: Value =
+            serde_json::from_str(NOTEBOOK_WITH_ONE_CODE_CELL).expect("notebook fixture");
+        notebook["cells"][0]["metadata"] = json!({"tags": ["demo"]});
+        notebook["cells"][0]["execution_count"] = json!(7);
+        fs.insert_tree(
+            path!("/notebooks"),
+            json!({ "test.ipynb": notebook.to_string() }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/notebooks").as_ref()], cx).await;
+        cx.update(|cx| ReplStore::init(fs, cx));
+        let languages = project.read_with(cx, |project, _| project.languages().clone());
+        for name in ["Python", "Markdown"] {
+            languages.add(Arc::new(Language::new(
+                language::LanguageConfig {
+                    name: name.into(),
+                    ..Default::default()
+                },
+                None,
+            )));
+        }
+        let mut servers = languages.register_fake_lsp(
+            "Python",
+            language::FakeLspAdapter {
+                initializer: Some(Box::new(move |server| {
+                    let capabilities = capabilities.clone();
+                    server.set_request_handler::<Initialize, _, _>(move |params, _| {
+                        let capabilities = capabilities.clone();
+                        async move {
+                            assert_eq!(
+                                params["capabilities"]["notebookDocument"]["synchronization"],
+                                json!({
+                                    "dynamicRegistration": true, "executionSummarySupport": true
+                                })
+                            );
+                            Ok(json!({"capabilities": capabilities}))
+                        }
+                    });
+                })),
+                ..Default::default()
+            },
+        );
+        let path = project.read_with(cx, |project, cx| ProjectPath {
+            worktree_id: project
+                .worktrees(cx)
+                .next()
+                .expect("worktree")
+                .read(cx)
+                .id(),
+            path: rel_path("test.ipynb").into(),
+        });
+        let item = cx
+            .update(|cx| NotebookItem::try_open(&project, &path, cx).expect("notebook"))
+            .await
+            .expect("open notebook");
+        let cx = cx.add_empty_window();
+        let editor = cx.update(|window, cx| {
+            cx.new(|cx| NotebookEditor::new(project.clone(), item, window, cx))
+        });
+
+        let server = servers.next().await.expect("Python server");
+        (cx, project, editor, server)
+    }
+
+    #[gpui::test]
+    async fn test_notebook_document_sync(cx: &mut TestAppContext) {
+        use crate::notebook::sync::{DidChange, DidClose, DidOpen, DidSave};
+        use jupyter_protocol::{ExecuteInput, ExecuteReply, ReplyStatus};
+
+        let (cx, project, editor, mut server) = open_notebook_for_sync(cx, json!({
+            "notebookDocumentSync": {
+                "notebookSelector": [{"notebook": "jupyter-notebook", "cells": [{"language":"python"}]}],
+                "save": true
+            }
+        })).await;
+        let open = server.receive_notification::<DidOpen>().await;
+        let notebook_uri = &open["notebookDocument"]["uri"];
+        let cell_uri = &open["cellTextDocuments"][0]["uri"];
+        assert_eq!(
+            open["notebookDocument"]["cells"],
+            json!([{
+                "kind": 2, "document": cell_uri, "metadata": {"tags": ["demo"]},
+                "executionSummary": {"executionOrder": 7}
+            }])
+        );
+        assert_eq!(
+            open["notebookDocument"]["metadata"]["language_info"]["name"],
+            "python"
+        );
+        assert_eq!(open["cellTextDocuments"][0]["text"], "print('hello')");
+        assert_eq!(open["cellTextDocuments"][0]["languageId"], "python");
+        let cell = editor.read_with(cx, |editor, cx| {
+            editor
+                .get_selected_cell()
+                .and_then(|cell| cell.editor(cx))
+                .cloned()
+                .expect("code editor")
+        });
+        cell.update_in(cx, |cell, window, cx| cell.set_text("x = 1", window, cx));
+        let change = server.receive_notification::<DidChange>().await;
+        assert_eq!(
+            change["notebookDocument"],
+            json!({"uri": notebook_uri, "version": 1})
+        );
+        assert_eq!(
+            change["change"]["cells"]["textContent"],
+            json!([{
+                "document": {"uri": cell_uri, "version": 1},
+                "changes": [{"range": {
+                    "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 14}
+                }, "text": "x = 1"}]
+            }])
+        );
+
+        editor.update_in(cx, |editor, window, cx| editor.add_code_block(window, cx));
+        let inserted = server.receive_notification::<DidChange>().await;
+        let structure = &inserted["change"]["cells"]["structure"];
+        let inserted_uri = &structure["didOpen"][0]["uri"];
+        assert_ne!(inserted_uri, cell_uri);
+        assert_eq!(structure["array"]["cells"][1]["document"], *inserted_uri);
+        editor.update_in(cx, |editor, window, cx| editor.move_cell_up(window, cx));
+        let moved = server.receive_notification::<DidChange>().await;
+        assert_eq!(
+            moved["change"]["cells"]["structure"]["array"]["cells"][0]["document"],
+            *inserted_uri
+        );
+        editor.update_in(cx, |editor, window, cx| editor.delete_cell(window, cx));
+        let deleted = server.receive_notification::<DidChange>().await;
+        assert_eq!(
+            deleted["change"]["cells"]["structure"]["didClose"],
+            json!([{"uri": inserted_uri}])
+        );
+
+        editor.update(cx, |editor, cx| {
+            editor.notebook_item.update(cx, |item, cx| {
+                item.notebook
+                    .metadata
+                    .additional
+                    .insert("custom".into(), json!(true));
+                cx.emit(());
+            });
+        });
+        let metadata = server.receive_notification::<DidChange>().await;
+        assert_eq!(metadata["change"]["metadata"]["custom"], true);
+        assert!(metadata["change"].get("cells").is_none());
+
+        let request: JupyterMessage = ExecuteRequest::default().into();
+        editor.update_in(cx, |editor, window, cx| {
+            let cell = editor.get_selected_cell().expect("remaining cell").id(cx);
+            editor
+                .execution_requests
+                .insert(request.header.msg_id.clone(), cell);
+            let input = ExecuteInput {
+                execution_count: 1.into(),
+                ..Default::default()
+            }
+            .as_child_of(&request);
+            editor.route(&input, window, cx);
+        });
+        let started = server.receive_notification::<DidChange>().await;
+        assert_eq!(
+            started["change"]["cells"],
+            json!({"data": [{
+                "kind": 2, "document": cell_uri, "metadata": {"tags": ["demo"]},
+                "executionSummary": {"executionOrder": 8}
+            }]})
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            let reply = ExecuteReply {
+                status: ReplyStatus::Error,
+                execution_count: 1.into(),
+                ..Default::default()
+            }
+            .as_child_of(&request);
+            editor.route(&reply, window, cx);
+        });
+        let finished = server.receive_notification::<DidChange>().await;
+        assert_eq!(
+            finished["change"]["cells"],
+            json!({"data": [{
+                "kind": 2, "document": cell_uri, "metadata": {"tags": ["demo"]},
+                "executionSummary": {"executionOrder": 8, "success": false}
+            }]})
+        );
+
+        editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .expect("save notebook");
+        assert_eq!(
+            server.receive_notification::<DidSave>().await,
+            json!({"notebookDocument":{"uri": notebook_uri}})
+        );
+        drop(editor);
+        cx.run_until_parked();
+        assert_eq!(
+            server.receive_notification::<DidClose>().await,
+            json!({
+                "notebookDocument": {"uri": notebook_uri}, "cellTextDocuments": [{"uri": cell_uri}]
+            })
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dynamic_notebook_document_sync(cx: &mut TestAppContext) {
+        use crate::notebook::sync::{DidChange, DidClose, DidOpen, DidSave};
+        use lsp::request::{RegisterCapability, UnregisterCapability};
+
+        async fn register(server: &lsp::FakeLanguageServer, id: &str, options: serde_json::Value) {
+            server
+                .request::<RegisterCapability>(
+                    lsp::RegistrationParams {
+                        registrations: vec![lsp::Registration {
+                            id: id.to_owned(),
+                            method: "notebookDocument/sync".into(),
+                            register_options: Some(options),
+                        }],
+                    },
+                    lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                )
+                .await
+                .into_response()
+                .expect("server capability request")
+        }
+
+        async fn unregister(server: &lsp::FakeLanguageServer, id: &str) {
+            server
+                .request::<UnregisterCapability>(
+                    lsp::UnregistrationParams {
+                        unregisterations: vec![lsp::Unregistration {
+                            id: id.to_owned(),
+                            method: "notebookDocument/sync".into(),
+                        }],
+                    },
+                    lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                )
+                .await
+                .into_response()
+                .expect("server capability request")
+        }
+
+        let (cx, project, editor, mut server) = open_notebook_for_sync(cx, json!({})).await;
+        server
+            .receive_notification::<lsp::notification::Initialized>()
+            .await;
+        let code = editor.read_with(cx, |editor, cx| {
+            editor
+                .get_selected_cell()
+                .and_then(|cell| cell.editor(cx))
+                .cloned()
+                .expect("code editor")
+        });
+        code.update_in(cx, |editor, window, cx| {
+            editor.set_text("unsaved", window, cx)
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.add_markdown_block(window, cx)
+        });
+        let python = json!({"notebookSelector": [{"cells": [{"language": "python"}]}]});
+        register(&server, "python", python.clone()).await;
+        let open = server.receive_notification::<DidOpen>().await;
+        let python_uri = &open["cellTextDocuments"][0]["uri"];
+        assert_eq!(open["cellTextDocuments"].as_array().map(Vec::len), Some(1));
+        assert_eq!(open["cellTextDocuments"][0]["languageId"], "python");
+
+        assert_eq!(open["cellTextDocuments"][0]["text"], "unsaved");
+        let mut extra_opens = server.handle_notification::<DidOpen, _>(|_, _| {});
+        let mut saves = server.handle_notification::<DidSave, _>(|_, _| {});
+        register(&server, "overlap", python).await;
+        unregister(&server, "python").await;
+        register(
+            &server,
+            "all",
+            json!({"notebookSelector": [{"notebook": {"pattern": "**/*.ipynb"}}], "save": true}),
+        )
+        .await;
+        let added = server.receive_notification::<DidChange>().await;
+        assert_eq!(added["notebookDocument"]["version"], 1);
+        let structure = &added["change"]["cells"]["structure"];
+        assert_eq!(structure["didOpen"].as_array().map(Vec::len), Some(1));
+        assert_eq!(structure["didOpen"][0]["languageId"], "markdown");
+        assert_eq!(structure["didClose"], json!([]));
+        let markdown_uri = &structure["didOpen"][0]["uri"];
+
+        register(
+            &server,
+            "overlap",
+            json!({"notebookSelector": [{"cells": [{"language":"python"}]}], "save": true}),
+        )
+        .await;
+        unregister(&server, "all").await;
+        let removed = server.receive_notification::<DidChange>().await;
+        assert_eq!(removed["notebookDocument"]["version"], 2);
+        assert_eq!(
+            removed["change"]["cells"]["structure"]["didClose"],
+            json!([{"uri": markdown_uri}])
+        );
+        editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .expect("save notebook");
+        cx.run_until_parked();
+        assert!(saves.try_recv().is_ok());
+
+        register(
+            &server,
+            "overlap",
+            json!({"notebookSelector": [{"cells": [{"language":"python"}]}]}),
+        )
+        .await;
+        editor
+            .update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .expect("save notebook");
+        unregister(&server, "overlap").await;
+        let closed = server.receive_notification::<DidClose>().await;
+        assert_eq!(closed["cellTextDocuments"], json!([{"uri": python_uri}]));
+        let mut late_changes = server.handle_notification::<DidChange, _>(|_, _| {});
+        code.update_in(cx, |editor, window, cx| {
+            editor.set_text("after close", window, cx)
+        });
+        drop(editor);
+        cx.run_until_parked();
+        assert!(late_changes.try_recv().is_err());
+        assert!(saves.try_recv().is_err());
+        assert!(extra_opens.try_recv().is_err());
+        assert!(
+            server
+                .try_receive_notification::<DidClose>()
+                .now_or_never()
+                .is_none()
+        );
     }
 
     /// Notebooks must be saved through the project rather than through the

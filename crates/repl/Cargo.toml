@@ -36,6 +36,7 @@ jupyter-websocket-client.workspace = true
 jupyter-protocol.workspace = true
 language.workspace = true
 log.workspace = true
+lsp.workspace = true
 markdown.workspace = true
 menu.workspace = true
 multi_buffer.workspace = true

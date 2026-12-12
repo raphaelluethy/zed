@@ -137,6 +137,7 @@ impl RemoteBufferStore {
         &self,
         buffer_handle: Entity<Buffer>,
         new_path: Option<proto::ProjectPath>,
+        reason: lsp::TextDocumentSaveReason,
         cx: &Context<BufferStore>,
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
@@ -150,6 +151,15 @@ impl RemoteBufferStore {
                     project_id,
                     buffer_id,
                     new_path,
+                    reason: match reason {
+                        lsp::TextDocumentSaveReason::AFTER_DELAY => {
+                            proto::save_buffer::Reason::AfterDelay
+                        }
+                        lsp::TextDocumentSaveReason::FOCUS_OUT => {
+                            proto::save_buffer::Reason::FocusOut
+                        }
+                        _ => proto::save_buffer::Reason::Manual,
+                    } as i32,
                     version: serialize_version(&version),
                 })
                 .await?;
@@ -389,7 +399,6 @@ impl LocalBufferStore {
     /// `old_file` is given when saving the buffer to a new path, holding the file the buffer had
     /// before, if any.
     fn save_local_buffer(
-        &self,
         buffer_handle: Entity<Buffer>,
         worktree: Entity<Worktree>,
         path: Arc<RelPath>,
@@ -660,30 +669,68 @@ impl LocalBufferStore {
     fn save_buffer(
         &self,
         buffer: Entity<Buffer>,
+        new_path: Option<ProjectPath>,
+        reason: lsp::TextDocumentSaveReason,
         cx: &mut Context<BufferStore>,
     ) -> Task<Result<()>> {
-        let Some(file) = File::from_dyn(buffer.read(cx).file()) else {
+        let file = buffer.read(cx).file().cloned();
+        let (worktree, path, old_file) = if let Some(path) = new_path {
+            let Some(worktree) = self
+                .worktree_store
+                .read(cx)
+                .worktree_for_id(path.worktree_id, cx)
+            else {
+                return Task::ready(Err(anyhow!("no such worktree")));
+            };
+            (worktree, path.path, Some(file.clone()))
+        } else if let Some(file) = File::from_dyn(file.as_ref()) {
+            (file.worktree.clone(), file.path.clone(), None)
+        } else {
             return Task::ready(Err(anyhow!("buffer doesn't have a file")));
         };
-        let worktree = file.worktree.clone();
-        self.save_local_buffer(buffer, worktree, file.path.clone(), None, cx)
-    }
 
-    fn save_buffer_as(
-        &self,
-        buffer: Entity<Buffer>,
-        path: ProjectPath,
-        cx: &mut Context<BufferStore>,
-    ) -> Task<Result<()>> {
-        let Some(worktree) = self
-            .worktree_store
-            .read(cx)
-            .worktree_for_id(path.worktree_id, cx)
-        else {
-            return Task::ready(Err(anyhow!("no such worktree")));
+        let will_save = self.worktree_store.read(cx).lsp_store().and_then(|store| {
+            store.update(cx, |store, cx| store.will_save_buffer(&buffer, reason, cx))
+        });
+        let destination = worktree.read(cx).absolutize(&path);
+        let will_create = if old_file.is_some()
+            || file
+                .as_ref()
+                .is_some_and(|file| !file.disk_state().exists())
+        {
+            worktree
+                .read(cx)
+                .as_local()
+                .and_then(|tree| tree.will_create_entry(&destination, false, cx))
+        } else {
+            None
         };
-        let old_file = buffer.read(cx).file().cloned();
-        self.save_local_buffer(buffer, worktree, path.path, Some(old_file), cx)
+        if will_save.is_none() && will_create.is_none() {
+            return Self::save_local_buffer(buffer, worktree, path, old_file, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            if let Some(will_save) = will_save {
+                will_save.await;
+            }
+            let did_create = worktree::prepare_file_operation(will_create).await?;
+            this.update(cx, |_, cx| {
+                let current = buffer.read(cx).file();
+                anyhow::ensure!(
+                    current.map(|file| (file.worktree_id(cx), file.path()))
+                        == file
+                            .as_ref()
+                            .map(|file| (file.worktree_id(cx), file.path()))
+                        && worktree.read(cx).absolutize(&path) == destination,
+                    "Buffer path changed while saving"
+                );
+                anyhow::Ok(Self::save_local_buffer(
+                    buffer, worktree, path, old_file, cx,
+                ))
+            })??
+            .await?;
+            did_create();
+            Ok(())
+        })
     }
 
     #[ztracing::instrument(skip_all)]
@@ -989,9 +1036,18 @@ impl BufferStore {
         buffer: Entity<Buffer>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        match &mut self.state {
-            BufferStoreState::Local(this) => this.save_buffer(buffer, cx),
-            BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, cx),
+        self.save_buffer_with_reason(buffer, lsp::TextDocumentSaveReason::MANUAL, cx)
+    }
+
+    pub(crate) fn save_buffer_with_reason(
+        &mut self,
+        buffer: Entity<Buffer>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        match &self.state {
+            BufferStoreState::Local(this) => this.save_buffer(buffer, None, reason, cx),
+            BufferStoreState::Remote(this) => this.save_remote_buffer(buffer, None, reason, cx),
         }
     }
 
@@ -1001,11 +1057,21 @@ impl BufferStore {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if buffer.read(cx).virtual_document_name().is_some() {
+            return Task::ready(Err(anyhow!("cannot save a server-owned virtual document")));
+        }
         match &self.state {
-            BufferStoreState::Local(this) => this.save_buffer_as(buffer, path, cx),
+            BufferStoreState::Local(this) => {
+                this.save_buffer(buffer, Some(path), lsp::TextDocumentSaveReason::MANUAL, cx)
+            }
             BufferStoreState::Remote(this) => {
                 let old_file = buffer.read(cx).file().cloned();
-                let task = this.save_remote_buffer(buffer.clone(), Some(path.to_proto()), cx);
+                let task = this.save_remote_buffer(
+                    buffer.clone(),
+                    Some(path.to_proto()),
+                    lsp::TextDocumentSaveReason::MANUAL,
+                    cx,
+                );
                 cx.spawn(async move |this, cx| {
                     task.await?;
                     this.update(cx, |this, cx| {
@@ -1484,16 +1550,22 @@ impl BufferStore {
             .await?;
         let buffer_id = buffer.read_with(&cx, |buffer, _| buffer.remote_id());
 
-        if let Some(new_path) = envelope.payload.new_path
-            && let Some(new_path) = ProjectPath::from_proto(new_path)
-        {
+        if let Some(new_path) = envelope.payload.new_path {
+            let new_path = ProjectPath::from_proto(new_path).context("invalid Save As path")?;
             this.update(&mut cx, |this, cx| {
                 this.save_buffer_as(buffer.clone(), new_path, cx)
             })
             .await?;
         } else {
-            this.update(&mut cx, |this, cx| this.save_buffer(buffer.clone(), cx))
-                .await?;
+            let reason = match envelope.payload.reason() {
+                proto::save_buffer::Reason::Manual => lsp::TextDocumentSaveReason::MANUAL,
+                proto::save_buffer::Reason::AfterDelay => lsp::TextDocumentSaveReason::AFTER_DELAY,
+                proto::save_buffer::Reason::FocusOut => lsp::TextDocumentSaveReason::FOCUS_OUT,
+            };
+            this.update(&mut cx, |this, cx| {
+                this.save_buffer_with_reason(buffer.clone(), reason, cx)
+            })
+            .await?;
         }
 
         Ok(buffer.read_with(&cx, |buffer, _| proto::BufferSaved {

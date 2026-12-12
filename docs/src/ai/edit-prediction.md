@@ -235,6 +235,20 @@ To completely turn off edit prediction across all providers, explicitly set the 
 
 Edit Prediction also works with other providers.
 
+### Language servers {#language-servers}
+
+To use inline completions from a language server in a local project, select **Language Server** in the edit prediction menu or add this to your settings:
+
+```json [settings]
+{
+  "edit_predictions": {
+    "provider": "lsp"
+  }
+}
+```
+
+Zed uses the first configured server that supports `textDocument/inlineCompletion` for the current file. You can also request a suggestion with {#action editor::ShowEditPrediction}.
+
 ### GitHub Copilot {#github-copilot}
 
 To use GitHub Copilot as your provider, set this in your settings file ([how to edit](../configuring-zed.md#settings-files)):

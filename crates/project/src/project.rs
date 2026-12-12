@@ -32,7 +32,7 @@ use git_store::{Repository, RepositoryId};
 pub mod search_history;
 pub mod yarn;
 
-use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
+use dap::inline_value::{InlineValue, InlineValueLocation, VariableScope};
 use itertools::{Either, Itertools};
 
 use crate::{
@@ -341,8 +341,7 @@ pub enum Event {
     LanguageServerRemoved(LanguageServerId),
     SupplementaryLanguageServerRemoved(LanguageServerId),
     LanguageServerLog(LanguageServerId, LanguageServerLogType, String),
-    // [`lsp::notification::DidOpenTextDocument`] was sent to this server using the buffer data.
-    // Zed's buffer-related data is updated accordingly.
+    // A server can handle requests for a buffer even when it opts out of didOpen.
     LanguageServerBufferRegistered {
         server_id: LanguageServerId,
         buffer_id: BufferId,
@@ -403,6 +402,7 @@ pub enum Event {
     HostReshared,
     Reshared,
     Rejoined,
+    RefreshInlineValues,
     RefreshInlayHints {
         server_id: LanguageServerId,
     },
@@ -491,6 +491,7 @@ impl ProjectPath {
 pub enum PrepareRenameResponse {
     Success {
         range: Range<Anchor>,
+        placeholder: Option<String>,
         language_server_id: Option<LanguageServerId>,
     },
     OnlyUnpreparedRenameSupported,
@@ -809,6 +810,14 @@ pub enum LspAction {
 }
 
 impl LspAction {
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Action(action) if action.disabled.is_some())
+    }
+
+    pub fn is_preferred(&self) -> bool {
+        matches!(self, Self::Action(action) if action.is_preferred == Some(true))
+    }
+
     pub fn title(&self) -> &str {
         match self {
             Self::Action(action) => &action.title,
@@ -920,8 +929,15 @@ pub struct Symbol {
     pub label: CodeLabel,
     pub name: String,
     pub kind: language::SymbolKind,
-    pub range: Range<Unclipped<PointUtf16>>,
+    pub(crate) range: lsp_store::SymbolRange,
     pub container_name: Option<String>,
+}
+
+impl Symbol {
+    /// The range may be unavailable until `Project::open_buffer_for_symbol` completes.
+    pub fn range(&self) -> Option<Range<Unclipped<PointUtf16>>> {
+        self.range.get()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2733,66 +2749,8 @@ impl Project {
         new_path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<CreatedEntry>> {
-        let worktree_store = self.worktree_store.clone();
-        let Some((worktree, old_path, is_dir)) = worktree_store
-            .read(cx)
-            .worktree_and_entry_for_id(entry_id, cx)
-            .map(|(worktree, entry)| (worktree, entry.path.clone(), entry.is_dir()))
-        else {
-            return Task::ready(Err(anyhow!(format!("No worktree for entry {entry_id:?}"))));
-        };
-
-        let worktree_id = worktree.read(cx).id();
-        let is_root_entry = self.entry_is_worktree_root(entry_id, cx);
-
-        let lsp_store = self.lsp_store().downgrade();
-        cx.spawn(async move |project, cx| {
-            let (old_abs_path, new_abs_path) = {
-                let root_path = worktree.read_with(cx, |this, _| this.abs_path());
-                let new_abs_path = if is_root_entry {
-                    root_path
-                        .parent()
-                        .unwrap()
-                        .join(new_path.path.as_std_path())
-                } else {
-                    root_path.join(&new_path.path.as_std_path())
-                };
-                (root_path.join(old_path.as_std_path()), new_abs_path)
-            };
-            let transaction = LspStore::will_rename_entry(
-                lsp_store.clone(),
-                worktree_id,
-                &old_abs_path,
-                &new_abs_path,
-                is_dir,
-                cx.clone(),
-            )
-            .await;
-
-            let entry = worktree_store
-                .update(cx, |worktree_store, cx| {
-                    worktree_store.rename_entry(entry_id, new_path.clone(), cx)
-                })
-                .await?;
-
-            project
-                .update(cx, |_, cx| {
-                    cx.emit(Event::EntryRenamed {
-                        transaction,
-                        new_project_path: new_path.clone(),
-                        old_abs_path: old_abs_path.clone(),
-                        new_abs_path: new_abs_path.clone(),
-                    });
-                })
-                .ok();
-
-            lsp_store
-                .read_with(cx, |this, _| {
-                    this.did_rename_entry(worktree_id, &old_abs_path, &new_abs_path, is_dir);
-                })
-                .ok();
-            Ok(entry)
-        })
+        self.worktree_store
+            .update(cx, |store, cx| store.rename_entry(entry_id, new_path, cx))
     }
 
     #[inline]
@@ -2821,9 +2779,8 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<TrashId>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.trash_entry(entry_id, cx))
+        self.worktree_for_entry(entry_id, cx)?
+            .update(cx, |tree, cx| tree.trash_entry(entry_id, cx))
     }
 
     #[inline]
@@ -2832,9 +2789,8 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.delete_entry(entry_id, cx))
+        self.worktree_for_entry(entry_id, cx)?
+            .update(cx, |tree, cx| tree.delete_entry(entry_id, cx))
     }
 
     #[inline]
@@ -3527,19 +3483,38 @@ impl Project {
         buffers: HashSet<Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        cx.spawn(async move |this, cx| {
-            let save_tasks = buffers.into_iter().filter_map(|buffer| {
-                this.update(cx, |this, cx| this.save_buffer(buffer, cx))
-                    .ok()
-            });
-            try_join_all(save_tasks).await?;
+        self.save_buffers_with_reason(buffers, lsp::TextDocumentSaveReason::MANUAL, cx)
+    }
+
+    pub fn save_buffers_with_reason(
+        &self,
+        buffers: HashSet<Entity<Buffer>>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let tasks = buffers
+            .into_iter()
+            .map(|buffer| self.save_buffer_with_reason(buffer, reason, cx))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |_, _| {
+            try_join_all(tasks).await?;
             Ok(())
         })
     }
 
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.buffer_store
-            .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
+        self.save_buffer_with_reason(buffer, lsp::TextDocumentSaveReason::MANUAL, cx)
+    }
+
+    fn save_buffer_with_reason(
+        &self,
+        buffer: Entity<Buffer>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.buffer_store.update(cx, |store, cx| {
+            store.save_buffer_with_reason(buffer, reason, cx)
+        })
     }
 
     pub fn save_buffer_as(
@@ -3830,6 +3805,7 @@ impl Project {
                     return;
                 };
             }
+            LspStoreEvent::RefreshInlineValues => cx.emit(Event::RefreshInlineValues),
             LspStoreEvent::RefreshInlayHints { server_id } => cx.emit(Event::RefreshInlayHints {
                 server_id: *server_id,
             }),
@@ -4082,6 +4058,19 @@ impl Project {
                     .telemetry()
                     .report_discovered_project_type_events(*worktree_id, changes);
                 cx.emit(Event::WorktreeUpdatedEntries(*worktree_id, changes.clone()))
+            }
+            WorktreeStoreEvent::EntryRenamed {
+                transaction,
+                new_project_path,
+                old_abs_path,
+                new_abs_path,
+            } => {
+                cx.emit(Event::EntryRenamed {
+                    transaction: transaction.clone(),
+                    new_project_path: new_project_path.clone(),
+                    old_abs_path: old_abs_path.clone(),
+                    new_abs_path: new_abs_path.clone(),
+                });
             }
             WorktreeStoreEvent::WorktreeDeletedEntry(worktree_id, id) => {
                 cx.emit(Event::DeletedEntry(*worktree_id, *id))
@@ -4645,6 +4634,31 @@ impl Project {
         })
     }
 
+    pub fn selection_ranges(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        positions: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<Vec<Vec<Range<usize>>>>>> {
+        let request = GetSelectionRanges {
+            positions,
+            version: buffer.read(cx).version(),
+        };
+        if !self
+            .lsp_store
+            .read(cx)
+            .is_capable_for_proto_request(buffer, &request, cx)
+        {
+            return None;
+        }
+        Some(self.request_lsp(
+            buffer.clone(),
+            LanguageServerToQuery::FirstCapable,
+            request,
+            cx,
+        ))
+    }
+
     pub fn document_highlights<T: ToPointUtf16>(
         &mut self,
         buffer: &Entity<Buffer>,
@@ -4669,6 +4683,21 @@ impl Project {
             buffer.clone(),
             LanguageServerToQuery::FirstCapable,
             GetDocumentSymbols,
+            cx,
+        )
+    }
+
+    pub fn monikers<T: ToPointUtf16>(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        position: T,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<lsp::Moniker>>> {
+        let position = position.to_point_utf16(buffer.read(cx));
+        self.request_lsp(
+            buffer.clone(),
+            LanguageServerToQuery::FirstCapable,
+            GetMonikers { position },
             cx,
         )
     }
@@ -4841,10 +4870,27 @@ impl Project {
         kinds: Option<Vec<CodeActionKind>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<CodeAction>>>> {
+        self.code_actions_with_trigger(
+            buffer_handle,
+            range,
+            kinds,
+            lsp::CodeActionTriggerKind::INVOKED,
+            cx,
+        )
+    }
+
+    pub fn code_actions_with_trigger<T: Clone + ToOffset>(
+        &mut self,
+        buffer_handle: &Entity<Buffer>,
+        range: Range<T>,
+        kinds: Option<Vec<CodeActionKind>>,
+        trigger_kind: lsp::CodeActionTriggerKind,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CodeAction>>>> {
         let buffer = buffer_handle.read(cx);
         let range = buffer.anchor_before(range.start)..buffer.anchor_before(range.end);
         self.lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.code_actions(buffer_handle, range, kinds, cx)
+            lsp_store.code_actions(buffer_handle, range, kinds, trigger_kind, cx)
         })
     }
 
@@ -4943,29 +4989,52 @@ impl Project {
     ) -> Task<anyhow::Result<Vec<InlayHint>>> {
         let snapshot = buffer_handle.read(cx).snapshot();
 
-        let captures =
-            snapshot.debug_variables_query(Anchor::min_for_buffer(snapshot.remote_id())..range.end);
+        if active_stack_frame.position.buffer_id != snapshot.remote_id() {
+            return Task::ready(Ok(Vec::new()));
+        }
 
-        let row = snapshot
-            .summary_for_anchor::<text::PointUtf16>(&range.end)
-            .row as usize;
+        let request = self.lsp_store.update(cx, |store, cx| {
+            store.inline_values(
+                &buffer_handle,
+                &snapshot,
+                &active_stack_frame,
+                range.clone(),
+                cx,
+            )
+        });
 
-        let inline_value_locations = provide_inline_values(captures, &snapshot, row);
-
-        let stack_frame_id = active_stack_frame.stack_frame_id;
         cx.spawn(async move |this, cx| {
-            this.update(cx, |project, cx| {
+            let locations = match request {
+                Some(request) => request
+                    .await
+                    .context("requesting LSP inline values")
+                    .log_err(),
+                None => None,
+            };
+            let locations = locations.unwrap_or_else(|| {
+                let captures = snapshot
+                    .debug_variables_query(Anchor::min_for_buffer(snapshot.remote_id())..range.end);
+                let row = range.end.to_point_utf16(&snapshot).row;
+                provide_inline_values(captures, &snapshot, row as usize)
+            });
+
+            let resolve = this.update(cx, |project, cx| {
+                if project.breakpoint_store.read(cx).active_position() != Some(&active_stack_frame)
+                    || &buffer_handle.read(cx).version() != snapshot.version()
+                {
+                    return Task::ready(Ok(Vec::new()));
+                }
                 project.dap_store().update(cx, |dap_store, cx| {
                     dap_store.resolve_inline_value_locations(
                         session,
-                        stack_frame_id,
+                        active_stack_frame.stack_frame_id,
                         buffer_handle,
-                        inline_value_locations,
+                        locations,
                         cx,
                     )
                 })
-            })?
-            .await
+            })?;
+            resolve.await
         })
     }
 
@@ -6679,52 +6748,21 @@ impl Project {
     }
 
     pub fn any_language_server_supports_inlay_hints(&self, buffer: &Buffer, cx: &mut App) -> bool {
-        let Some(language) = buffer.language().cloned() else {
-            return false;
-        };
-        self.lsp_store.update(cx, |lsp_store, _| {
-            let relevant_language_servers = lsp_store
-                .languages
-                .lsp_adapters(&language.name())
-                .into_iter()
-                .map(|lsp_adapter| lsp_adapter.name())
-                .collect::<HashSet<_>>();
-            lsp_store
-                .language_server_statuses()
-                .filter_map(|(server_id, server_status)| {
-                    relevant_language_servers
-                        .contains(&server_status.name)
-                        .then_some(server_id)
-                })
-                .filter_map(|server_id| lsp_store.lsp_server_capabilities.get(&server_id))
-                .any(InlayHints::check_capabilities)
-        })
+        let lsp_store = self.lsp_store.read(cx);
+        let relevant_language_servers = lsp_store.relevant_language_server_names(buffer, cx);
+        lsp_store
+            .language_server_statuses()
+            .filter(|(_, status)| relevant_language_servers.contains(&status.name))
+            .filter_map(|(server_id, _)| lsp_store.lsp_server_capabilities.get(&server_id))
+            .any(InlayHints::check_capabilities)
     }
 
     pub fn any_language_server_supports_semantic_tokens(
         &self,
-        buffer: &Buffer,
-        cx: &mut App,
+        buffer: &Entity<Buffer>,
+        cx: &App,
     ) -> bool {
-        let Some(language) = buffer.language().cloned() else {
-            return false;
-        };
-        let lsp_store = self.lsp_store.read(cx);
-        let relevant_language_servers = lsp_store
-            .languages
-            .lsp_adapters(&language.name())
-            .into_iter()
-            .map(|lsp_adapter| lsp_adapter.name())
-            .collect::<HashSet<_>>();
-        lsp_store
-            .language_server_statuses()
-            .filter_map(|(server_id, server_status)| {
-                relevant_language_servers
-                    .contains(&server_status.name)
-                    .then_some(server_id)
-            })
-            .filter_map(|server_id| lsp_store.lsp_server_capabilities.get(&server_id))
-            .any(|capabilities| capabilities.semantic_tokens_provider.is_some())
+        self.lsp_store.read(cx).supports_semantic_tokens(buffer, cx)
     }
 
     pub fn language_server_id_for_name(
@@ -6733,22 +6771,15 @@ impl Project {
         name: &LanguageServerName,
         cx: &App,
     ) -> Option<LanguageServerId> {
-        let language = buffer.language()?;
-        let relevant_language_servers = self
-            .languages
-            .lsp_adapters(&language.name())
-            .into_iter()
-            .map(|lsp_adapter| lsp_adapter.name())
-            .collect::<HashSet<_>>();
-        if !relevant_language_servers.contains(name) {
+        let lsp_store = self.lsp_store.read(cx);
+        if !lsp_store
+            .relevant_language_server_names(buffer, cx)
+            .contains(name)
+        {
             return None;
         }
-        let opened_in_servers = self
-            .lsp_store
-            .read(cx)
-            .language_server_ids_for_opened_buffer(buffer.remote_id());
+        let opened_in_servers = lsp_store.language_server_ids_for_opened_buffer(buffer.remote_id());
         self.language_server_statuses(cx)
-            .filter(|(_, server_status)| relevant_language_servers.contains(&server_status.name))
             .find_map(|(server_id, server_status)| {
                 (&server_status.name == name
                     && opened_in_servers.is_none_or(|server_ids| server_ids.contains(&server_id)))
@@ -7468,11 +7499,13 @@ fn provide_inline_values(
 
                 if variable_position.insert(capture_range.end) {
                     variables.push(InlineValueLocation {
-                        variable_name,
-                        scope,
-                        lookup: VariableLookupKind::Variable,
-                        row: point.row as usize,
-                        column: point.column as usize,
+                        value: InlineValue::Variable {
+                            name: variable_name,
+                            scope,
+                            case_sensitive: true,
+                        },
+                        row: point.row,
+                        column: point.column,
                     });
                 }
             }

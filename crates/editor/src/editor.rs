@@ -90,7 +90,6 @@ pub use display_map::{
     ChunkRenderer, ChunkRendererContext, DisplayPoint, FoldPlaceholder, HighlightKey,
     NavigationOverlayKey, SemanticTokenHighlight,
 };
-pub use edit_prediction::make_suggestion_styles;
 pub(crate) use edit_prediction::{
     EditDisplayMode, EditPrediction, EditPredictionPreview, EditPredictionSettings,
     EditPredictionState, MenuEditPredictionsPolicy, RegisteredEditPredictionDelegate,
@@ -99,6 +98,7 @@ pub(crate) use edit_prediction::{
 pub(crate) use edit_prediction::{
     EditPredictionKeybindAction, EditPredictionKeybindSurface, edit_prediction_edit_text,
 };
+pub use edit_prediction::{LspEditPredictionDelegate, make_suggestion_styles};
 pub use edit_prediction_types::Direction;
 pub use edit_prediction_types::EditPredictionRequestTrigger;
 pub use editor_settings::{
@@ -1613,6 +1613,7 @@ struct SnippetState {
 
 pub struct RenameTarget {
     range: Range<text::Anchor>,
+    placeholder: Option<String>,
     language_server_id: Option<LanguageServerId>,
 }
 
@@ -1637,6 +1638,8 @@ type SelectSyntaxNodeHistoryState = (
 #[derive(Default)]
 struct SelectSyntaxNodeHistory {
     stack: Vec<SelectSyntaxNodeHistoryState>,
+    lsp_ranges: selection::LspSelectionRanges,
+    pending: Option<Task<()>>,
     // disable temporarily to allow changing selections without losing the stack
     pub disable_clearing: bool,
 }
@@ -1644,6 +1647,8 @@ struct SelectSyntaxNodeHistory {
 impl SelectSyntaxNodeHistory {
     pub fn try_clear(&mut self) {
         if !self.disable_clearing {
+            self.pending.take();
+            self.lsp_ranges = Default::default();
             self.stack.clear();
         }
     }
@@ -2127,6 +2132,9 @@ impl Editor {
                     project::Event::RefreshDocumentSymbols { .. } => {
                         editor.refresh_document_symbols(None, cx);
                     }
+                    project::Event::RefreshInlineValues => {
+                        editor.refresh_inline_values_if_stopped(cx);
+                    }
                     project::Event::RefreshInlayHints { server_id } => {
                         editor.refresh_inlay_hints(
                             InlayHintRefreshReason::RefreshRequested {
@@ -2145,6 +2153,7 @@ impl Editor {
                         editor.refresh_runnables(None, window, cx);
                         editor.update_lsp_data(None, window, cx);
                         editor.refresh_inlay_hints(InlayHintRefreshReason::ServerRemoved, cx);
+                        editor.refresh_inline_values_if_stopped(cx);
                         editor.refresh_document_highlights(cx);
                     }
                     project::Event::SnippetEdit(id, snippet_edits) => {
@@ -2174,6 +2183,7 @@ impl Editor {
                         if editor.buffer().read(cx).buffer(buffer_id).is_some() {
                             editor.register_buffer(buffer_id, cx);
                             editor.refresh_runnables(Some(buffer_id), window, cx);
+                            editor.refresh_inline_values_if_stopped(cx);
                             editor.invalidate_semantic_tokens(Some(buffer_id));
                             editor.update_lsp_data(Some(buffer_id), window, cx);
                             editor.refresh_inlay_hints(
@@ -5038,22 +5048,33 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        struct Tabstop<T> {
-            is_end_tabstop: bool,
-            ranges: Vec<Range<T>>,
-            choices: Option<Vec<String>>,
-        }
-
-        let tabstops = self.buffer.update(cx, |buffer, cx| {
+        self.buffer.update(cx, |buffer, cx| {
             let snippet_text: Arc<str> = snippet.text.clone().into();
             let edits = insertion_ranges
                 .iter()
                 .cloned()
                 .map(|range| (range, snippet_text.clone()));
             buffer.edit(edits, autoindent_mode, cx);
+        });
+        self.activate_snippet(insertion_ranges, &snippet, window, cx);
+        Ok(())
+    }
 
-            let snapshot = &*buffer.read(cx);
-            let snippet = &snippet;
+    fn activate_snippet(
+        &mut self,
+        insertion_ranges: &[Range<MultiBufferOffset>],
+        snippet: &Snippet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        struct Tabstop<T> {
+            is_end_tabstop: bool,
+            ranges: Vec<Range<T>>,
+            choices: Option<Vec<String>>,
+        }
+
+        let tabstops = {
+            let snapshot = &*self.buffer.read(cx).read(cx);
             snippet
                 .tabstops
                 .iter()
@@ -5087,7 +5108,7 @@ impl Editor {
                     }
                 })
                 .collect::<Vec<_>>()
-        });
+        };
         if let Some(tabstop) = tabstops.first() {
             self.change_selections(Default::default(), window, cx, |s| {
                 // Reverse order so that the first range is the newest created selection.
@@ -5179,7 +5200,6 @@ impl Editor {
                 }
             }
         }
-        Ok(())
     }
 
     pub fn move_to_next_snippet_tabstop(
@@ -8182,6 +8202,7 @@ impl Editor {
             let rename_target = prepare_rename.await?;
             if let Some(RenameTarget {
                 range: rename_range,
+                placeholder,
                 language_server_id,
             }) = rename_target
             {
@@ -8222,13 +8243,13 @@ impl Editor {
 
                     drop(buffer);
 
-                    // Position the selection in the rename editor so that it matches the current selection.
+                    let initial_name = placeholder.as_deref().unwrap_or(&old_name);
                     this.show_local_selections = false;
                     let rename_editor = cx.new(|cx| {
                         let mut editor = Editor::single_line(window, cx);
                         editor.buffer.update(cx, |buffer, cx| {
                             buffer.edit(
-                                [(MultiBufferOffset(0)..MultiBufferOffset(0), old_name.clone())],
+                                [(MultiBufferOffset(0)..MultiBufferOffset(0), initial_name)],
                                 None,
                                 cx,
                             )
@@ -8250,7 +8271,9 @@ impl Editor {
                                     tail_offset_in_rename_range..head_offset_in_rename_range
                                 }
                             };
-                        if rename_selection_range.end.0 > old_name.len() {
+                        if initial_name != old_name.as_ref()
+                            || rename_selection_range.end.0 > initial_name.len()
+                        {
                             editor.select_all(&SelectAll, window, cx);
                         } else {
                             editor.change_selections(Default::default(), window, cx, |s| {
@@ -10003,12 +10026,23 @@ impl Editor {
         }
     }
 
+    fn refresh_inline_values_if_stopped(&mut self, cx: &mut Context<Self>) {
+        if self.inline_value_cache.enabled
+            && self
+                .highlighted_rows
+                .contains_key(&TypeId::of::<ActiveDebugLine>())
+        {
+            self.refresh_inline_values(cx);
+        }
+    }
+
     pub fn refresh_inline_values(&mut self, cx: &mut Context<Self>) {
         let Some(semantics) = self.semantics_provider.clone() else {
             return;
         };
 
         if !self.inline_value_cache.enabled {
+            self.inline_value_cache.refresh_task = Task::ready(None);
             let inlays = std::mem::take(&mut self.inline_value_cache.inlays);
             self.splice_inlays(&inlays, Vec::new(), cx);
             return;
@@ -12135,10 +12169,8 @@ impl SemanticsProvider for WeakEntity<Project> {
     }
 
     fn supports_semantic_tokens(&self, buffer: &Entity<Buffer>, cx: &mut App) -> bool {
-        self.update(cx, |project, cx| {
-            buffer.update(cx, |buffer, cx| {
-                project.any_language_server_supports_semantic_tokens(buffer, cx)
-            })
+        self.read_with(cx, |project, cx| {
+            project.any_language_server_supports_semantic_tokens(buffer, cx)
         })
         .unwrap_or(false)
     }
@@ -12226,9 +12258,11 @@ impl SemanticsProvider for WeakEntity<Project> {
                 Ok(match task.await? {
                     PrepareRenameResponse::Success {
                         range,
+                        placeholder,
                         language_server_id,
                     } => Some(RenameTarget {
                         range,
+                        placeholder,
                         language_server_id,
                     }),
                     PrepareRenameResponse::InvalidPosition => None,
@@ -12243,6 +12277,7 @@ impl SemanticsProvider for WeakEntity<Project> {
                             Some(RenameTarget {
                                 range: snapshot.anchor_before(range.start)
                                     ..snapshot.anchor_after(range.end),
+                                placeholder: None,
                                 language_server_id: None,
                             })
                         })

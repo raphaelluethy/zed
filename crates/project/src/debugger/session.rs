@@ -24,6 +24,7 @@ use dap::{
     Capabilities, ContinueArguments, EvaluateArgumentsContext, Module, Source, StackFrameId,
     SteppingGranularity, StoppedEvent, VariableReference,
     client::{DebugAdapterClient, SessionId},
+    inline_value::VariableScope,
     messages::{Events, Message},
 };
 use dap::{
@@ -2614,28 +2615,37 @@ impl Session {
             .unwrap_or_default()
     }
 
-    pub fn variables_by_stack_frame_id(
+    pub(super) fn inline_variable(
         &self,
         stack_frame_id: StackFrameId,
-        globals: bool,
-        locals: bool,
-    ) -> Vec<dap::Variable> {
+        scope: VariableScope,
+        name: &str,
+        case_sensitive: bool,
+    ) -> Option<&dap::Variable> {
         let state = self.session_state();
-        let Some(stack_frame) = state.stack_frames.get(&stack_frame_id) else {
-            return Vec::new();
+        let stack_frame = state.stack_frames.get(&stack_frame_id)?;
+        let lowercase_name = (!case_sensitive).then(|| name.to_lowercase());
+        let find = |scope| {
+            stack_frame
+                .scopes
+                .iter()
+                .filter(|candidate| match scope {
+                    VariableScope::Frame => true,
+                    VariableScope::Local => candidate.name.to_lowercase().contains("local"),
+                    VariableScope::Global => candidate.name.to_lowercase().contains("global"),
+                })
+                .filter_map(|scope| state.variables.get(&scope.variables_reference))
+                .flatten()
+                .find(|variable| match &lowercase_name {
+                    Some(name) => variable.name.to_lowercase() == *name,
+                    None => variable.name == name,
+                })
         };
-
-        stack_frame
-            .scopes
-            .iter()
-            .filter(|scope| {
-                (scope.name.to_lowercase().contains("local") && locals)
-                    || (scope.name.to_lowercase().contains("global") && globals)
-            })
-            .filter_map(|scope| state.variables.get(&scope.variables_reference))
-            .flatten()
-            .cloned()
-            .collect()
+        if scope == VariableScope::Local {
+            find(scope).or_else(|| find(VariableScope::Global))
+        } else {
+            find(scope)
+        }
     }
 
     pub fn watchers(&self) -> &HashMap<SharedString, Watcher> {

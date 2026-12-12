@@ -806,6 +806,10 @@ async fn test_collaborating_with_code_actions(
                 params.text_document.uri,
                 lsp::Uri::from_file_path(path!("/a/main.rs")).unwrap(),
             );
+            assert_eq!(
+                params.context.trigger_kind,
+                Some(lsp::CodeActionTriggerKind::AUTOMATIC)
+            );
             assert_eq!(params.range.start, lsp::Position::new(0, 0));
             assert_eq!(params.range.end, lsp::Position::new(0, 0));
             Ok(None)
@@ -1305,10 +1309,10 @@ async fn test_remote_rename_uses_server_that_prepared_it(
         });
     let _prepared_prepare_requests = prepared_server
         .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(|_, _| async move {
-            Ok(Some(lsp::PrepareRenameResponse::Range(lsp::Range::new(
-                lsp::Position::new(0, 6),
-                lsp::Position::new(0, 9),
-            ))))
+            Ok(Some(lsp::PrepareRenameResponse::RangeWithPlaceholder {
+                range: lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 9)),
+                placeholder: "π_ONE".into(),
+            }))
         });
     let unprepared_rename_count = Arc::new(AtomicUsize::new(0));
     let _unprepared_rename_requests = unprepared_server
@@ -1323,7 +1327,12 @@ async fn test_remote_rename_uses_server_that_prepared_it(
     let _prepared_rename_requests = prepared_server
         .set_request_handler::<lsp::request::Rename, _, _>({
             let prepared_rename_count = prepared_rename_count.clone();
-            move |_, _| {
+            move |params, _| {
+                assert_eq!(
+                    params.text_document_position.position,
+                    lsp::Position::new(0, 6)
+                );
+                assert_eq!(params.new_name, "TWO");
                 prepared_rename_count.fetch_add(1, atomic::Ordering::SeqCst);
                 async move { Ok(None) }
             }
@@ -1331,20 +1340,25 @@ async fn test_remote_rename_uses_server_that_prepared_it(
 
     let prepare_rename = editor_b.update_in(cx_b, |editor, window, cx| {
         editor.change_selections(SelectionEffects::no_scroll(), window, cx, |selections| {
-            selections.select_ranges([MultiBufferOffset(7)..MultiBufferOffset(7)])
+            selections.select_ranges([MultiBufferOffset(7)..MultiBufferOffset(8)])
         });
         editor.rename(&Rename, window, cx).unwrap()
     });
     prepare_rename.await.unwrap();
     editor_b.update(cx_b, |editor, cx| {
         let rename = editor.pending_rename().unwrap();
+        assert_eq!(rename.old_name.as_ref(), "ONE");
         rename.editor.update(cx, |rename_editor, cx| {
+            assert_eq!(rename_editor.text(cx), "π_ONE");
+            let selection = rename_editor
+                .selections
+                .newest::<MultiBufferOffset>(&rename_editor.display_snapshot(cx));
+            assert_eq!(
+                selection.range(),
+                MultiBufferOffset(0)..MultiBufferOffset("π_ONE".len())
+            );
             rename_editor.buffer().update(cx, |rename_buffer, cx| {
-                rename_buffer.edit(
-                    [(MultiBufferOffset(0)..MultiBufferOffset(3), "TWO")],
-                    None,
-                    cx,
-                );
+                rename_buffer.edit([(selection.range(), "TWO")], None, cx);
             });
         });
     });
@@ -1471,6 +1485,151 @@ async fn test_remote_rename_with_stale_server_id_falls_back_to_capable_server(
     buffer_b.read_with(cx_b, |buffer, _| {
         assert_eq!(buffer.text(), "const TWO: usize = 1;");
     });
+}
+
+#[gpui::test]
+async fn test_remote_type_hierarchy_locations(
+    cx_a: &mut TestAppContext,
+    cx_b: &mut TestAppContext,
+) {
+    use lsp::TypeHierarchyDirection::{Subtypes, Supertypes};
+
+    let mut server = TestServer::start(cx_a.executor()).await;
+    let client_a = server.create_client(cx_a, "user_a").await;
+    let client_b = server.create_client(cx_b, "user_b").await;
+    server
+        .create_room(&mut [(&client_a, cx_a), (&client_b, cx_b)])
+        .await;
+
+    cx_a.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.private_files =
+                    Some(vec!["**/private.rs".to_string()].into());
+            });
+        });
+    });
+    client_a.language_registry().add(rust_lang());
+    let mut fake_servers = client_a.language_registry().register_fake_lsp(
+        "Rust",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities::default(),
+            ..FakeLspAdapter::default()
+        },
+    );
+    client_b.language_registry().add(rust_lang());
+    client_a
+        .fs()
+        .insert_tree(
+            path!("/dir"),
+            json!({
+                "one.rs": "trait One {}",
+                "other.rs": "trait Parent {}\ntrait Child {}",
+                "private.rs": "trait Private {}",
+            }),
+        )
+        .await;
+    let (project_a, worktree_id) = client_a.build_local_project(path!("/dir"), cx_a).await;
+    let project_id = cx_a
+        .read(ActiveCall::global)
+        .update(cx_a, |call, cx| call.share_project(project_a.clone(), cx))
+        .await
+        .expect("share project");
+    let project_b = client_b.join_remote_project(project_id, cx_b).await;
+    let (buffer_b, _handle) = project_b
+        .update(cx_b, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("one.rs")), cx)
+        })
+        .await
+        .expect("open guest buffer");
+    let fake_server = fake_servers.next().await.expect("host language server");
+    cx_a.run_until_parked();
+
+    let lookup = |direction, cx: &mut TestAppContext| {
+        project_b.update(cx, |project, cx| {
+            project.type_hierarchy_locations(&buffer_b, 7, direction, cx)
+        })
+    };
+    assert!(lookup(Supertypes, cx_b).await.expect("lookup").is_none());
+    fake_server
+        .request::<lsp::request::RegisterCapability>(
+            lsp::RegistrationParams {
+                registrations: vec![lsp::Registration {
+                    id: "file-type-hierarchy".to_string(),
+                    method: "textDocument/prepareTypeHierarchy".to_string(),
+                    register_options: Some(json!({
+                        "documentSelector": [{ "language": "rust", "scheme": "file" }],
+                    })),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register type hierarchy on the host");
+
+    fn item(name: &str, uri: lsp::Uri, row: u32) -> lsp::TypeHierarchyItem {
+        let end = 6 + name.len() as u32;
+        lsp::TypeHierarchyItem {
+            name: name.into(),
+            kind: lsp::SymbolKind::INTERFACE,
+            tags: None,
+            detail: None,
+            uri,
+            range: lsp::Range::new(lsp::Position::new(row, 0), lsp::Position::new(row, end + 3)),
+            selection_range: lsp::Range::new(
+                lsp::Position::new(row, 6),
+                lsp::Position::new(row, end),
+            ),
+            data: Some(json!({ "opaque": name })),
+        }
+    }
+
+    fake_server.set_request_handler::<lsp::request::TypeHierarchyPrepare, _, _>(
+        |params, _| async move {
+            let at = params.text_document_position_params;
+            assert_eq!(at.position, lsp::Position::new(0, 7));
+            Ok(Some(vec![item("One", at.text_document.uri, 0)]))
+        },
+    );
+    fake_server.set_request_handler::<lsp::request::TypeHierarchySupertypes, _, _>(
+        |params, _| async move {
+            assert_eq!(params.item.data, Some(json!({ "opaque": "One" })));
+            let uri = lsp::Uri::from_file_path(path!("/dir/other.rs")).expect("valid URI");
+            let private_uri =
+                lsp::Uri::from_file_path(path!("/dir/private.rs")).expect("valid URI");
+            Ok(Some(vec![
+                item("Parent", uri, 0),
+                item("Private", private_uri, 0),
+            ]))
+        },
+    );
+    fake_server.set_request_handler::<lsp::request::TypeHierarchySubtypes, _, _>(
+        |params, _| async move {
+            assert_eq!(params.item.data, Some(json!({ "opaque": "One" })));
+            let uri = lsp::Uri::from_file_path(path!("/dir/other.rs")).expect("valid URI");
+            Ok(Some(vec![item("Child", uri, 1)]))
+        },
+    );
+
+    for (direction, expected) in [(Supertypes, "Parent"), (Subtypes, "Child")] {
+        let links = lookup(direction, cx_b)
+            .await
+            .expect("lookup")
+            .expect("provider");
+        assert_eq!(links.len(), 1);
+        let target = &links.first().expect("visible hierarchy link").target;
+        let selected = target.buffer.read_with(cx_b, |buffer, _| {
+            buffer
+                .text_for_range(target.range.clone())
+                .collect::<String>()
+        });
+        assert_eq!(selected, expected);
+    }
+
+    fake_server
+        .set_request_handler::<lsp::request::TypeHierarchyPrepare, _, _>(|_, _| async { Ok(None) });
+    assert_eq!(lookup(Subtypes, cx_b).await.expect("lookup"), Some(vec![]));
 }
 
 #[gpui::test]

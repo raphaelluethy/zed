@@ -1,3 +1,5 @@
+mod selection_range;
+pub(crate) use selection_range::GetSelectionRanges;
 pub mod signature_help;
 
 use crate::{
@@ -39,6 +41,8 @@ use text::{BufferId, LineEnding};
 use util::rel_path::RelPath;
 use util::{ResultExt as _, debug_panic};
 
+mod moniker;
+pub(crate) use moniker::GetMonikers;
 pub use signature_help::SignatureHelp;
 
 fn code_action_kind_matches(requested: &lsp::CodeActionKind, actual: &lsp::CodeActionKind) -> bool {
@@ -240,6 +244,7 @@ pub(crate) struct GetCompletions {
 pub(crate) struct GetCodeActions {
     pub range: Range<Anchor>,
     pub kinds: Option<Vec<lsp::CodeActionKind>>,
+    pub trigger_kind: lsp::CodeActionTriggerKind,
 }
 
 #[derive(Debug)]
@@ -259,6 +264,9 @@ pub(crate) struct InlayHints {
 pub(crate) struct SemanticTokensFull {
     pub for_server: Option<LanguageServerId>,
 }
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SemanticTokensRange(pub SemanticTokensFull);
 
 #[derive(Debug, Clone)]
 pub(crate) struct SemanticTokensDelta {
@@ -996,31 +1004,40 @@ impl LspCommand for PrepareRename {
         server_id: LanguageServerId,
         cx: AsyncApp,
     ) -> Result<PrepareRenameResponse> {
-        buffer.read_with(&cx, |buffer, _| match message {
-            Some(lsp::PrepareRenameResponse::Range(range))
-            | Some(lsp::PrepareRenameResponse::RangeWithPlaceholder { range, .. }) => {
-                let Range { start, end } = range_from_lsp(range);
-                if buffer.clip_point_utf16(start, Bias::Left) == start.0
-                    && buffer.clip_point_utf16(end, Bias::Left) == end.0
-                {
-                    Ok(PrepareRenameResponse::Success {
-                        range: buffer.anchor_after(start)..buffer.anchor_before(end),
-                        language_server_id: Some(server_id),
-                    })
-                } else {
-                    Ok(PrepareRenameResponse::InvalidPosition)
+        buffer.read_with(&cx, |buffer, _| {
+            let (range, placeholder) = match message {
+                Some(lsp::PrepareRenameResponse::Range(range)) => (range, None),
+                Some(lsp::PrepareRenameResponse::RangeWithPlaceholder { range, placeholder }) => {
+                    (range, Some(placeholder))
                 }
-            }
-            Some(lsp::PrepareRenameResponse::DefaultBehavior { .. }) => {
-                let snapshot = buffer.snapshot();
-                let (range, _) = snapshot.surrounding_word(self.position, None);
-                let range = snapshot.anchor_after(range.start)..snapshot.anchor_before(range.end);
-                Ok(PrepareRenameResponse::Success {
-                    range,
-                    language_server_id: Some(server_id),
+                Some(lsp::PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: true,
+                }) => {
+                    let snapshot = buffer.snapshot();
+                    let (range, _) = snapshot.surrounding_word(self.position, None);
+                    return Ok(PrepareRenameResponse::Success {
+                        range: snapshot.anchor_after(range.start)
+                            ..snapshot.anchor_before(range.end),
+                        placeholder: None,
+                        language_server_id: Some(server_id),
+                    });
+                }
+                Some(lsp::PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: false,
                 })
+                | None => return Ok(PrepareRenameResponse::InvalidPosition),
+            };
+            let Range { start, end } = range_from_lsp(range);
+            if buffer.clip_point_utf16(start, Bias::Left) != start.0
+                || buffer.clip_point_utf16(end, Bias::Left) != end.0
+            {
+                return Ok(PrepareRenameResponse::InvalidPosition);
             }
-            None => Ok(PrepareRenameResponse::InvalidPosition),
+            Ok(PrepareRenameResponse::Success {
+                range: buffer.anchor_after(start)..buffer.anchor_before(end),
+                placeholder,
+                language_server_id: Some(server_id),
+            })
         })
     }
 
@@ -1066,6 +1083,7 @@ impl LspCommand for PrepareRename {
         match response {
             PrepareRenameResponse::Success {
                 range,
+                placeholder,
                 language_server_id,
             } => proto::PrepareRenameResponse {
                 can_rename: true,
@@ -1073,6 +1091,7 @@ impl LspCommand for PrepareRename {
                 start: Some(language::proto::serialize_anchor(&range.start)),
                 end: Some(language::proto::serialize_anchor(&range.end)),
                 version: serialize_version(buffer_version),
+                placeholder,
                 language_server_id: language_server_id.map(LanguageServerId::to_proto),
             },
             PrepareRenameResponse::OnlyUnpreparedRenameSupported => proto::PrepareRenameResponse {
@@ -1081,6 +1100,7 @@ impl LspCommand for PrepareRename {
                 start: None,
                 end: None,
                 version: vec![],
+                placeholder: None,
                 language_server_id: None,
             },
             PrepareRenameResponse::InvalidPosition => proto::PrepareRenameResponse {
@@ -1089,6 +1109,7 @@ impl LspCommand for PrepareRename {
                 start: None,
                 end: None,
                 version: vec![],
+                placeholder: None,
                 language_server_id: None,
             },
         }
@@ -1113,6 +1134,7 @@ impl LspCommand for PrepareRename {
             ) {
                 Ok(PrepareRenameResponse::Success {
                     range: start..end,
+                    placeholder: message.placeholder,
                     language_server_id: message
                         .language_server_id
                         .map(LanguageServerId::from_proto),
@@ -3663,7 +3685,7 @@ impl LspCommand for GetCodeActions {
             context: lsp::CodeActionContext {
                 diagnostics: relevant_diagnostics,
                 only: self.kinds.clone(),
-                ..lsp::CodeActionContext::default()
+                trigger_kind: Some(self.trigger_kind),
             },
         })
     }
@@ -3699,6 +3721,9 @@ impl LspCommand for GetCodeActions {
             .filter_map(|entry| {
                 let (lsp_action, resolved) = match entry {
                     lsp::CodeActionOrCommand::CodeAction(lsp_action) => {
+                        if lsp_action.disabled.is_some() {
+                            return None;
+                        }
                         if let Some(command) = lsp_action.command.as_ref()
                             && !available_commands.contains(&command.command)
                         {
@@ -3740,6 +3765,13 @@ impl LspCommand for GetCodeActions {
             start: Some(language::proto::serialize_anchor(&self.range.start)),
             end: Some(language::proto::serialize_anchor(&self.range.end)),
             version: serialize_version(&buffer.version()),
+            automatic: self.trigger_kind == lsp::CodeActionTriggerKind::AUTOMATIC,
+            kinds: self
+                .kinds
+                .iter()
+                .flatten()
+                .map(|kind| kind.as_str().to_owned())
+                .collect(),
         }
     }
 
@@ -3765,7 +3797,13 @@ impl LspCommand for GetCodeActions {
 
         Ok(Self {
             range: start..end,
-            kinds: None,
+            kinds: (!message.kinds.is_empty())
+                .then(|| message.kinds.into_iter().map(Into::into).collect()),
+            trigger_kind: if message.automatic {
+                lsp::CodeActionTriggerKind::AUTOMATIC
+            } else {
+                lsp::CodeActionTriggerKind::INVOKED
+            },
         })
     }
 
@@ -4709,6 +4747,17 @@ impl LspCommand for InlayHints {
     }
 }
 
+fn semantic_tokens_options(
+    capabilities: &ServerCapabilities,
+) -> Option<&lsp::SemanticTokensOptions> {
+    match capabilities.semantic_tokens_provider.as_ref()? {
+        lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(options) => Some(options),
+        lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(options) => {
+            Some(&options.semantic_tokens_options)
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl LspCommand for SemanticTokensFull {
     type Response = SemanticTokensResponse;
@@ -4720,24 +4769,14 @@ impl LspCommand for SemanticTokensFull {
     }
 
     fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
-        capabilities
-            .server_capabilities
-            .semantic_tokens_provider
-            .as_ref()
-            .is_some_and(|semantic_tokens_provider| {
-                let options = match semantic_tokens_provider {
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => opts,
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(
-                        opts,
-                    ) => &opts.semantic_tokens_options,
-                };
-
-                match options.full {
-                    Some(lsp::SemanticTokensFullOptions::Bool(is_supported)) => is_supported,
-                    Some(lsp::SemanticTokensFullOptions::Delta { .. }) => true,
-                    None => false,
-                }
-            })
+        matches!(
+            semantic_tokens_options(capabilities.server_capabilities)
+                .and_then(|options| options.full.as_ref()),
+            Some(
+                lsp::SemanticTokensFullOptions::Bool(true)
+                    | lsp::SemanticTokensFullOptions::Delta { .. }
+            )
+        )
     }
 
     fn to_lsp(
@@ -4861,6 +4900,97 @@ impl LspCommand for SemanticTokensFull {
 }
 
 #[async_trait(?Send)]
+impl LspCommand for SemanticTokensRange {
+    type Response = SemanticTokensResponse;
+    type LspRequest = lsp::SemanticTokensRangeRequest;
+    type ProtoRequest = proto::SemanticTokens;
+
+    fn display_name(&self) -> &str {
+        "Semantic tokens range"
+    }
+
+    fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
+        semantic_tokens_options(capabilities.server_capabilities)
+            .is_some_and(|options| options.range == Some(true))
+    }
+
+    fn to_lsp(
+        &self,
+        path: &Path,
+        buffer: &Buffer,
+        _: &Arc<LanguageServer>,
+        _: &App,
+    ) -> Result<lsp::SemanticTokensRangeParams> {
+        // The cache and the guest protocol both store a complete buffer per version.
+        Ok(lsp::SemanticTokensRangeParams {
+            text_document: make_text_document_identifier(path)?,
+            range: range_to_lsp(PointUtf16::zero()..buffer.max_point_utf16())?,
+            partial_result_params: Default::default(),
+            work_done_progress_params: Default::default(),
+        })
+    }
+
+    async fn response_from_lsp(
+        self,
+        message: Option<lsp::SemanticTokensRangeResult>,
+        _: Entity<LspStore>,
+        _: Entity<Buffer>,
+        _: LanguageServerId,
+        _: AsyncApp,
+    ) -> Result<SemanticTokensResponse> {
+        let data = match message {
+            Some(lsp::SemanticTokensRangeResult::Tokens(tokens)) => tokens.data,
+            Some(lsp::SemanticTokensRangeResult::Partial(tokens)) => tokens.data,
+            None => Vec::new(),
+        };
+        // A range result ID cannot serve as the base of a full/delta request.
+        Ok(SemanticTokensResponse::Full {
+            data,
+            result_id: None,
+        })
+    }
+
+    fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::SemanticTokens {
+        self.0.to_proto(project_id, buffer)
+    }
+
+    async fn from_proto(
+        message: proto::SemanticTokens,
+        store: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        cx: AsyncApp,
+    ) -> Result<Self> {
+        SemanticTokensFull::from_proto(message, store, buffer, cx)
+            .await
+            .map(Self)
+    }
+
+    fn response_to_proto(
+        response: SemanticTokensResponse,
+        store: &mut LspStore,
+        peer_id: PeerId,
+        buffer_version: &clock::Global,
+        cx: &mut App,
+    ) -> proto::SemanticTokensResponse {
+        SemanticTokensFull::response_to_proto(response, store, peer_id, buffer_version, cx)
+    }
+
+    async fn response_from_proto(
+        self,
+        message: proto::SemanticTokensResponse,
+        store: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        cx: AsyncApp,
+    ) -> Result<SemanticTokensResponse> {
+        self.0.response_from_proto(message, store, buffer, cx).await
+    }
+
+    fn buffer_id_from_proto(message: &proto::SemanticTokens) -> Result<BufferId> {
+        SemanticTokensFull::buffer_id_from_proto(message)
+    }
+}
+
+#[async_trait(?Send)]
 impl LspCommand for SemanticTokensDelta {
     type Response = SemanticTokensResponse;
     type LspRequest = lsp::SemanticTokensFullDeltaRequest;
@@ -4871,24 +5001,11 @@ impl LspCommand for SemanticTokensDelta {
     }
 
     fn check_capabilities(&self, capabilities: AdapterServerCapabilities<'_>) -> bool {
-        capabilities
-            .server_capabilities
-            .semantic_tokens_provider
-            .as_ref()
-            .is_some_and(|semantic_tokens_provider| {
-                let options = match semantic_tokens_provider {
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensOptions(opts) => opts,
-                    lsp::SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(
-                        opts,
-                    ) => &opts.semantic_tokens_options,
-                };
-
-                match options.full {
-                    Some(lsp::SemanticTokensFullOptions::Delta { delta }) => delta.unwrap_or(false),
-                    // `full: true` (instead of `full: { delta: true }`) means no support for delta.
-                    _ => false,
-                }
-            })
+        matches!(
+            semantic_tokens_options(capabilities.server_capabilities)
+                .and_then(|options| options.full.as_ref()),
+            Some(lsp::SemanticTokensFullOptions::Delta { delta: Some(true) })
+        )
     }
 
     fn to_lsp(

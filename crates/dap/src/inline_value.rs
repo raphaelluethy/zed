@@ -1,20 +1,24 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VariableLookupKind {
-    Variable,
-    Expression,
+pub enum InlineValue {
+    Text(String),
+    Variable {
+        name: String,
+        scope: VariableScope,
+        case_sensitive: bool,
+    },
+    Expression(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VariableScope {
     Local,
     Global,
+    Frame,
 }
 
 #[derive(Debug, Clone)]
 pub struct InlineValueLocation {
-    pub variable_name: String,
-    pub scope: VariableScope,
-    pub lookup: VariableLookupKind,
-    pub row: usize,
-    pub column: usize,
+    pub value: InlineValue,
+    pub row: u32,
+    pub column: u32,
 }

@@ -921,6 +921,7 @@ fn update_command_palette_filter(cx: &mut App) {
                     filter.show_action_types(edit_prediction_actions.iter());
                 }
                 EditPredictionProvider::Zed
+                | EditPredictionProvider::Lsp
                 | EditPredictionProvider::Codestral
                 | EditPredictionProvider::Ollama
                 | EditPredictionProvider::OpenAiCompatibleApi

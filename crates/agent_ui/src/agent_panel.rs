@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use zed_actions::{
     DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize,
     agent::{
-        AddSelectionToThread, ConflictContent, LogoutAgent, OpenSettings, ReauthenticateAgent,
-        ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
+        AddSelectionToThread, ConflictContent, LogoutAgent, OpenAgentPanelInTab, OpenSettings,
+        ReauthenticateAgent, ResetAgentZoom, ResetOnboarding, ResolveConflictedFilesWithAgent,
         ResolveConflictsWithAgent, ReviewBranchDiff, SelectAgent,
     },
     assistant::{
@@ -472,6 +472,7 @@ pub fn init(cx: &mut App) {
     cx.observe_new(
         |workspace: &mut Workspace, _window, _cx: &mut Context<Workspace>| {
             workspace
+                .register_action(AgentPanel::open_in_tab)
                 .register_action(|workspace, _: &NewThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
@@ -1222,8 +1223,59 @@ impl BaseView {
     }
 }
 
+struct AgentPanelTab {
+    panel: Entity<AgentPanel>,
+    focus_handle: FocusHandle,
+}
+
+impl Focusable for AgentPanelTab {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<ItemEvent> for AgentPanelTab {}
+
+impl workspace::item::Item for AgentPanelTab {
+    type Event = ItemEvent;
+
+    fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        "Agent".into()
+    }
+
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::ZedAssistant).color(Color::Muted))
+    }
+
+    fn show_toolbar(&self) -> bool {
+        false
+    }
+
+    fn to_item_events(event: &ItemEvent, emit: &mut dyn FnMut(ItemEvent)) {
+        emit(*event);
+    }
+}
+
+impl Render for AgentPanelTab {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("agent-panel-tab")
+            .track_focus(&self.focus_handle)
+            .role(gpui::Role::TabPanel)
+            .aria_label("Agent")
+            .size_full()
+            .child(self.panel.clone())
+    }
+}
+
+struct TabHost {
+    tab: WeakEntity<AgentPanelTab>,
+    _subscription: Subscription,
+}
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
+    tab_host: Option<TabHost>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
     user_store: Entity<UserStore>,
@@ -1637,6 +1689,11 @@ impl AgentPanel {
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
+            if !this.enabled(cx)
+                && let Some(tab) = this.tab_host.as_ref().and_then(|host| host.tab.upgrade())
+            {
+                tab.update(cx, |_, cx| cx.emit(ItemEvent::CloseItem));
+            }
         });
 
         cx.on_release(|this, cx| {
@@ -1646,6 +1703,7 @@ impl AgentPanel {
 
         let panel = Self {
             workspace_id,
+            tab_host: None,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
             workspace,
@@ -1688,6 +1746,89 @@ impl AgentPanel {
 
         panel.ensure_native_agent_connection(cx);
         panel
+    }
+
+    fn open_in_tab(
+        workspace: &mut Workspace,
+        _: &OpenAgentPanelInTab,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(panel) = workspace
+            .panel::<Self>(cx)
+            .filter(|panel| panel.read(cx).enabled(cx))
+        else {
+            return;
+        };
+        if let Some(tab) = workspace.item_of_type::<AgentPanelTab>(cx) {
+            workspace.activate_item(&tab, true, true, window, cx);
+            return;
+        }
+
+        let dock = workspace.dock_at_position(panel.read(cx).position(window, cx));
+        dock.update(cx, |dock, cx| dock.deactivate_panel(&panel, window, cx));
+
+        let tab = cx.new(|cx: &mut Context<AgentPanelTab>| {
+            let focus_handle = cx.focus_handle();
+            cx.on_focus(&focus_handle, window, |tab, window, cx| {
+                tab.panel
+                    .read(cx)
+                    .activation_focus_handle(cx)
+                    .focus(window, cx);
+            })
+            .detach();
+            AgentPanelTab {
+                panel: panel.clone(),
+                focus_handle,
+            }
+        });
+        let tab_id = tab.entity_id();
+        let panel_id = panel.entity_id();
+        let subscription = cx.subscribe_in(
+            &cx.entity(),
+            window,
+            move |workspace, _, event, window, cx| {
+                // Moving a tab also emits ItemRemoved. By the time the event arrives
+                // the destination pane already owns the item.
+                if !matches!(event, workspace::Event::ItemRemoved { item_id } if *item_id == tab_id)
+                    && !matches!(event, workspace::Event::PaneRemoved)
+                {
+                    return;
+                }
+                if workspace.item_of_type::<AgentPanelTab>(cx).is_some() {
+                    return;
+                }
+                let Some(panel) = workspace
+                    .panel::<Self>(cx)
+                    .filter(|panel| panel.entity_id() == panel_id)
+                else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.tab_host = None;
+                    cx.notify();
+                });
+                if panel.read(cx).enabled(cx)
+                    && workspace
+                        .dock_at_position(panel.read(cx).position(window, cx))
+                        .read(cx)
+                        .visible_panel()
+                        .is_none()
+                {
+                    workspace.open_panel::<Self>(window, cx);
+                }
+            },
+        );
+        panel.update(cx, |panel, cx| {
+            panel.zoomed = false;
+            panel.tab_host = Some(TabHost {
+                tab: tab.downgrade(),
+                _subscription: subscription,
+            });
+            panel.ensure_thread_initialized(window, cx);
+            cx.notify();
+        });
+        workspace.add_item_to_active_pane(Box::new(tab), None, true, window, cx);
     }
 
     pub fn toggle_focus(
@@ -1834,6 +1975,14 @@ impl AgentPanel {
 
     pub fn is_visible(workspace: &Entity<Workspace>, cx: &App) -> bool {
         let workspace_read = workspace.read(cx);
+
+        if workspace_read.panes().iter().any(|pane| {
+            pane.read(cx)
+                .active_item()
+                .is_some_and(|item| item.downcast::<AgentPanelTab>().is_some())
+        }) {
+            return true;
+        }
 
         workspace_read
             .panel::<AgentPanel>(cx)
@@ -5151,6 +5300,10 @@ impl EventEmitter<PanelEvent> for AgentPanel {}
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
 
 impl Panel for AgentPanel {
+    fn workspace_item(&self) -> Option<Box<dyn ItemHandle>> {
+        Some(Box::new(self.tab_host.as_ref()?.tab.upgrade()?))
+    }
+
     fn persistent_name() -> &'static str {
         "AgentPanel"
     }
@@ -5760,6 +5913,7 @@ impl AgentPanel {
             _ => focus_handle.clone(),
         };
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
+        let in_tab = self.tab_host.is_some();
 
         let conversation_view = match &self.base_view {
             BaseView::AgentThread { conversation_view } => Some(conversation_view.clone()),
@@ -5942,6 +6096,12 @@ impl AgentPanel {
                         menu = menu
                             .action("Settings", Box::new(OpenSettings))
                             .separator()
+                            .when(!in_tab, |menu| {
+                                menu.action(
+                                    "Open Agent Panel in Tab",
+                                    Box::new(OpenAgentPanelInTab),
+                                )
+                            })
                             .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
 
                         let auth_status = conversation_view
@@ -6354,7 +6514,9 @@ impl AgentPanel {
                         .gap_1()
                         .children(sandbox_status)
                         .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
+                        .when(self.tab_host.is_none(), |this| {
+                            this.child(full_screen_button)
+                        })
                         .child(self.render_panel_options_menu(window, cx)),
                 )
                 .into_any_element()
@@ -6757,7 +6919,9 @@ impl Render for AgentPanel {
             .on_action(cx.listener(Self::increase_font_size))
             .on_action(cx.listener(Self::decrease_font_size))
             .on_action(cx.listener(Self::reset_font_size))
-            .on_action(cx.listener(Self::toggle_zoom))
+            .when(self.tab_host.is_none(), |this| {
+                this.on_action(cx.listener(Self::toggle_zoom))
+            })
             .on_action(cx.listener(Self::toggle_terminal_thread_search))
             .on_action(cx.listener(|this, _: &ReauthenticateAgent, window, cx| {
                 if let Some(conversation_view) = this.active_conversation_view() {
@@ -14404,6 +14568,178 @@ mod tests {
         });
 
         (workspace, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_tab_preserves_conversation_and_restores_dock(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        crate::test_support::type_draft_prompt(&panel, "Unsent prompt", &mut cx);
+        let thread = panel.read_with(&cx, |panel, cx| {
+            panel.active_thread_view(cx).expect("active thread")
+        });
+
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            let tab = workspace
+                .active_item_as::<AgentPanelTab>(cx)
+                .expect("agent tab");
+            assert_eq!(tab.read(cx).panel, panel);
+            let dock = workspace.dock_at_position(agent_panel_dock_position(cx));
+            assert!(!dock.read(cx).is_open());
+            assert!(
+                panel
+                    .read(cx)
+                    .activation_focus_handle(cx)
+                    .is_focused(window)
+            );
+            assert_eq!(panel.read(cx).active_thread_view(cx), Some(thread.clone()));
+        });
+
+        cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+        cx.update(|_, cx| {
+            let workspace_view = workspace.read(cx);
+            assert!(workspace_view.item_of_type::<AgentPanelTab>(cx).is_none());
+            assert_eq!(workspace_view.panel::<AgentPanel>(cx), Some(panel.clone()));
+            assert!(AgentPanel::is_visible(&workspace, cx));
+            assert_eq!(panel.read(cx).active_thread_view(cx), Some(thread.clone()));
+            assert_eq!(
+                thread.read(cx).message_editor.read(cx).text(cx),
+                "Unsent prompt"
+            );
+        });
+
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<AgentPanelTab>(cx).is_some());
+            assert_eq!(panel.read(cx).active_thread_view(cx), Some(thread));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_tab_keeps_empty_dock_closed(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.dispatch_action(workspace::ToggleAllDocks);
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        cx.dispatch_action(workspace::ToggleAllDocks);
+        workspace.read_with(&cx, |workspace, cx| {
+            let dock = workspace.dock_at_position(agent_panel_dock_position(cx));
+            assert!(!dock.read(cx).is_open());
+            assert!(workspace.item_of_type::<AgentPanelTab>(cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_tab_close_during_turn(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let (session_id, _) =
+            open_generating_thread_with_loadable_connection(&panel, &connection, &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.toggle_zoom(&ToggleZoom, window, cx)
+        });
+        cx.dispatch_action(OpenAgentPanelInTab);
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert!(workspace.active_item_as::<AgentPanelTab>(cx).is_some());
+            assert!(workspace.zoomed_item().is_none());
+            assert!(!panel.read(cx).is_zoomed(window, cx));
+        });
+        cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+        cx.update(|_, cx| {
+            assert!(AgentPanel::is_visible(&workspace, cx));
+            let thread = panel.read(cx).active_agent_thread(cx).expect("active turn");
+            assert_eq!(thread.read(cx).session_id(), &session_id);
+            assert_eq!(thread.read(cx).status(), ThreadStatus::Generating);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_tab_disabling_ai(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.dispatch_action(OpenAgentPanelInTab);
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<AgentPanelTab>(cx).is_some());
+        });
+        cx.update(|_, cx| {
+            project::DisableAiSettings::override_global(
+                project::DisableAiSettings { disable_ai: true },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(OpenAgentPanelInTab);
+        cx.update(|_, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .item_of_type::<AgentPanelTab>(cx)
+                    .is_none()
+            );
+            assert!(!AgentPanel::is_visible(&workspace, cx));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_panel_tab_reuses_moved_tab(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let item = cx.new(workspace::item::test::TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        });
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        let tab_id = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_item_as::<AgentPanelTab>(cx)
+                .expect("agent tab")
+                .entity_id()
+        });
+
+        cx.dispatch_action(workspace::MoveItemToPane {
+            destination: 1,
+            focus: true,
+            clone: false,
+        });
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(workspace.panes().len(), 2);
+            let dock = workspace.dock_at_position(agent_panel_dock_position(cx));
+            assert!(!dock.read(cx).is_open());
+        });
+        cx.dispatch_action(workspace::ActivatePane(0));
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<AgentPanelTab>(cx).is_none());
+        });
+
+        cx.dispatch_action(zed_actions::agent::OpenAgentPanelInTab);
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.items_of_type::<AgentPanelTab>(cx).count(), 1);
+            let tab = workspace
+                .active_item_as::<AgentPanelTab>(cx)
+                .expect("moved agent tab");
+            assert_eq!(tab.entity_id(), tab_id);
+            assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
+        });
+        cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+        cx.update(|_, cx| assert!(AgentPanel::is_visible(&workspace, cx)));
     }
 
     /// Reproduces the retained-thread reset race:

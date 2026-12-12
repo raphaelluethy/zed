@@ -206,6 +206,9 @@ pub trait EditPredictionDelegate: 'static + Sized {
         trigger: EditPredictionRequestTrigger,
         cx: &mut Context<Self>,
     );
+    fn snippet(&self) -> Option<snippet::Snippet> {
+        None
+    }
     fn accept(&mut self, cx: &mut Context<Self>);
     fn discard(&mut self, reason: EditPredictionDiscardReason, cx: &mut Context<Self>);
     fn did_show(&mut self, _display_type: SuggestionDisplayType, _cx: &mut Context<Self>) {}
@@ -244,6 +247,7 @@ pub trait EditPredictionDelegateHandle {
         cx: &mut App,
     );
     fn did_show(&self, display_type: SuggestionDisplayType, cx: &mut App);
+    fn snippet(&self, cx: &App) -> Option<snippet::Snippet>;
     fn accept(&self, cx: &mut App);
     fn discard(&self, reason: EditPredictionDiscardReason, cx: &mut App);
     fn suggest(
@@ -322,6 +326,10 @@ where
         self.update(cx, |this, cx| {
             this.refresh(buffer, cursor_position, debounce_duration, trigger, cx)
         })
+    }
+
+    fn snippet(&self, cx: &App) -> Option<snippet::Snippet> {
+        self.read(cx).snippet()
     }
 
     fn accept(&self, cx: &mut App) {

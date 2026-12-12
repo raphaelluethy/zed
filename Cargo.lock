@@ -4775,6 +4775,7 @@ dependencies = [
  "itertools 0.14.0",
  "language",
  "log",
+ "lsp",
  "menu",
  "notifications",
  "parking_lot",
@@ -5468,6 +5469,7 @@ dependencies = [
  "gpui",
  "icons",
  "language",
+ "snippet",
  "text",
 ]
 
@@ -15410,6 +15412,7 @@ dependencies = [
  "language",
  "languages",
  "log",
+ "lsp",
  "markdown",
  "menu",
  "multi_buffer",

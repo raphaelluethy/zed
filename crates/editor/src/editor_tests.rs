@@ -11746,6 +11746,92 @@ async fn test_clipboard_line_numbers_from_multibuffer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_copy_symbol_id(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            moniker_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn aˇ() {}\n/*😀*/ fn fˇoo() {}");
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|uri, params, _| async move {
+            let position = params.text_document_position_params;
+            assert_eq!(position.text_document.uri, uri);
+            assert_eq!(position.position, lsp::Position::new(1, 11));
+            let moniker = lsp::Moniker {
+                scheme: "rust".into(),
+                identifier: "crate::foo".into(),
+                unique: lsp::UniquenessLevel::Project,
+                kind: Some(lsp::MonikerKind::Export),
+            };
+            Ok(Some(vec![
+                moniker.clone(),
+                moniker.clone(),
+                lsp::Moniker {
+                    scheme: "other".into(),
+                    kind: None,
+                    ..moniker
+                },
+            ]))
+        });
+    cx.dispatch_action(CopySymbolId);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("rust:crate::foo\nother:crate::foo".into()),
+    );
+
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, _| async { Ok(None) });
+    cx.dispatch_action(CopySymbolId);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("rust:crate::foo\nother:crate::foo".into()),
+    );
+}
+
+#[gpui::test]
+async fn test_copy_symbol_id_ignores_stale_replies(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            moniker_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+    cx.set_state("fn fˇoo() {}");
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, cx| async move {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            Ok(Some(vec![lsp::Moniker {
+                scheme: "rust".into(),
+                identifier: "crate::foo".into(),
+                unique: lsp::UniquenessLevel::Project,
+                kind: None,
+            }]))
+        });
+    cx.dispatch_action(CopySymbolId);
+    cx.set_selections_state("fn fooˇ() {}");
+    cx.executor().advance_clock(Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("keep".into()),
+    );
+}
+
+#[gpui::test]
 async fn test_copy_file_location_from_multibuffer(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -16012,6 +16098,148 @@ async fn test_select_previous_with_single_selection(cx: &mut TestAppContext) {
             .unwrap();
     });
     cx.assert_editor_state("«ˇfoo»\n«ˇFOO»\n«ˇFoo»");
+}
+
+fn lsp_selection_range(
+    row: u32,
+    columns: Range<u32>,
+    parent: Option<lsp::SelectionRange>,
+) -> lsp::SelectionRange {
+    lsp::SelectionRange {
+        range: lsp::Range::new(
+            lsp::Position::new(row, columns.start),
+            lsp::Position::new(row, columns.end),
+        ),
+        parent: parent.map(Box::new),
+    }
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_multiple_cursors(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            selection_range_provider: Some(lsp::SelectionRangeOptions::default().into()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("/*😀*/ fn alˇpha() {}\nfn b«ˇet»a() {}");
+    let mut requests =
+        cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|uri, params, _| async move {
+            assert_eq!(params.text_document.uri, uri);
+            assert_eq!(
+                params.positions,
+                vec![lsp::Position::new(0, 12), lsp::Position::new(1, 4)]
+            );
+            Ok(Some(vec![
+                lsp_selection_range(0, 11..14, Some(lsp_selection_range(0, 10..15, None))),
+                lsp_selection_range(
+                    1,
+                    4..5,
+                    Some(lsp_selection_range(
+                        1,
+                        3..7,
+                        Some(lsp_selection_range(1, 3..9, None)),
+                    )),
+                ),
+            ]))
+        });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn «alphaˇ»() {}\nfn «ˇbeta()» {}");
+    assert_eq!(requests.next().now_or_never(), None);
+    cx.dispatch_action(SelectSmallerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn a«lphˇ»a() {}\nfn «ˇbeta»() {}");
+    cx.dispatch_action(SelectSmallerSyntaxNode);
+    cx.assert_editor_state("/*😀*/ fn alˇpha() {}\nfn b«ˇet»a() {}");
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_fall_back_per_cursor(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            selection_range_provider: Some(true.into()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    let initial = "fn alˇpha() {}\nfn beˇta() {}";
+    cx.set_state(initial);
+    cx.run_until_parked();
+    let mut replies = [
+        Some(vec![
+            lsp_selection_range(0, 4..7, None),
+            lsp_selection_range(1, 5..5, None),
+        ]),
+        Some(vec![lsp_selection_range(0, 4..7, None)]),
+        None,
+    ]
+    .into_iter();
+    let mut requests =
+        cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(move |_, _, _| {
+            let reply = replies.next();
+            async move { reply.context("selection range provider failed") }
+        });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state("fn a«lphˇ»a() {}\nfn «betaˇ»() {}");
+    for _ in 0..3 {
+        cx.set_selections_state(initial);
+        cx.dispatch_action(SelectLargerSyntaxNode);
+        cx.assert_editor_state("fn «alphaˇ»() {}\nfn «betaˇ»() {}");
+    }
+    for _ in 0..4 {
+        assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    }
+
+    cx.set_selections_state(initial);
+    cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(|_, _, _| future::pending());
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.assert_editor_state(initial);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    cx.assert_editor_state("fn «alphaˇ»() {}\nfn «betaˇ»() {}");
+}
+
+#[gpui::test]
+async fn test_lsp_selection_ranges_ignore_stale_replies(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            selection_range_provider: Some(true.into()),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn alˇpha() {}");
+    let delay = Duration::from_millis(10);
+    let mut requests =
+        cx.set_request_handler::<lsp::SelectionRangeRequest, _, _>(move |_, _, cx| async move {
+            cx.background_executor().timer(delay).await;
+            Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
+        });
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.set_selections_state("fn aˇlpha() {}");
+    cx.executor().advance_clock(delay);
+    cx.run_until_parked();
+    cx.assert_editor_state("fn aˇlpha() {}");
+
+    cx.dispatch_action(SelectLargerSyntaxNode);
+    cx.update_buffer(|buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, " ")], None, cx);
+    });
+    cx.executor().advance_clock(delay);
+    cx.run_until_parked();
+    cx.assert_editor_state("fn aˇlpha() {} ");
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
 }
 
 #[gpui::test]
@@ -25314,6 +25542,234 @@ async fn test_completion_can_run_commands(cx: &mut TestAppContext) {
     );
 }
 
+async fn apply_completion_workspace_edit(
+    server: std::sync::Weak<lsp::LanguageServer>,
+    uri: lsp::Uri,
+    position: lsp::Position,
+    text: &str,
+) -> anyhow::Result<()> {
+    let edit = lsp::TextEdit::new(lsp::Range::new(position, position), text.to_owned());
+    let response = server
+        .upgrade()
+        .context("completion server dropped")?
+        .request::<lsp::request::ApplyWorkspaceEdit>(
+            lsp::ApplyWorkspaceEditParams {
+                label: None,
+                edit: lsp::WorkspaceEdit {
+                    changes: Some([(uri, vec![edit])].into_iter().collect()),
+                    ..Default::default()
+                },
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()?;
+    assert!(response.applied, "{:?}", response.failure_reason);
+    Ok(())
+}
+
+#[gpui::test]
+async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppContext) {
+    const COMMAND: &str = "jetbrains.go.completion.apply";
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(false),
+                ..Default::default()
+            }),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![COMMAND.to_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::Completion, _, _>(|_, params, _| async move {
+        let position = params.text_document_position.position;
+        assert_eq!(position, lsp::Position::new(2, 23));
+        let range = lsp::Range::new(position, position);
+        Ok(Some(lsp::CompletionResponse::List(lsp::CompletionList {
+            is_incomplete: true,
+            items: vec![lsp::CompletionItem {
+                label: "add".to_owned(),
+                kind: Some(lsp::CompletionItemKind::FUNCTION),
+                text_edit: Some(lsp::CompletionTextEdit::InsertAndReplace(
+                    lsp::InsertReplaceEdit {
+                        new_text: String::new(),
+                        insert: range,
+                        replace: range,
+                    },
+                )),
+                command: Some(lsp::Command {
+                    title: "Apply Completion".to_owned(),
+                    command: COMMAND.to_owned(),
+                    arguments: Some(vec![json!(1)]),
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })))
+    });
+    let mut commands = cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let server = Arc::downgrade(&cx.lsp.server);
+        move |uri, params, _| {
+            let server = server.clone();
+            async move {
+                assert_eq!(params.command, COMMAND);
+                assert_eq!(params.arguments, vec![json!(1)]);
+                apply_completion_workspace_edit(server, uri, lsp::Position::new(2, 22), "math.")
+                    .await?;
+                Ok(None)
+            }
+        }
+    });
+
+    let initial_state = indoc! {"
+        package main
+        func add(x, y int) int { return «x + yˇ» }
+        func main() { println(aˇdd(3, 4)) }
+    "};
+    cx.set_state(initial_state);
+    let show_completions = |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, window, cx| {
+            editor.disable_word_completions();
+            editor.show_completions(&ShowCompletions, window, cx);
+        });
+        cx.run_until_parked();
+        check_displayed_completions(vec!["add"], cx);
+    };
+    show_completions(&mut cx);
+    assert!(commands.try_recv().is_err());
+    if let Some(task) = cx.update_editor(|editor, window, cx| {
+        editor.compose_completion(&ComposeCompletion::default(), window, cx)
+    }) {
+        task.await.expect("composing the completion should succeed");
+    }
+    cx.run_until_parked();
+    cx.assert_editor_state(initial_state);
+    assert!(commands.try_recv().is_err());
+
+    show_completions(&mut cx);
+    cx.update_editor(|editor, window, cx| {
+        editor.confirm_completion_replace(&ConfirmCompletionReplace, window, cx)
+    })
+    .expect("completion should be accepted")
+    .await
+    .expect("completion command should succeed");
+    cx.run_until_parked();
+    let completed_state = initial_state.replace("println(a", "println(math.a");
+    cx.assert_editor_state(&completed_state);
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state(initial_state);
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(&completed_state);
+    commands
+        .try_recv()
+        .expect("expected the completion command");
+    assert!(commands.try_recv().is_err(), "command ran more than once");
+}
+
+#[gpui::test]
+async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &mut TestAppContext) {
+    const COMMAND: &str = "jetbrains.kotlin.completion.apply";
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            completion_provider: Some(lsp::CompletionOptions {
+                resolve_provider: Some(true),
+                ..Default::default()
+            }),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec![COMMAND.to_owned()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_request_handler::<lsp::request::Completion, _, _>(|_, params, _| async move {
+        Ok(Some(lsp::CompletionResponse::Array(vec![
+            lsp::CompletionItem {
+                label: "add".to_owned(),
+                text_edit: gen_text_edit(&params, "add()"),
+                ..Default::default()
+            },
+        ])))
+    });
+    // Both menu prefetch and confirmation can request resolution before either response arrives.
+    let (release_resolve, wait_for_release) = oneshot::channel();
+    let wait_for_release = wait_for_release.shared();
+    cx.set_request_handler::<lsp::request::ResolveCompletionItem, _, _>(move |_, mut item, _| {
+        let wait_for_release = wait_for_release.clone();
+        async move {
+            wait_for_release.await?;
+            item.additional_text_edits = Some(vec![lsp::TextEdit::new(
+                lsp::Range::default(),
+                "use math::add;\n".to_owned(),
+            )]);
+            item.command = Some(lsp::Command {
+                title: "Apply Completion".to_owned(),
+                command: COMMAND.to_owned(),
+                arguments: Some(vec![json!(42)]),
+            });
+            Ok(item)
+        }
+    });
+    let mut commands = cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let editor = cx.editor.downgrade();
+        let server = Arc::downgrade(&cx.lsp.server);
+        move |uri, params, cx| {
+            let server = server.clone();
+            let text = editor.read_with(&cx, |editor, cx| editor.text(cx));
+            async move {
+                assert_eq!(params.command, COMMAND);
+                assert_eq!(params.arguments, vec![json!(42)]);
+                assert_eq!(text?, "use math::add;\nfn main() { add() }");
+                apply_completion_workspace_edit(server, uri, lsp::Position::new(1, 0), "pub ")
+                    .await?;
+                Ok(None)
+            }
+        }
+    });
+
+    cx.set_state("fn main() { ˇ }");
+    cx.update_editor(|editor, window, cx| {
+        editor.finalize_last_transaction(cx);
+        editor.disable_word_completions();
+        editor.show_completions(&ShowCompletions, window, cx);
+    });
+    cx.run_until_parked();
+    check_displayed_completions(vec!["add"], &mut cx);
+    let confirmation = cx
+        .update_editor(|editor, window, cx| {
+            editor.confirm_completion(&ConfirmCompletion::default(), window, cx)
+        })
+        .expect("completion should be accepted");
+    cx.run_until_parked();
+    cx.assert_editor_state("fn main() { add()ˇ }");
+    assert!(commands.try_recv().is_err());
+
+    release_resolve
+        .send(())
+        .expect("resolver should be waiting");
+    confirmation.await.expect("completion should succeed");
+    cx.run_until_parked();
+    let completed_state = "use math::add;\npub fn main() { add()ˇ }";
+    cx.assert_editor_state(completed_state);
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("fn main() { ˇ }");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(completed_state);
+    commands.try_recv().expect("expected the resolved command");
+    assert!(commands.try_recv().is_err(), "command ran more than once");
+}
+
 #[gpui::test]
 async fn test_completion_reuse(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
@@ -30394,7 +30850,11 @@ async fn test_context_menus_hide_hover_popover(cx: &mut gpui::TestAppContext) {
     hover_requests.next().await;
     cx.condition(|editor, _| editor.hover_state.visible()).await;
     let mut code_action_requests = cx.set_request_handler::<lsp::request::CodeActionRequest, _, _>(
-        move |_, _, _| async move {
+        move |_, params, _| async move {
+            assert_eq!(
+                params.context.trigger_kind,
+                Some(lsp::CodeActionTriggerKind::INVOKED)
+            );
             Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
                 lsp::CodeAction {
                     title: "Remove unused variable".to_string(),
@@ -40380,7 +40840,13 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     drop(buffer_snapshot);
     let actions = cx
         .update_window(*window, |_, window, cx| {
-            project.code_actions(&buffer, anchor..anchor, window, cx)
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
         })
         .unwrap();
 
@@ -40495,7 +40961,15 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     });
 
     let actions_after_edits = cx
-        .update(|window, cx| project.code_actions(&buffer, anchor..anchor, window, cx))
+        .update(|window, cx| {
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
+        })
         .unwrap()
         .await;
     assert_eq!(
@@ -40512,7 +40986,15 @@ async fn test_apply_code_lens_actions_with_commands(cx: &mut gpui::TestAppContex
     });
     cx.executor().run_until_parked();
     let new_actions = cx
-        .update(|window, cx| project.code_actions(&buffer, anchor..anchor, window, cx))
+        .update(|window, cx| {
+            project.code_actions(
+                &buffer,
+                anchor..anchor,
+                lsp::CodeActionTriggerKind::INVOKED,
+                window,
+                cx,
+            )
+        })
         .unwrap()
         .await;
     assert_eq!(

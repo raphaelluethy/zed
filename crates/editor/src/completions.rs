@@ -857,47 +857,42 @@ impl Editor {
         }
     }
 
-    fn do_completion(
+    fn apply_completion_edit(
         &mut self,
-        item_ix: Option<usize>,
+        completion: &Completion,
+        completions_menu: &CompletionsMenu,
         intent: CompletionIntent,
         window: &mut Window,
-        cx: &mut Context<Editor>,
-    ) -> Option<Task<Result<()>>> {
+        cx: &mut Context<Self>,
+    ) -> Option<(Option<TransactionId>, Vec<Range<text::Anchor>>)> {
         use language::ToOffset as _;
 
-        let CodeContextMenu::Completions(completions_menu) = self.hide_context_menu(window, cx)?
-        else {
-            return None;
-        };
-
-        let candidate_id = {
-            let entries = completions_menu.entries.borrow();
-            let entry = entries.get(item_ix.unwrap_or(completions_menu.selected_item))?;
-            let mat = entry.as_match()?;
-            if self.show_edit_predictions_in_menu() {
-                self.discard_edit_prediction(EditPredictionDiscardReason::Rejected, cx);
-            }
-            mat.candidate_id
-        };
-
-        let completion = completions_menu
-            .completions
-            .borrow()
-            .get(candidate_id)?
-            .clone();
-        cx.stop_propagation();
-
-        let buffer_handle = completions_menu.buffer.clone();
+        let buffer_handle = &completions_menu.buffer;
         let multibuffer_snapshot = self.buffer.read(cx).snapshot(cx);
         let (initial_position, _) =
             multibuffer_snapshot.anchor_to_buffer_anchor(completions_menu.initial_position)?;
+
+        // A zero-width empty edit (e.g. GoLand) leaves insertion to the command.
+        // Its anchors may have drifted apart while typing, and other selections
+        // must not be replaced with empty text.
+        if completion.new_text.is_empty()
+            && let CompletionSource::Lsp { lsp_completion, .. } = &completion.source
+            && match &lsp_completion.text_edit {
+                Some(lsp::CompletionTextEdit::Edit(edit)) => edit.range.start == edit.range.end,
+                Some(lsp::CompletionTextEdit::InsertAndReplace(edit)) => {
+                    edit.insert.start == edit.insert.end && edit.replace.start == edit.replace.end
+                }
+                None => false,
+            }
+        {
+            return Some((None, Vec::new()));
+        }
 
         let CompletionEdit {
             new_text,
             snippet,
             replace_range,
-        } = process_completion_for_edit(&completion, intent, &buffer_handle, &initial_position, cx);
+        } = process_completion_for_edit(completion, intent, buffer_handle, &initial_position, cx);
 
         let buffer = buffer_handle.read(cx).snapshot();
         let newest_selection = self.selections.newest_anchor();
@@ -1025,6 +1020,41 @@ impl Editor {
             &multibuffer_snapshot,
         );
 
+        Some((tx_id, all_commit_ranges))
+    }
+
+    fn do_completion(
+        &mut self,
+        item_ix: Option<usize>,
+        intent: CompletionIntent,
+        window: &mut Window,
+        cx: &mut Context<Editor>,
+    ) -> Option<Task<Result<()>>> {
+        let CodeContextMenu::Completions(completions_menu) = self.hide_context_menu(window, cx)?
+        else {
+            return None;
+        };
+
+        let candidate_id = {
+            let entries = completions_menu.entries.borrow();
+            let entry = entries.get(item_ix.unwrap_or(completions_menu.selected_item))?;
+            let mat = entry.as_match()?;
+            if self.show_edit_predictions_in_menu() {
+                self.discard_edit_prediction(EditPredictionDiscardReason::Rejected, cx);
+            }
+            mat.candidate_id
+        };
+
+        let completion = completions_menu
+            .completions
+            .borrow()
+            .get(candidate_id)?
+            .clone();
+        cx.stop_propagation();
+
+        let (tx_id, all_commit_ranges) =
+            self.apply_completion_edit(&completion, &completions_menu, intent, window, cx)?;
+
         let show_new_completions_on_confirm = completion
             .confirm
             .as_ref()
@@ -1035,43 +1065,13 @@ impl Editor {
 
         let provider = self.completion_provider.as_ref()?;
 
+        let buffer_handle = completions_menu.buffer.clone();
+        let completions = completions_menu.completions.clone();
         let lsp_store = self.project().map(|project| project.read(cx).lsp_store());
-        let command = lsp_store.as_ref().and_then(|lsp_store| {
-            let CompletionSource::Lsp {
-                lsp_completion,
-                server_id,
-                ..
-            } = &completion.source
-            else {
-                return None;
-            };
-            let lsp_command = lsp_completion.command.as_ref()?;
-            let available_commands = lsp_store
-                .read(cx)
-                .lsp_server_capabilities
-                .get(server_id)
-                .and_then(|server_capabilities| {
-                    server_capabilities
-                        .execute_command_provider
-                        .as_ref()
-                        .map(|options| options.commands.as_slice())
-                })?;
-            if available_commands.contains(&lsp_command.command) {
-                Some(CodeAction {
-                    server_id: *server_id,
-                    range: language::Anchor::min_min_range_for_buffer(buffer.remote_id()),
-                    lsp_action: LspAction::Command(lsp_command.clone()),
-                    resolved: false,
-                })
-            } else {
-                None
-            }
-        });
-
         drop(completion);
         let apply_edits = provider.apply_additional_edits_for_completion(
             buffer_handle.clone(),
-            completions_menu.completions.clone(),
+            completions.clone(),
             candidate_id,
             true,
             all_commit_ranges,
@@ -1087,20 +1087,59 @@ impl Editor {
 
         // After the code completion is finished, we should finalize the last transaction.
         // This ensure vim/helix not group the edits together.
-        self.buffer
-            .update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        let multi_buffer = self.buffer.clone();
+        multi_buffer.update(cx, |buffer, cx| buffer.finalize_last_transaction(cx));
+        let command_selections = tx_id.is_none().then(|| {
+            (
+                self.selections.disjoint_anchors_arc(),
+                self.add_selections_state.clone(),
+            )
+        });
 
         Some(cx.spawn_in(window, async move |editor, cx| {
-            let additional_edits_tx = apply_edits.await?;
+            let tx_id = if let Some(mut transaction) = apply_edits.await? {
+                multi_buffer.update(cx, |buffer, cx| {
+                    buffer.record_buffer_transaction(&buffer_handle, &mut transaction, tx_id, cx)
+                })
+            } else {
+                tx_id
+            };
 
-            if let Some((lsp_store, command)) = lsp_store.zip(command) {
+            // The server may have supplied the command during completionItem/resolve.
+            if !intent.is_compose()
+                && let Some(lsp_store) = lsp_store
+                && let Some(command) = lsp_store.read_with(cx, |lsp_store, _| {
+                    let completions = completions.borrow();
+                    let completion = completions.get(candidate_id)?;
+                    completion_command(completion, lsp_store)
+                })
+            {
                 let title = command.lsp_action.title().to_owned();
-                let project_transaction = lsp_store
+                let mut project_transaction = lsp_store
                     .update(cx, |lsp_store, cx| {
-                        lsp_store.apply_code_action(buffer_handle, command, false, cx)
+                        lsp_store.apply_code_action(buffer_handle.clone(), command, true, cx)
                     })
                     .await
                     .context("applying post-completion command")?;
+                // Multi-file commands have their own undo group in the project transaction view.
+                if project_transaction.0.len() == 1
+                    && let Some(transaction) = project_transaction.0.get_mut(&buffer_handle)
+                {
+                    let command_id = multi_buffer.update(cx, |buffer, cx| {
+                        buffer.record_buffer_transaction(&buffer_handle, transaction, tx_id, cx)
+                    });
+                    if let Some(command_id) = command_id
+                        && let Some((selections, add_selections_state)) = command_selections
+                    {
+                        editor.update(cx, |editor, _| {
+                            editor.selection_history.insert_transaction(
+                                command_id,
+                                selections,
+                                add_selections_state,
+                            );
+                        })?;
+                    }
+                }
                 if let Some(workspace) = editor.read_with(cx, |editor, _| editor.workspace())? {
                     Self::open_project_transaction(
                         &editor,
@@ -1113,21 +1152,40 @@ impl Editor {
                 }
             }
 
-            if let Some(tx_id) = tx_id
-                && let Some(additional_edits_tx) = additional_edits_tx
-            {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.buffer.update(cx, |buffer, cx| {
-                            buffer.merge_transactions(additional_edits_tx.id, tx_id, cx)
-                        });
-                    })
-                    .context("merge transactions")?;
-            }
-
             Ok(())
         }))
     }
+}
+
+fn completion_command(
+    completion: &Completion,
+    lsp_store: &project::lsp_store::LspStore,
+) -> Option<CodeAction> {
+    let CompletionSource::Lsp {
+        lsp_completion,
+        server_id,
+        ..
+    } = &completion.source
+    else {
+        return None;
+    };
+    let command = lsp_completion.command.as_ref()?;
+    let local_capabilities = lsp_store
+        .language_server_for_id(*server_id)
+        .map(|server| server.capabilities());
+    let capabilities = local_capabilities
+        .as_ref()
+        .or_else(|| lsp_store.lsp_server_capabilities.get(server_id))?;
+    let provider = capabilities.execute_command_provider.as_ref()?;
+    provider
+        .commands
+        .contains(&command.command)
+        .then(|| CodeAction {
+            server_id: *server_id,
+            range: completion.replace_range.clone(),
+            lsp_action: LspAction::Command(command.clone()),
+            resolved: true,
+        })
 }
 
 #[cfg(any(test, feature = "test-support"))]
