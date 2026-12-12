@@ -5155,7 +5155,7 @@ fn should_log_lsp_request_failure(message: &str) -> bool {
 }
 
 fn is_missing_license_error(error: &lsp::ResponseError) -> bool {
-    // JetBrains reports a missing license as ServerCancelled. Retrying the
+    // Some servers report a missing license as ServerCancelled. Retrying the
     // request cannot resolve it and can loop indefinitely for diagnostics.
     error.code == lsp::ResponseErrorCode::ServerCancelled
         && error
@@ -19634,9 +19634,9 @@ mod tests {
     fn missing_license_is_logged_without_retriggering_diagnostics() {
         let error = anyhow::Error::new(lsp::ResponseError::new(
             lsp::ResponseErrorCode::from(-32802),
-            "No active license for GoLand",
+            "No active license for this language server",
         ))
-        .context("request via goland failed");
+        .context("pulling diagnostics");
         assert!(should_log_lsp_response_error(&error));
         assert!(!lsp_pull_cancelled_with_retrigger(&error));
     }

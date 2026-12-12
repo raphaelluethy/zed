@@ -169,49 +169,6 @@ When you override `language_servers` in your settings, your list **replaces** th
 Every language setting can also be set at the top level of `settings.json`, outside the `languages` map.
 Top-level entries are the default for all languages: a language-specific value always **replaces** the top-level one entirely, the two are never merged.
 
-### JetBrains Language Servers {#jetbrains-language-servers}
-
-To use an existing JetBrains language server, select `goland` for [Go](./languages/go.md) or `intellij` for [Java](./languages/java.md) or [Kotlin](./languages/kotlin.md). Keep the Java or Kotlin extension enabled for language support. For Go, make sure Zed can find `go` on your project's `PATH`.
-
-Zed does not download these servers, accept agreements, or activate licenses. Complete any required setup outside Zed. Both servers use a launcher named `intellij-server`. Zed looks for each distribution separately and starts it with `--stdio`.
-
-- `goland` uses `~/.local/share/lsp-mcp/servers/goland/server/bin/intellij-server`.
-- `intellij` uses `~/.local/share/lsp-mcp/servers/intellij/server/bin/intellij-server`.
-
-Run {#action zed::OpenSettingsFile} from the command palette and add the entries for the languages you want to change. This example replaces the default servers for those languages. The `"..."` wildcard alone never starts a JetBrains server.
-
-```json [settings]
-{
-  "languages": {
-    "Go": { "language_servers": ["goland"] },
-    "Java": { "language_servers": ["intellij"] },
-    "Kotlin": { "language_servers": ["intellij"] }
-  }
-}
-```
-
-Go Mod and Go Work have separate server lists and continue to use `gopls` by default.
-
-If your launcher is elsewhere, set both the path and the arguments. A custom path replaces the default command, including `--stdio`. For example, to use a custom GoLand installation, replace the path below with your launcher's absolute path.
-
-```json [settings]
-{
-  "languages": {
-    "Go": { "language_servers": ["goland"] }
-  },
-  "lsp": {
-    "goland": {
-      "binary": {
-        "path": "/opt/goland/server/bin/intellij-server",
-        "arguments": ["--stdio"]
-      }
-    }
-  }
-}
-```
-
-Open a source file and run {#action dev::OpenLanguageServerLogs} to check startup and project import. If the server reports a missing license, it can initialize but refuse feature requests.
-
 ### Toolchains
 
 Some language servers need to be configured with a current "toolchain", which is an installation of a specific version of a programming language compiler or/and interpreter, which can possibly include a full set of dependencies of a project.

@@ -10,7 +10,7 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ## What's in this fork
 
-[Agent tabs and A2UI forms with a scripted agent (31s, MP4)](./.github/assets/agent-tabs-and-forms.mp4?raw=1) · [GoLand completion, undo and navigation (27s, MP4)](./.github/assets/goland-in-zed.mp4?raw=1)
+[Agent tabs and A2UI forms with a scripted agent (31s, MP4)](./.github/assets/agent-tabs-and-forms.mp4?raw=1)
 
 ### Agent tabs and interactive forms
 
@@ -24,19 +24,7 @@ The built-in agent can rename symbols across a project using the language server
 
 ### Language servers
 
-To use an installed JetBrains server, run **Open Settings File** from the command palette and add the entries you need. Each entry replaces the default servers for that language.
-
-```json
-{
-  "languages": {
-    "Go": { "language_servers": ["goland"] },
-    "Java": { "language_servers": ["intellij"] },
-    "Kotlin": { "language_servers": ["intellij"] }
-  }
-}
-```
-
-See [JetBrains setup](./docs/src/configuring-languages.md#jetbrains-language-servers-jetbrains-language-servers) for launcher paths, prerequisites and custom installations.
+Language server extensions can use the same LSP features as built-in servers. Install your preferred extension and select its server ID in [language settings](./docs/src/configuring-languages.md#configuring-language-servers).
 
 - Navigate type hierarchies with **Go to Supertype** and **Go to Subtype**, expand selections using server-provided ranges, and copy a symbol’s identifier with **Copy Symbol ID**.
 - Open read-only library sources such as `jar:` and `jrt:` documents, resolve workspace symbols on demand, and undo edits made by completion commands.

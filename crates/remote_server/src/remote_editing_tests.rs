@@ -1571,13 +1571,14 @@ async fn test_remote_shared_opt_in_language_server(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
 ) {
+    const SERVER_NAME: &str = "shared-server";
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(
         path!("/project"),
         json!({
             ".zed": {"settings.json": json!({"languages": {
-                "Java": {"language_servers": ["intellij"]},
-                "Kotlin": {"language_servers": ["intellij", "..."]}
+                "Java": {"language_servers": [SERVER_NAME]},
+                "Kotlin": {"language_servers": [SERVER_NAME, "..."]}
             }}).to_string()},
             "Main.java": "",
             "Main.kt": ""
@@ -1589,7 +1590,7 @@ async fn test_remote_shared_opt_in_language_server(
         json!({
             ".zed": {"settings.json": json!({"languages": {
                 "Java": {"language_servers": ["..."]},
-                "Kotlin": {"language_servers": ["!intellij", "..."]}
+                "Kotlin": {"language_servers": [format!("!{SERVER_NAME}"), "..."]}
             }}).to_string()},
             "Other.java": "",
             "Other.kt": ""
@@ -1599,12 +1600,14 @@ async fn test_remote_shared_opt_in_language_server(
     let (project, headless) = init_test(&fs, cx, server_cx).await;
     let client_languages = project.read_with(cx, |project, _| project.languages().clone());
     let host_languages = headless.read_with(server_cx, |host, _| host.languages.clone());
-    let name = LanguageServerName::new_static("intellij");
-    let adapter = host_languages
-        .load_available_lsp_adapter(&name)
-        .expect("built-in IntelliJ adapter");
-    client_languages.register_available_lsp_adapter(name.clone(), adapter.adapter.clone());
+    let name = LanguageServerName::new_static(SERVER_NAME);
+    let adapter = Arc::new(FakeLspAdapter {
+        name: SERVER_NAME,
+        opt_in_languages: HashSet::from_iter(["Java".into(), "Kotlin".into()]),
+        ..Default::default()
+    });
     for languages in [&client_languages, &host_languages] {
+        languages.register_available_lsp_adapter(name.clone(), adapter.clone());
         for (language, suffix) in [("Java", "java"), ("Kotlin", "kt")] {
             languages.register_test_language(LanguageConfig {
                 name: language.into(),
@@ -1641,7 +1644,10 @@ async fn test_remote_shared_opt_in_language_server(
         })
     };
     let (java, _java_handle) = open(worktree_id, "Main.java", cx).await.expect("open Java");
-    let server = servers.next().await.expect("IntelliJ started for Java");
+    let server = servers
+        .next()
+        .await
+        .expect("shared server started for Java");
     cx.run_until_parked();
     let (kotlin, _kotlin_handle) = open(worktree_id, "Main.kt", cx).await.expect("open Kotlin");
     let other_worktree_id = project

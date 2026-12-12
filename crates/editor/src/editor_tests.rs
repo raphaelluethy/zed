@@ -25570,7 +25570,7 @@ async fn apply_completion_workspace_edit(
 
 #[gpui::test]
 async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppContext) {
-    const COMMAND: &str = "jetbrains.go.completion.apply";
+    const COMMAND: &str = "test.completion.apply";
 
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(
@@ -25675,7 +25675,7 @@ async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppCont
 
 #[gpui::test]
 async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &mut TestAppContext) {
-    const COMMAND: &str = "jetbrains.kotlin.completion.apply";
+    const COMMAND: &str = "test.completion.applyResolved";
 
     init_test(cx, |_| {});
     let mut cx = EditorLspTestContext::new_rust(

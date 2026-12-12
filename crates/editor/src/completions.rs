@@ -872,7 +872,7 @@ impl Editor {
         let (initial_position, _) =
             multibuffer_snapshot.anchor_to_buffer_anchor(completions_menu.initial_position)?;
 
-        // A zero-width empty edit (e.g. GoLand) leaves insertion to the command.
+        // A zero-width empty edit leaves insertion to the completion command.
         // Its anchors may have drifted apart while typing, and other selections
         // must not be replaced with empty text.
         if completion.new_text.is_empty()
