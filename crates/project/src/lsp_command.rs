@@ -39,6 +39,8 @@ use text::{BufferId, LineEnding};
 use util::rel_path::RelPath;
 use util::{ResultExt as _, debug_panic};
 
+mod moniker;
+pub(crate) use moniker::GetMonikers;
 pub use signature_help::SignatureHelp;
 
 fn code_action_kind_matches(requested: &lsp::CodeActionKind, actual: &lsp::CodeActionKind) -> bool {

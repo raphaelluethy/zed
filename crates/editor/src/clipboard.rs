@@ -542,6 +542,56 @@ impl Editor {
         self.do_copy(false, cx);
     }
 
+    pub(super) fn copy_symbol_id(
+        &mut self,
+        _: &CopySymbolId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.selections.newest_anchor().head();
+        let (Some(project), Some((buffer, position))) = (
+            self.project(),
+            self.buffer.read(cx).text_anchor_for_position(cursor, cx),
+        ) else {
+            cx.propagate();
+            return;
+        };
+        let version = buffer.read(cx).version();
+        let request = project.update(cx, |project, cx| project.monikers(&buffer, position, cx));
+        let task = cx.spawn(async move |editor, cx| {
+            let monikers = request.await.context("Failed to copy symbol ID")?;
+            editor.update(cx, |editor, cx| {
+                if editor.selections.newest_anchor().head() != cursor
+                    || buffer.read(cx).version() != version
+                {
+                    return;
+                }
+
+                let ids = monikers
+                    .into_iter()
+                    .filter(|moniker| !moniker.scheme.is_empty() && !moniker.identifier.is_empty())
+                    .map(|moniker| format!("{}:{}", moniker.scheme, moniker.identifier))
+                    .unique()
+                    .join("\n");
+                if !ids.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(ids));
+                } else if let Some(workspace) = editor.workspace() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.show_toast(
+                            Toast::new(
+                                NotificationId::unique::<CopySymbolId>(),
+                                "No symbol ID available at the cursor",
+                            )
+                            .autohide(),
+                            cx,
+                        );
+                    });
+                }
+            })
+        });
+        self.detach_and_notify_err(task, window, cx);
+    }
+
     pub(super) fn diff_clipboard_with_selection(
         &mut self,
         _: &DiffClipboardWithSelection,

@@ -621,6 +621,7 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_inline_values);
         register_action(editor, window, Editor::toggle_edit_predictions);
         if editor.read(cx).lsp_data_enabled() {
+            register_action(editor, window, Editor::copy_symbol_id);
             register_action(editor, window, Editor::toggle_inlay_hints);
             if editor.read(cx).can_accept_inlay_hint(cx) {
                 register_action(editor, window, Editor::accept_inlay_hint);

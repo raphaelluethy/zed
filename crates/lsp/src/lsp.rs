@@ -1169,6 +1169,9 @@ impl LanguageServer {
                     call_hierarchy: Some(CallHierarchyClientCapabilities {
                         dynamic_registration: Some(true),
                     }),
+                    moniker: Some(MonikerClientCapabilities {
+                        dynamic_registration: Some(false),
+                    }),
                     type_hierarchy: Some(TypeHierarchyClientCapabilities {
                         dynamic_registration: Some(false),
                     }),
