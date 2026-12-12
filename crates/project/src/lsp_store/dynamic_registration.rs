@@ -66,6 +66,7 @@ pub(super) type TextDocumentRegistrations =
 pub(super) struct DynamicRegistrations {
     pub(super) did_change_watched_files: HashSet<String>,
     pub(super) text_documents: TextDocumentRegistrations,
+    pub(super) text_document_content: HashMap<String, lsp::TextDocumentContentOptions>,
     workspace_folders: CapabilityRegistrations<lsp::WorkspaceFoldersServerCapabilities>,
     workspace_symbol: CapabilityRegistrations<OneOf<bool, lsp::WorkspaceSymbolOptions>>,
     file_operations: CapabilityRegistrations<lsp::WorkspaceFileOperationsServerCapabilities>,
@@ -499,6 +500,19 @@ impl LspStore {
             .with_context(|| format!("no server {server_id} found"))?;
         let mut register_capability = |reg: lsp::Registration| -> Result<()> {
             match reg.method.as_str() {
+                "workspace/textDocumentContent" => {
+                    let options = serde_json::from_value(
+                        reg.register_options
+                            .context("missing text document content options")?,
+                    )?;
+                    self.as_local_mut()
+                        .context("expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .text_document_content
+                        .insert(reg.id, options);
+                }
                 "workspace/didChangeWatchedFiles" => {
                     if let Some(options) = reg.register_options {
                         let notify = if let Some(local_lsp_store) = self.as_local_mut() {
@@ -1077,6 +1091,15 @@ impl LspStore {
             .with_context(|| format!("no server {server_id} found"))?;
         for unreg in params.unregisterations.iter() {
             match unreg.method.as_str() {
+                "workspace/textDocumentContent" => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) {
+                        registrations.text_document_content.remove(&unreg.id);
+                    }
+                }
                 "workspace/didChangeWatchedFiles" => {
                     let notify = if let Some(local_lsp_store) = self.as_local_mut() {
                         local_lsp_store

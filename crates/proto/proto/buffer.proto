@@ -103,6 +103,7 @@ message BufferState {
   LineEnding line_ending = 5;
   repeated VectorClockEntry saved_version = 6;
   Timestamp saved_mtime = 8;
+  optional string virtual_document_name = 9;
 
   reserved 7;
   reserved 4;

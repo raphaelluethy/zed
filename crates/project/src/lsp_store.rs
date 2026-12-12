@@ -23,6 +23,7 @@ pub mod log_store;
 pub mod lsp_ext_command;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
+mod virtual_documents;
 pub mod vue_language_server_ext;
 
 use self::code_lens::CodeLensData;
@@ -356,6 +357,7 @@ pub struct LocalLspStore {
     languages: Arc<LanguageRegistry>,
     language_server_ids: HashMap<LanguageServerSeed, UnifiedLanguageServer>,
     yarn: Entity<YarnPathStore>,
+    virtual_documents: HashMap<(LanguageServerId, Uri), virtual_documents::VirtualDocument>,
     pub language_servers: HashMap<LanguageServerId, LanguageServerState>,
     buffers_being_formatted: HashSet<BufferId>,
     last_workspace_edits_by_language_server: HashMap<LanguageServerId, ProjectTransaction>,
@@ -648,7 +650,7 @@ impl LocalLspStore {
                 .use_tree_sitter();
             cx.spawn(async move |cx| {
                 let result = async {
-                    let language_server = pending_server.await?;
+                    let mut language_server = pending_server.await?;
 
                     let workspace_config = Self::workspace_configuration_for_adapter(
                         adapter.adapter.clone(),
@@ -675,6 +677,9 @@ impl LocalLspStore {
                     }
 
                     let initialization_params = cx.update(|cx| {
+                        if cx.has_global::<NotebookEditorRegistered>() {
+                            language_server.enable_notebook_sync();
+                        }
                         let mut params = language_server.default_initialize_params(
                             pull_diagnostics,
                             augments_syntax_tokens,
@@ -1224,6 +1229,19 @@ impl LocalLspStore {
                         })?;
                         Ok(())
                     }
+                }
+            })
+            .detach();
+
+        language_server
+            .on_request::<lsp::TextDocumentContentRefresh, _, _>({
+                let lsp_store = lsp_store.clone();
+                move |params, cx| {
+                    // A server may defer processing requests until we acknowledge the refresh.
+                    let result = lsp_store.update(cx, |store, cx| {
+                        store.refresh_virtual_document(server_id, params.uri, cx);
+                    });
+                    async move { result }
                 }
             })
             .detach();
@@ -3195,6 +3213,89 @@ impl LocalLspStore {
             .then_some((longest_line_length, maximum_line_length))
     }
 
+    fn start_servers_for_language(
+        &mut self,
+        worktree: Entity<Worktree>,
+        path: Arc<RelPath>,
+        language: &Language,
+        only_register_servers: HashSet<LanguageServerSelector>,
+        start_mode: LanguageServerStartMode,
+        cx: &mut Context<LspStore>,
+    ) -> Vec<(Arc<LanguageServer>, Arc<CachedLspAdapter>)> {
+        let worktree_id = worktree.read(cx).id();
+        let language_name = language.name();
+        let (delegate, servers) = self
+            .reuse_existing_language_server(&self.lsp_tree, &worktree, &language_name, cx)
+            .map(|(delegate, apply)| (delegate, apply(&mut self.lsp_tree)))
+            .unwrap_or_else(|| {
+                let lsp_delegate = LocalLspAdapterDelegate::from_local_lsp(self, &worktree, cx);
+                let delegate: Arc<dyn ManifestDelegate> =
+                    Arc::new(ManifestQueryDelegate::new(worktree.read(cx).snapshot()));
+
+                let servers = self
+                    .lsp_tree
+                    .walk(
+                        ProjectPath { worktree_id, path },
+                        language.name(),
+                        language.manifest(),
+                        &delegate,
+                        cx,
+                    )
+                    .collect::<Vec<_>>();
+                (lsp_delegate, servers)
+            });
+        servers
+            .into_iter()
+            .filter_map(|server_node| {
+                if !only_register_servers.is_empty() {
+                    if let Some(server_id) = server_node.server_id()
+                        && !only_register_servers.contains(&LanguageServerSelector::Id(server_id))
+                    {
+                        return None;
+                    }
+                    if let Some(name) = server_node.name()
+                        && !only_register_servers.contains(&LanguageServerSelector::Name(name))
+                    {
+                        return None;
+                    }
+                }
+
+                let server_id = server_node.server_id_or_init(|disposition| {
+                    let path = &disposition.path;
+
+                    {
+                        let workspace_folder = workspace_folder_uri(worktree.read(cx), &path.path);
+
+                        let server_id = self.get_or_insert_language_server(
+                            &worktree,
+                            delegate.clone(),
+                            disposition,
+                            &language_name,
+                            start_mode,
+                            cx,
+                        )?;
+
+                        if let Some(state) = self.language_servers.get(&server_id)
+                            && let Some(workspace_folder) = workspace_folder
+                        {
+                            state.add_workspace_folder(workspace_folder);
+                        };
+                        Some(server_id)
+                    }
+                })?;
+                let server_state = self.language_servers.get(&server_id)?;
+                if let LanguageServerState::Running {
+                    server, adapter, ..
+                } = server_state
+                {
+                    Some((server.clone(), adapter.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn register_buffer_with_language_servers(
         &mut self,
         buffer_handle: &Entity<Buffer>,
@@ -3245,77 +3346,14 @@ impl LocalLspStore {
         else {
             return;
         };
-        let language_name = language.name();
-        let (delegate, servers) = self
-            .reuse_existing_language_server(&self.lsp_tree, &worktree, &language_name, cx)
-            .map(|(delegate, apply)| (delegate, apply(&mut self.lsp_tree)))
-            .unwrap_or_else(|| {
-                let lsp_delegate = LocalLspAdapterDelegate::from_local_lsp(self, &worktree, cx);
-                let delegate: Arc<dyn ManifestDelegate> =
-                    Arc::new(ManifestQueryDelegate::new(worktree.read(cx).snapshot()));
-
-                let servers = self
-                    .lsp_tree
-                    .walk(
-                        ProjectPath { worktree_id, path },
-                        language.name(),
-                        language.manifest(),
-                        &delegate,
-                        cx,
-                    )
-                    .collect::<Vec<_>>();
-                (lsp_delegate, servers)
-            });
-        let servers_and_adapters = servers
-            .into_iter()
-            .filter_map(|server_node| {
-                if !only_register_servers.is_empty() {
-                    if let Some(server_id) = server_node.server_id()
-                        && !only_register_servers.contains(&LanguageServerSelector::Id(server_id))
-                    {
-                        return None;
-                    }
-                    if let Some(name) = server_node.name()
-                        && !only_register_servers.contains(&LanguageServerSelector::Name(name))
-                    {
-                        return None;
-                    }
-                }
-
-                let server_id = server_node.server_id_or_init(|disposition| {
-                    let path = &disposition.path;
-
-                    {
-                        let workspace_folder = workspace_folder_uri(worktree.read(cx), &path.path);
-
-                        let server_id = self.get_or_insert_language_server(
-                            &worktree,
-                            delegate.clone(),
-                            disposition,
-                            &language_name,
-                            start_mode,
-                            cx,
-                        )?;
-
-                        if let Some(state) = self.language_servers.get(&server_id)
-                            && let Some(workspace_folder) = workspace_folder
-                        {
-                            state.add_workspace_folder(workspace_folder);
-                        };
-                        Some(server_id)
-                    }
-                })?;
-                let server_state = self.language_servers.get(&server_id)?;
-                if let LanguageServerState::Running {
-                    server, adapter, ..
-                } = server_state
-                {
-                    Some((server.clone(), adapter.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
+        let servers_and_adapters = self.start_servers_for_language(
+            worktree,
+            path,
+            &language,
+            only_register_servers,
+            start_mode,
+            cx,
+        );
         for (server, adapter) in servers_and_adapters {
             buffer_handle.update(cx, |buffer, cx| {
                 buffer.set_completion_triggers(
@@ -3813,6 +3851,15 @@ impl LocalLspStore {
                     edits: edits.into_iter().map(Edit::Plain).collect(),
                 })
             }));
+        }
+
+        for operation in &operations {
+            if let lsp::DocumentChangeOperation::Edit(edit) = operation {
+                anyhow::ensure!(
+                    matches!(edit.text_document.uri.scheme(), "file" | "zip"),
+                    "cannot apply workspace edits to a virtual document"
+                );
+            }
         }
 
         let mut project_transaction = ProjectTransaction::default();
@@ -4611,6 +4658,10 @@ impl LspStoreMode {
     }
 }
 
+pub struct NotebookEditorRegistered;
+
+impl gpui::Global for NotebookEditorRegistered {}
+
 pub struct LspStore {
     mode: LspStoreMode,
     last_formatting_failure: Option<String>,
@@ -5015,6 +5066,7 @@ impl LspStore {
                 ),
                 toolchain_store,
                 registered_buffers: HashMap::default(),
+                virtual_documents: HashMap::default(),
                 buffers_opened_in_servers: HashMap::default(),
                 buffer_pull_diagnostics_result_ids: HashMap::default(),
                 workspace_pull_diagnostics_result_ids: HashMap::default(),
@@ -10071,6 +10123,37 @@ impl LspStore {
         })
     }
 
+    pub fn notebook_language_servers(
+        &mut self,
+        notebook: &ProjectPath,
+        language: &Language,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Arc<LanguageServer>, Arc<CachedLspAdapter>)> {
+        let Some(local) = self.as_local_mut() else {
+            return Vec::new();
+        };
+        let Some(worktree) = local
+            .worktree_store
+            .read(cx)
+            .worktree_for_id(notebook.worktree_id, cx)
+        else {
+            return Vec::new();
+        };
+        let directory = notebook
+            .path
+            .parent()
+            .map(Arc::from)
+            .unwrap_or_else(|| notebook.path.clone());
+        local.start_servers_for_language(
+            worktree,
+            directory,
+            language,
+            HashSet::default(),
+            LanguageServerStartMode::Automatic,
+            cx,
+        )
+    }
+
     pub fn running_language_servers_for_local_buffer<'a>(
         &'a self,
         buffer: &Buffer,
@@ -10680,6 +10763,10 @@ impl LspStore {
         language_server_id: LanguageServerId,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Buffer>>> {
+        if !matches!(abs_path.scheme(), "file" | "zip") {
+            return self.open_virtual_document(language_server_id, abs_path, cx);
+        }
+
         let path_style = self.worktree_store.read(cx).path_style();
         cx.spawn(async move |lsp_store, cx| {
             // Escape percent-encoded string.
@@ -14469,6 +14556,9 @@ impl LspStore {
             lsp_data.remove_server_data(for_server);
         }
         if let Some(local) = self.as_local_mut() {
+            local
+                .virtual_documents
+                .retain(|(server_id, _), _| *server_id != for_server);
             local.buffer_pull_diagnostics_result_ids.remove(&for_server);
             local
                 .workspace_pull_diagnostics_result_ids

@@ -871,7 +871,10 @@ impl Item for Editor {
     }
 
     fn can_save_as(&self, cx: &App) -> bool {
-        self.buffer.read(cx).is_singleton()
+        self.buffer
+            .read(cx)
+            .as_singleton()
+            .is_some_and(|buffer| buffer.read(cx).virtual_document_name().is_none())
     }
 
     fn can_split(&self) -> bool {

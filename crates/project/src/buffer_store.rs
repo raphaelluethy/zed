@@ -1001,6 +1001,9 @@ impl BufferStore {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        if buffer.read(cx).virtual_document_name().is_some() {
+            return Task::ready(Err(anyhow!("cannot save a server-owned virtual document")));
+        }
         match &self.state {
             BufferStoreState::Local(this) => this.save_buffer_as(buffer, path, cx),
             BufferStoreState::Remote(this) => {
