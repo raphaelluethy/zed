@@ -18,7 +18,7 @@ use parking_lot::{Mutex, RwLock};
 use postage::{barrier, prelude::Stream};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{Value, json};
 use util::command::{Child, Stdio};
 
 use gpui_util::{ResultExt, TryFutureExt};
@@ -111,7 +111,7 @@ pub struct LanguageServerBinaryOptions {
 
 enum OutboundMessage {
     Serialized(String),
-    PendingSerialization(Box<dyn FnOnce() -> String + Send + Sync>),
+    PendingSerialization(Box<dyn FnOnce() -> serde_json::Result<String> + Send + Sync>),
 }
 
 /// A running language server process.
@@ -128,6 +128,7 @@ pub struct LanguageServer {
     text_document_content: Option<TextDocumentContentOptions>,
     notebook_sync_enabled: bool,
     notebook_document_sync: Option<Value>,
+    supports_ranges_formatting: bool,
     /// Configuration sent to the server, stored for display in the language server logs
     /// buffer. This is represented as the message sent to the LSP in order to avoid cloning it (can
     /// be large in cases like sending schemas to the json server).
@@ -215,6 +216,48 @@ pub fn normalize_semantic_tokens_options(options: &mut Value) {
     {
         *range = Value::Bool(true);
     }
+}
+
+// The pinned lsp-types does not yet model these LSP 3.18 capabilities.
+fn initialize_params_with_extensions(params: InitializeParams) -> Result<Value> {
+    let mut params = serde_json::to_value(params)?;
+    if let Some(workspace) = params
+        .pointer_mut("/capabilities/workspace")
+        .and_then(Value::as_object_mut)
+    {
+        workspace.insert("foldingRange".into(), json!({"refreshSupport": true}));
+    }
+    if let Some(formatting) = params
+        .pointer_mut("/capabilities/textDocument/rangeFormatting")
+        .and_then(Value::as_object_mut)
+    {
+        formatting.insert("rangesSupport".into(), Value::Bool(true));
+    }
+    Ok(params)
+}
+
+pub enum FoldingRangeRefresh {}
+
+impl request::Request for FoldingRangeRefresh {
+    type Params = ();
+    type Result = ();
+    const METHOD: &'static str = "workspace/foldingRange/refresh";
+}
+
+pub enum RangesFormatting {}
+
+impl request::Request for RangesFormatting {
+    type Params = DocumentRangesFormattingParams;
+    type Result = Option<Vec<TextEdit>>;
+    const METHOD: &'static str = "textDocument/rangesFormatting";
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentRangesFormattingParams {
+    pub text_document: TextDocumentIdentifier,
+    pub ranges: Vec<Range>,
+    pub options: FormattingOptions,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -383,24 +426,13 @@ where
     params: T,
 }
 
-/// Language server protocol RPC request response message before it is deserialized into a concrete type.
-#[derive(Serialize, Deserialize)]
-struct AnyResponse<'a> {
-    jsonrpc: &'a str,
-    id: RequestId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    error: Option<ResponseError>,
-    #[serde(borrow, skip_serializing_if = "Option::is_none")]
-    result: Option<&'a RawValue>,
-}
-
 /// Language server protocol RPC request response message.
 ///
 /// [LSP Specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#responseMessage)
 #[derive(Serialize)]
 struct Response<T> {
     jsonrpc: &'static str,
-    id: RequestId,
+    id: Option<RequestId>,
     #[serde(flatten)]
     value: LspResult<T>,
 }
@@ -409,8 +441,8 @@ struct Response<T> {
 #[serde(rename_all = "snake_case")]
 enum LspResult<T> {
     #[serde(rename = "result")]
-    Ok(Option<T>),
-    Error(Option<ResponseError>),
+    Ok(T),
+    Error(ResponseError),
 }
 
 /// Language server protocol RPC notification message.
@@ -429,12 +461,10 @@ where
 }
 
 /// Language server RPC notification message before it is deserialized into a concrete type.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 struct NotificationOrRequest {
-    #[serde(default)]
     id: Option<RequestId>,
     method: String,
-    #[serde(default)]
     params: Option<Value>,
 }
 
@@ -442,7 +472,11 @@ struct NotificationOrRequest {
 #[serde(from = "i64", into = "i64")]
 pub enum ResponseErrorCode {
     ParseError,
+    InvalidRequest,
     MethodNotFound,
+    InvalidParams,
+    InternalError,
+    RequestCancelled,
     RequestFailed,
     ServerCancelled,
     ContentModified,
@@ -453,7 +487,11 @@ impl From<i64> for ResponseErrorCode {
     fn from(code: i64) -> Self {
         match code {
             -32700 => Self::ParseError,
+            -32600 => Self::InvalidRequest,
             -32601 => Self::MethodNotFound,
+            -32602 => Self::InvalidParams,
+            -32603 => Self::InternalError,
+            lsp_types::error_codes::REQUEST_CANCELLED => Self::RequestCancelled,
             lsp_types::error_codes::REQUEST_FAILED => Self::RequestFailed,
             lsp_types::error_codes::SERVER_CANCELLED => Self::ServerCancelled,
             lsp_types::error_codes::CONTENT_MODIFIED => Self::ContentModified,
@@ -466,7 +504,11 @@ impl From<ResponseErrorCode> for i64 {
     fn from(code: ResponseErrorCode) -> Self {
         match code {
             ResponseErrorCode::ParseError => -32700,
+            ResponseErrorCode::InvalidRequest => -32600,
             ResponseErrorCode::MethodNotFound => -32601,
+            ResponseErrorCode::InvalidParams => -32602,
+            ResponseErrorCode::InternalError => -32603,
+            ResponseErrorCode::RequestCancelled => lsp_types::error_codes::REQUEST_CANCELLED,
             ResponseErrorCode::RequestFailed => lsp_types::error_codes::REQUEST_FAILED,
             ResponseErrorCode::ServerCancelled => lsp_types::error_codes::SERVER_CANCELLED,
             ResponseErrorCode::ContentModified => lsp_types::error_codes::CONTENT_MODIFIED,
@@ -507,8 +549,12 @@ impl ResponseError {
     }
 
     pub fn is_request_denied(&self) -> bool {
-        self.code == ResponseErrorCode::ServerCancelled
-            || self.code == ResponseErrorCode::ContentModified
+        matches!(
+            self.code,
+            ResponseErrorCode::ServerCancelled
+                | ResponseErrorCode::RequestCancelled
+                | ResponseErrorCode::ContentModified
+        )
     }
 
     pub fn should_retrigger(&self) -> bool {
@@ -727,26 +773,7 @@ impl LanguageServer {
         let io_handlers = Arc::new(Mutex::new(HashMap::default()));
 
         let stdout_input_task = cx.spawn({
-            let unhandled_notification_wrapper = {
-                let response_channel = outbound_tx.clone();
-                async move |msg: NotificationOrRequest| {
-                    let did_handle = on_unhandled_notification(&msg);
-                    if !did_handle && let Some(message_id) = msg.id {
-                        let response = AnyResponse {
-                            jsonrpc: JSON_RPC_VERSION,
-                            id: message_id,
-                            error: Some(ResponseError::method_not_found(&msg.method)),
-                            result: None,
-                        };
-                        if let Ok(response) = serde_json::to_string(&response) {
-                            response_channel
-                                .send(OutboundMessage::Serialized(response))
-                                .await
-                                .ok();
-                        }
-                    }
-                }
-            };
+            let outbound_tx = outbound_tx.clone();
             let notification_handlers = notification_handlers.clone();
             let response_handlers = response_handlers.clone();
             let io_handlers = io_handlers.clone();
@@ -754,7 +781,8 @@ impl LanguageServer {
             async move |cx| {
                 Self::handle_incoming_messages(
                     stdout,
-                    unhandled_notification_wrapper,
+                    outbound_tx,
+                    on_unhandled_notification,
                     notification_handlers,
                     response_handlers,
                     pending_respond_tasks,
@@ -800,7 +828,12 @@ impl LanguageServer {
             while let Ok(message) = outbound_rx.recv().await {
                 let serialized = match message {
                     OutboundMessage::Serialized(message) => message,
-                    OutboundMessage::PendingSerialization(serialize) => serialize(),
+                    OutboundMessage::PendingSerialization(serialize) => {
+                        let Some(message) = serialize().log_err() else {
+                            continue;
+                        };
+                        message
+                    }
                 };
                 let Ok(_) = serialized_tx.send(serialized).await else {
                     return;
@@ -828,6 +861,7 @@ impl LanguageServer {
             text_document_content: None,
             notebook_sync_enabled: false,
             notebook_document_sync: None,
+            supports_ranges_formatting: false,
             configuration,
             code_action_kinds,
             next_id: Default::default(),
@@ -848,7 +882,8 @@ impl LanguageServer {
 
     async fn handle_incoming_messages<Stdout>(
         stdout: Stdout,
-        on_unhandled_notification: impl AsyncFn(NotificationOrRequest) + 'static + Send,
+        outbound_tx: async_channel::Sender<OutboundMessage>,
+        on_unhandled_notification: impl Fn(&NotificationOrRequest) -> bool + 'static + Send,
         notification_handlers: Arc<Mutex<HashMap<&'static str, NotificationHandler>>>,
         response_handlers: Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
         pending_respond_tasks: PendingRespondTasks,
@@ -861,8 +896,10 @@ impl LanguageServer {
         let stdout = BufReader::new(stdout);
         let _clear_response_handlers = gpui_util::defer({
             let response_handlers = response_handlers.clone();
+            let pending_respond_tasks = pending_respond_tasks.clone();
             move || {
                 response_handlers.lock().take();
+                pending_respond_tasks.lock().clear();
             }
         });
         let mut input_handler = input_handler::LspStdoutHandler::new(
@@ -872,32 +909,55 @@ impl LanguageServer {
             cx.background_executor().clone(),
         );
 
-        while let Some(msg) = input_handler.incoming_messages.next().await {
-            if msg.method == <notification::Cancel as notification::Notification>::METHOD {
-                if let Some(params) = msg.params {
-                    if let Ok(cancel_params) = serde_json::from_value::<CancelParams>(params) {
-                        let id = match cancel_params.id {
+        while let Some(message) = input_handler.incoming_messages.next().await {
+            match message {
+                Err((id, error)) => Self::respond_with_error(&outbound_tx, id, error),
+                Ok(message) if message.id.is_some() && message.method.starts_with("$/") => {
+                    Self::respond_with_error(
+                        &outbound_tx,
+                        message.id,
+                        ResponseError::method_not_found(&message.method),
+                    );
+                }
+                Ok(message)
+                    if message.method
+                        == <notification::Cancel as notification::Notification>::METHOD =>
+                {
+                    if let Some(params) = message.params
+                        && let Some(cancel) =
+                            serde_json::from_value::<CancelParams>(params).log_err()
+                    {
+                        let id = match cancel.id {
                             NumberOrString::Number(id) => RequestId::Int(id),
                             NumberOrString::String(id) => RequestId::Str(id),
                         };
-                        pending_respond_tasks.lock().remove(&id);
+                        if pending_respond_tasks.lock().remove(&id).is_some() {
+                            Self::respond_with_error(
+                                &outbound_tx,
+                                Some(id),
+                                ResponseError::new(
+                                    ResponseErrorCode::RequestCancelled,
+                                    "Request cancelled",
+                                ),
+                            );
+                        }
                     }
                 }
-                continue;
-            }
-
-            let unhandled_message = {
-                let mut notification_handlers = notification_handlers.lock();
-                if let Some(handler) = notification_handlers.get_mut(msg.method.as_str()) {
-                    handler(msg.id, msg.params.unwrap_or(Value::Null), cx);
-                    None
-                } else {
-                    Some(msg)
+                Ok(message) => {
+                    let mut handlers = notification_handlers.lock();
+                    if let Some(handler) = handlers.get_mut(message.method.as_str()) {
+                        handler(message.id, message.params.unwrap_or(Value::Null), cx);
+                    } else {
+                        drop(handlers);
+                        if !on_unhandled_notification(&message) && message.id.is_some() {
+                            Self::respond_with_error(
+                                &outbound_tx,
+                                message.id,
+                                ResponseError::method_not_found(&message.method),
+                            );
+                        }
+                    }
                 }
-            };
-
-            if let Some(msg) = unhandled_message {
-                on_unhandled_notification(msg).await;
             }
 
             // Don't starve the main thread when receiving lots of notifications at once.
@@ -1055,9 +1115,12 @@ impl LanguageServer {
                     }),
                     file_operations: Some(WorkspaceFileOperationsClientCapabilities {
                         dynamic_registration: Some(true),
+                        did_create: Some(true),
+                        will_create: Some(true),
                         did_rename: Some(true),
                         will_rename: Some(true),
-                        ..WorkspaceFileOperationsClientCapabilities::default()
+                        did_delete: Some(true),
+                        will_delete: Some(true),
                     }),
                     apply_edit: Some(true),
                     execute_command: Some(ExecuteCommandClientCapabilities {
@@ -1070,6 +1133,24 @@ impl LanguageServer {
                 }),
                 text_document: Some(TextDocumentClientCapabilities {
                     inline_completion: Some(InlineCompletionClientCapabilities {
+                        dynamic_registration: Some(true),
+                    }),
+                    declaration: Some(GotoCapability {
+                        link_support: Some(true),
+                        dynamic_registration: Some(true),
+                    }),
+                    implementation: Some(GotoCapability {
+                        link_support: Some(true),
+                        dynamic_registration: Some(true),
+                    }),
+                    type_definition: Some(GotoCapability {
+                        link_support: Some(true),
+                        dynamic_registration: Some(true),
+                    }),
+                    references: Some(ReferenceClientCapabilities {
+                        dynamic_registration: Some(true),
+                    }),
+                    linked_editing_range: Some(LinkedEditingRangeClientCapabilities {
                         dynamic_registration: Some(true),
                     }),
                     definition: Some(GotoCapability {
@@ -1159,7 +1240,7 @@ impl LanguageServer {
                         ..RenameClientCapabilities::default()
                     }),
                     hover: Some(HoverClientCapabilities {
-                        content_format: Some(vec![MarkupKind::Markdown]),
+                        content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
                         dynamic_registration: Some(true),
                     }),
                     inline_value: Some(InlineValueClientCapabilities {
@@ -1225,8 +1306,9 @@ impl LanguageServer {
                     }),
                     synchronization: Some(TextDocumentSyncClientCapabilities {
                         did_save: Some(true),
+                        will_save: Some(true),
+                        will_save_wait_until: Some(true),
                         dynamic_registration: Some(true),
-                        ..TextDocumentSyncClientCapabilities::default()
                     }),
                     code_lens: Some(CodeLensClientCapabilities {
                         dynamic_registration: Some(true),
@@ -1238,7 +1320,7 @@ impl LanguageServer {
                         dynamic_registration: Some(false),
                     }),
                     type_hierarchy: Some(TypeHierarchyClientCapabilities {
-                        dynamic_registration: Some(false),
+                        dynamic_registration: Some(true),
                     }),
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
@@ -1354,7 +1436,7 @@ impl LanguageServer {
         cx: &App,
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
-            let mut params = serde_json::to_value(params)?;
+            let mut params = initialize_params_with_extensions(params)?;
             self.extend_document_capabilities(&mut params);
             let response = self
                 .request::<InitializeWithTypeHierarchy>(params, timeout)
@@ -1376,7 +1458,23 @@ impl LanguageServer {
                 Some(Value::Bool(true) | Value::Object(_)),
             );
             self.read_document_capabilities(&response.capabilities);
-            self.capabilities = RwLock::new(serde_json::from_value(response.capabilities)?);
+            self.supports_ranges_formatting = response
+                .capabilities
+                .pointer("/documentRangeFormattingProvider/rangesSupport")
+                == Some(&Value::Bool(true));
+            let capabilities: ServerCapabilities = serde_json::from_value(response.capabilities)?;
+            if let Some(encoding) = &capabilities.position_encoding
+                && !encoding
+                    .as_str()
+                    .eq_ignore_ascii_case(PositionEncodingKind::UTF16.as_str())
+            {
+                anyhow::bail!(
+                    "{} selected unsupported LSP position encoding {} (expected UTF-16)",
+                    self.name(),
+                    encoding.as_str()
+                );
+            }
+            self.capabilities = RwLock::new(capabilities);
             self.configuration = configuration;
 
             self.notify::<notification::Initialized>(InitializedParams {})?;
@@ -1389,14 +1487,17 @@ impl LanguageServer {
         let tasks = self.io_tasks.lock().take()?;
 
         let response_handlers = self.response_handlers.clone();
-        let next_id = AtomicI32::new(self.next_id.load(SeqCst));
         let outbound_tx = self.outbound_tx.clone();
         let executor = self.executor.clone();
-        let mut output_done = self.output_done_rx.lock().take().unwrap();
+        let mut output_done = self.output_done_rx.lock().take()?;
+        // Dropping older requests must not send $/cancelRequest after shutdown.
+        if let Some(handlers) = response_handlers.lock().as_mut() {
+            handlers.clear();
+        }
         let shutdown_request = Self::request_internal::<request::Shutdown>(
-            &next_id,
+            &self.next_id,
             &response_handlers,
-            &outbound_tx,
+            Some(&outbound_tx),
             &executor,
             SERVER_SHUTDOWN_TIMEOUT,
             (),
@@ -1433,7 +1534,7 @@ impl LanguageServer {
             };
 
             response_handlers.lock().take();
-            Self::notify_internal::<notification::Exit>(&outbound_tx, ()).ok();
+            Self::notify_internal::<notification::Exit>(&outbound_tx, ()).log_err();
             outbound_tx.close();
             if !shutdown_timed_out {
                 select! {
@@ -1504,16 +1605,40 @@ impl LanguageServer {
         self.notification_handlers.lock().remove(T::METHOD);
     }
 
+    fn respond_with_error(
+        outbound_tx: &async_channel::Sender<OutboundMessage>,
+        id: Option<RequestId>,
+        error: ResponseError,
+    ) {
+        let response = Response::<()> {
+            jsonrpc: JSON_RPC_VERSION,
+            id,
+            value: LspResult::Error(error),
+        };
+        if let Some(message) = serde_json::to_string(&response).log_err() {
+            outbound_tx
+                .try_send(OutboundMessage::Serialized(message))
+                .log_err();
+        }
+    }
+
     #[must_use]
     fn on_custom_notification<Params, F>(&self, method: &'static str, mut f: F) -> Subscription
     where
         F: 'static + FnMut(Params, &mut AsyncApp) + Send,
         Params: DeserializeOwned + 'static,
     {
+        let outbound_tx = self.outbound_tx.clone();
         let prev_handler = self.notification_handlers.lock().insert(
             method,
-            Box::new(move |_, params, cx| {
-                if let Some(params) = deserialize_params(params).log_err() {
+            Box::new(move |id, params, cx| {
+                if id.is_some() {
+                    Self::respond_with_error(
+                        &outbound_tx,
+                        id,
+                        ResponseError::method_not_found(method),
+                    );
+                } else if let Some(params) = deserialize_params(params).log_err() {
                     f(params, cx);
                 }
             }),
@@ -1541,67 +1666,66 @@ impl LanguageServer {
         let prev_handler = self.notification_handlers.lock().insert(
             method,
             Box::new(move |id, params, cx| {
-                if let Some(id) = id {
-                    match deserialize_params(params) {
-                        Ok(params) => {
-                            let response = f(params, cx);
-                            let task = cx.foreground_executor().spawn({
-                                let outbound_tx = outbound_tx.clone();
-                                let pending_respond_tasks = pending_respond_tasks.clone();
-                                let id = id.clone();
-                                async move {
-                                    let response = match response.await {
-                                        Ok(result) => Response {
-                                            jsonrpc: JSON_RPC_VERSION,
-                                            id: id.clone(),
-                                            value: LspResult::Ok(Some(result)),
-                                        },
-                                        Err(error) => Response {
-                                            jsonrpc: JSON_RPC_VERSION,
-                                            id: id.clone(),
-                                            value: LspResult::Error(Some(
-                                                match error.downcast::<ResponseError>() {
-                                                    Ok(response_error) => response_error,
-                                                    Err(error) => ResponseError::new(
-                                                        ResponseErrorCode::RequestFailed,
-                                                        error.to_string(),
-                                                    ),
-                                                },
-                                            )),
-                                        },
-                                    };
-                                    if let Some(response) =
-                                        serde_json::to_string(&response).log_err()
-                                    {
-                                        outbound_tx
-                                            .try_send(OutboundMessage::Serialized(response))
-                                            .ok();
-                                    }
-                                    pending_respond_tasks.lock().remove(&id);
-                                }
-                            });
-                            pending_respond_tasks.lock().insert(id, task);
+                let Some(id) = id else {
+                    return;
+                };
+                let params = match deserialize_params(params) {
+                    Ok(params) => params,
+                    Err(error) => {
+                        Self::respond_with_error(
+                            &outbound_tx,
+                            Some(id),
+                            ResponseError::new(ResponseErrorCode::InvalidParams, error.to_string()),
+                        );
+                        return;
+                    }
+                };
+                let response = f(params, cx);
+                let task = cx.foreground_executor().spawn({
+                    let outbound_tx = outbound_tx.clone();
+                    let pending_respond_tasks = Arc::downgrade(&pending_respond_tasks);
+                    let id = id.clone();
+                    async move {
+                        let value = match response.await {
+                            Ok(result) => LspResult::Ok(result),
+                            Err(error) => LspResult::Error(
+                                error.downcast::<ResponseError>().unwrap_or_else(|error| {
+                                    ResponseError::new(
+                                        ResponseErrorCode::RequestFailed,
+                                        error.to_string(),
+                                    )
+                                }),
+                            ),
+                        };
+                        let Some(pending_respond_tasks) = pending_respond_tasks.upgrade() else {
+                            return;
+                        };
+                        if pending_respond_tasks.lock().remove(&id).is_none() {
+                            return;
                         }
-
-                        Err(error) => {
-                            log::error!("error deserializing {} request: {:?}", method, error);
-                            let response = AnyResponse {
-                                jsonrpc: JSON_RPC_VERSION,
-                                id,
-                                result: None,
-                                error: Some(ResponseError::new(
-                                    ResponseErrorCode::ParseError,
-                                    error.to_string(),
-                                )),
-                            };
-                            if let Some(response) = serde_json::to_string(&response).log_err() {
+                        let response = Response {
+                            jsonrpc: JSON_RPC_VERSION,
+                            id: Some(id),
+                            value,
+                        };
+                        match serde_json::to_string(&response) {
+                            Ok(message) => {
                                 outbound_tx
-                                    .try_send(OutboundMessage::Serialized(response))
-                                    .ok();
+                                    .try_send(OutboundMessage::Serialized(message))
+                                    .log_err();
                             }
+                            Err(error) => Self::respond_with_error(
+                                &outbound_tx,
+                                response.id,
+                                ResponseError::new(
+                                    ResponseErrorCode::InternalError,
+                                    error.to_string(),
+                                ),
+                            ),
                         }
                     }
-                }
+                });
+                pending_respond_tasks.lock().insert(id, task);
             }),
         );
         assert!(
@@ -1663,6 +1787,10 @@ impl LanguageServer {
 
     pub fn notebook_document_sync(&self) -> Option<&Value> {
         self.notebook_document_sync.as_ref()
+    }
+
+    pub fn supports_ranges_formatting(&self) -> bool {
+        self.supports_ranges_formatting
     }
 
     pub fn supports_type_hierarchy(&self) -> bool {
@@ -1763,10 +1891,11 @@ impl LanguageServer {
     where
         T::Result: 'static + Send,
     {
+        let io_tasks = self.io_tasks.lock();
         Self::request_internal::<T>(
             &self.next_id,
             &self.response_handlers,
-            &self.outbound_tx,
+            io_tasks.as_ref().map(|_| &self.outbound_tx),
             &self.executor,
             request_timeout,
             params,
@@ -1776,7 +1905,7 @@ impl LanguageServer {
     fn request_internal_with_timer<T, U>(
         next_id: &AtomicI32,
         response_handlers: &Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
-        outbound_tx: &async_channel::Sender<OutboundMessage>,
+        outbound_tx: Option<&async_channel::Sender<OutboundMessage>>,
         executor: &BackgroundExecutor,
         timer: U,
         params: T::Params,
@@ -1787,69 +1916,70 @@ impl LanguageServer {
         U: Future<Output = String>,
     {
         let id = next_id.fetch_add(1, SeqCst);
-        let message = serde_json::to_string(&Request {
-            jsonrpc: JSON_RPC_VERSION,
-            id: RequestId::Int(id),
-            method: T::METHOD,
-            params,
-        })
-        .expect("LSP message should be serializable to JSON");
-
         let (tx, rx) = oneshot::channel();
-        let handle_response = response_handlers
-            .lock()
-            .as_mut()
-            .context("server shut down")
-            .map(|handlers| {
-                let executor = executor.clone();
-                handlers.insert(
-                    RequestId::Int(id),
-                    Box::new(move |result| {
-                        executor
-                            .spawn(async move {
-                                let response = match result {
-                                    Ok(response) => match deserialize_result(&response) {
-                                        Ok(deserialized) => Ok(deserialized),
-                                        Err(error) => {
-                                            log::error!("failed to deserialize response from language server: {}. response from language server: {:?}", error, response);
-                                            Err(error).context("failed to deserialize response")
-                                        }
-                                    }
-                                    Err(error) => Err(anyhow::Error::new(error)),
-                                };
-                                tx.send(response).ok();
-                            })
-                    }),
-                );
-            });
+        let send = (|| -> Result<_> {
+            let outbound_tx = outbound_tx.context("server shutting down")?;
+            let message = serde_json::to_string(&Request {
+                jsonrpc: JSON_RPC_VERSION,
+                id: RequestId::Int(id),
+                method: T::METHOD,
+                params,
+            })
+            .context("failed to serialize LSP request")?;
 
-        let send = outbound_tx
-            .try_send(OutboundMessage::Serialized(message))
-            .context("failed to write to language server's stdin");
+            let mut handlers = response_handlers.lock();
+            let handlers = handlers.as_mut().context("server shut down")?;
+            outbound_tx
+                .try_send(OutboundMessage::Serialized(message))
+                .context("failed to write to language server's stdin")?;
+            let executor = executor.clone();
+            handlers.insert(
+                RequestId::Int(id),
+                Box::new(move |result| {
+                    executor.spawn(async move {
+                        let response = match result {
+                            Ok(response) => deserialize_result(&response).with_context(|| {
+                                format!("failed to deserialize response to {} (id {id})", T::METHOD)
+                            }),
+                            Err(error) => Err(anyhow::Error::new(error)),
+                        };
+                        if tx.send(response).is_err() {
+                            log::trace!("LSP request {id} was dropped before delivery");
+                        }
+                    })
+                }),
+            );
+            Ok(outbound_tx.downgrade())
+        })();
 
-        let response_handlers = Arc::clone(response_handlers);
-        let outbound_tx = outbound_tx.downgrade();
-        let started = Instant::now();
-        LspRequest::new(id, async move {
-            if let Err(e) = handle_response {
-                return ConnectionResult::Result(Err(e));
-            }
-            if let Err(e) = send {
-                return ConnectionResult::Result(Err(e));
-            }
-
-            let cancel_on_drop = gpui_util::defer(move || {
-                if let Some(outbound_tx) = outbound_tx.upgrade() {
+        // Requests are queued immediately, so even an unpolled future needs to unregister on drop.
+        let cancel_on_drop = send.map(|outbound_tx| {
+            let response_handlers = response_handlers.clone();
+            gpui_util::defer(move || {
+                let mut handlers = response_handlers.lock();
+                let pending = handlers
+                    .as_mut()
+                    .and_then(|handlers| handlers.remove(&RequestId::Int(id)));
+                if pending.is_some()
+                    && T::METHOD != <request::Shutdown as request::Request>::METHOD
+                    && let Some(outbound_tx) = outbound_tx.upgrade()
+                {
                     Self::notify_internal::<notification::Cancel>(
                         &outbound_tx,
                         CancelParams {
                             id: NumberOrString::Number(id),
                         },
                     )
-                    .ok();
+                    .log_err();
                 }
-            });
-
+            })
+        });
+        let started = Instant::now();
+        LspRequest::new(id, async move {
+            let cancel_on_drop = match cancel_on_drop {
+                Ok(guard) => guard,
+                Err(error) => return ConnectionResult::Result(Err(error)),
+            };
             let method = T::METHOD;
             select! {
                 response = rx.fuse() => {
@@ -1867,16 +1997,7 @@ impl LanguageServer {
 
                 message = timer.fuse() => {
                     log::error!("Cancelled LSP request task for {method:?} id {id} {message}");
-                    match response_handlers
-                        .lock()
-                        .as_mut()
-                        .context("server shut down") {
-                            Ok(handlers) => {
-                                handlers.remove(&RequestId::Int(id));
-                                ConnectionResult::Timeout
-                            }
-                            Err(e) => ConnectionResult::Result(Err(e)),
-                        }
+                    ConnectionResult::Timeout
                 }
             }
         })
@@ -1885,7 +2006,7 @@ impl LanguageServer {
     fn request_internal<T>(
         next_id: &AtomicI32,
         response_handlers: &Arc<Mutex<Option<HashMap<RequestId, ResponseHandler>>>>,
-        outbound_tx: &async_channel::Sender<OutboundMessage>,
+        outbound_tx: Option<&async_channel::Sender<OutboundMessage>>,
         executor: &BackgroundExecutor,
         request_timeout: Duration,
         params: T::Params,
@@ -1930,6 +2051,8 @@ impl LanguageServer {
     ///
     /// [LSP Specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#notificationMessage)
     pub fn notify<T: notification::Notification>(&self, params: T::Params) -> Result<()> {
+        let io_tasks = self.io_tasks.lock();
+        anyhow::ensure!(io_tasks.is_some(), "server shutting down");
         Self::notify_internal::<T>(&self.outbound_tx, params)
     }
 
@@ -1943,102 +2066,68 @@ impl LanguageServer {
                 method: T::METHOD,
                 params,
             })
-            .unwrap()
         }));
 
         outbound_tx.send_blocking(message)?;
         Ok(())
     }
 
-    /// Add new workspace folder to the list.
+    fn notify_workspace_folders_changed(
+        &self,
+        added: Vec<WorkspaceFolder>,
+        removed: Vec<WorkspaceFolder>,
+    ) {
+        let subscribed = matches!(
+            self.capabilities
+                .read()
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.workspace_folders.as_ref())
+                .and_then(|folders| folders.change_notifications.as_ref()),
+            Some(OneOf::Left(true) | OneOf::Right(_))
+        );
+        if subscribed && (!added.is_empty() || !removed.is_empty()) {
+            self.notify::<DidChangeWorkspaceFolders>(DidChangeWorkspaceFoldersParams {
+                event: WorkspaceFoldersChangeEvent { added, removed },
+            })
+            .log_err();
+        }
+    }
+
     pub fn add_workspace_folder(&self, uri: Uri) {
-        if self
-            .capabilities()
-            .workspace
-            .and_then(|ws| {
-                ws.workspace_folders.and_then(|folders| {
-                    folders
-                        .change_notifications
-                        .map(|caps| matches!(caps, OneOf::Left(false)))
-                })
-            })
-            .unwrap_or(true)
+        if let Some(folders) = &self.workspace_folders
+            && folders.lock().insert(uri.clone())
         {
-            return;
-        }
-
-        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
-            return;
-        };
-        let is_new_folder = workspace_folders.lock().insert(uri.clone());
-        if is_new_folder {
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![workspace_folder_for_uri(uri)],
-                    removed: vec![],
-                },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
+            self.notify_workspace_folders_changed(vec![workspace_folder_for_uri(uri)], vec![]);
         }
     }
 
-    /// Remove existing workspace folder from the list.
     pub fn remove_workspace_folder(&self, uri: Uri) {
-        if self
-            .capabilities()
-            .workspace
-            .and_then(|ws| {
-                ws.workspace_folders.and_then(|folders| {
-                    folders
-                        .change_notifications
-                        .map(|caps| !matches!(caps, OneOf::Left(false)))
-                })
-            })
-            .unwrap_or(true)
+        if let Some(folders) = &self.workspace_folders
+            && folders.lock().remove(&uri)
         {
-            return;
-        }
-        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
-            return;
-        };
-        let was_removed = workspace_folders.lock().remove(&uri);
-        if was_removed {
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent {
-                    added: vec![],
-                    removed: vec![workspace_folder_for_uri(uri)],
-                },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
+            self.notify_workspace_folders_changed(vec![], vec![workspace_folder_for_uri(uri)]);
         }
     }
+
     pub fn set_workspace_folders(&self, folders: BTreeSet<Uri>) {
-        let Some(workspace_folders) = self.workspace_folders.as_ref() else {
+        let Some(workspace_folders) = &self.workspace_folders else {
             return;
         };
         let mut workspace_folders = workspace_folders.lock();
-
-        let old_workspace_folders = std::mem::take(&mut *workspace_folders);
-        let added: Vec<_> = folders
-            .difference(&old_workspace_folders)
+        let added = folders
+            .difference(&workspace_folders)
             .cloned()
             .map(workspace_folder_for_uri)
             .collect();
-
-        let removed: Vec<_> = old_workspace_folders
+        let removed = workspace_folders
             .difference(&folders)
             .cloned()
             .map(workspace_folder_for_uri)
             .collect();
         *workspace_folders = folders;
-        let should_notify = !added.is_empty() || !removed.is_empty();
-        if should_notify {
-            drop(workspace_folders);
-            let params = DidChangeWorkspaceFoldersParams {
-                event: WorkspaceFoldersChangeEvent { added, removed },
-            };
-            self.notify::<DidChangeWorkspaceFolders>(params).ok();
-        }
+        drop(workspace_folders);
+        self.notify_workspace_folders_changed(added, removed);
     }
 
     pub fn workspace_folders(&self) -> BTreeSet<Uri> {
@@ -2728,6 +2817,179 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_json_rpc_request_errors_and_cancellation(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        server
+            .on_request::<request::WorkDoneProgressCreate, _, _>(|_, _| future::pending())
+            .detach();
+        let (notification_sender, notification_receiver) = async_channel::unbounded();
+        server
+            .on_notification::<notification::ShowMessage, _>(move |params, _| {
+                notification_sender
+                    .try_send(params)
+                    .expect("receive notification");
+            })
+            .detach();
+        for message in [
+            "{",
+            r#"{"jsonrpc":"2.0","id":1,"method":false}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"unknown/method"}"#,
+            r#"{"jsonrpc":"2.0","method":"unknown/notification"}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"window/workDoneProgress/create","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"window/showMessage","params":{"type":3,"message":"hello"}}"#,
+            r#"{"jsonrpc":"2.0","id":"5","method":"window/workDoneProgress/create","params":{"token":1}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"$/cancelRequest","params":{"id":"5"}}"#,
+            r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":5}}"#,
+            r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"5"}}"#,
+            r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"5"}}"#,
+        ] {
+            stdout
+                .write_all(&framed_test_message(message))
+                .await
+                .expect("write server message");
+        }
+        cx.run_until_parked();
+        assert!(server.pending_respond_tasks.lock().is_empty());
+        assert!(notification_receiver.is_empty());
+        let replies = output.lock().messages();
+        let errors = replies
+            .iter()
+            .map(|reply| {
+                assert!(reply.get("result").is_none());
+                (
+                    reply.get("id").cloned(),
+                    reply.pointer("/error/code").and_then(Value::as_i64),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            vec![
+                (Some(Value::Null), Some(-32700)),
+                (Some(json!(1)), Some(-32600)),
+                (Some(json!(2)), Some(-32601)),
+                (Some(json!(3)), Some(-32602)),
+                (Some(json!(4)), Some(-32601)),
+                (Some(json!(6)), Some(-32601)),
+                (Some(json!("5")), Some(-32800)),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_trace_levels_and_telemetry_privacy(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        let (trace_sender, trace_receiver) = async_channel::unbounded();
+        server
+            .on_notification::<notification::LogTrace, _>(move |params, _| {
+                trace_sender.try_send(params).expect("receive trace");
+            })
+            .detach();
+        let (io_sender, io_receiver) = async_channel::unbounded();
+        server
+            .on_io(move |kind, message| {
+                if matches!(kind, IoKind::StdOut) {
+                    io_sender
+                        .try_send(message.to_owned())
+                        .expect("receive RPC log");
+                }
+            })
+            .detach();
+
+        for value in [TraceValue::Messages, TraceValue::Verbose, TraceValue::Off] {
+            server
+                .notify::<notification::SetTrace>(SetTraceParams { value })
+                .expect("set trace level");
+        }
+        let trace = r#"{"jsonrpc":"2.0","method":"$/logTrace","params":{"message":"running","verbose":"details"}}"#;
+        for message in [
+            r#"{"jsonrpc":"2.0","method":"telemetry/event","params":{"private":"data"}}"#,
+            r#"{"jsonrpc":"2.0","method":"telemetry/event","params":[1,2]}"#,
+            trace,
+        ] {
+            stdout
+                .write_all(&framed_test_message(message))
+                .await
+                .expect("write notification");
+        }
+        cx.run_until_parked();
+        assert_eq!(io_receiver.try_recv().as_deref(), Ok(trace));
+        assert!(io_receiver.is_empty());
+        assert_eq!(
+            trace_receiver.try_recv(),
+            Ok(LogTraceParams {
+                message: "running".into(),
+                verbose: Some("details".into()),
+            })
+        );
+        assert_eq!(
+            output.lock().messages(),
+            ["messages", "verbose", "off"].map(|level| {
+                json!({"jsonrpc":"2.0","method":"$/setTrace","params":{"value":level}})
+            })
+        );
+    }
+
+    #[gpui::test]
+    async fn test_dropped_requests_are_cancelled_even_if_unpolled(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        let first = server.request::<request::WorkspaceDiagnosticRefresh>((), Duration::ZERO);
+        let second = server.request::<request::WorkspaceDiagnosticRefresh>((), Duration::ZERO);
+        drop(first);
+        stdout
+            .write_all(&framed_test_message(
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            ))
+            .await
+            .expect("write response");
+        cx.run_until_parked();
+        drop(second);
+        assert!(
+            server
+                .response_handlers
+                .lock()
+                .as_ref()
+                .expect("active connection")
+                .is_empty()
+        );
+        cx.run_until_parked();
+        let messages = output.lock().messages();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages.last(),
+            Some(&json!({"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":0}}))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_shutdown_rejects_subsequent_messages(cx: &mut TestAppContext) {
+        let (server, mut stdout, output) = shutdown_test_server(None, cx);
+        let earlier_request =
+            server.request::<request::WorkspaceDiagnosticRefresh>((), Duration::ZERO);
+        let shutdown = server.shutdown().expect("shutdown must start");
+        drop(earlier_request);
+        assert!(server.notify::<notification::Exit>(()).is_err());
+        let late_request =
+            server.request::<request::WorkspaceDiagnosticRefresh>((), Duration::ZERO);
+        assert!(late_request.await.into_response().is_err());
+        stdout
+            .write_all(&framed_test_message(
+                r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            ))
+            .await
+            .expect("write shutdown response");
+        assert_eq!(shutdown.await, Some(()));
+        assert_eq!(
+            output.lock().messages(),
+            vec![
+                json!({"jsonrpc":"2.0","id":0,"method":"workspace/diagnostic/refresh"}),
+                json!({"jsonrpc":"2.0","id":1,"method":"shutdown"}),
+                json!({"jsonrpc":"2.0","method":"exit"}),
+            ]
+        );
+    }
+
+    #[gpui::test]
     async fn test_shutdown_bounds_output_drain(cx: &mut TestAppContext) {
         for remaining_flushes in [Some(0), Some(1), None] {
             let (server, mut stdout, output) = shutdown_test_server(remaining_flushes, cx);
@@ -2923,7 +3185,7 @@ mod tests {
     #[gpui::test]
     fn test_deserialize_string_digit_id() {
         let json = r#"{"jsonrpc":"2.0","id":"2","method":"workspace/configuration","params":{"items":[{"scopeUri":"file:///Users/mph/Devel/personal/hello-scala/","section":"metals"}]}}"#;
-        let notification = serde_json::from_str::<NotificationOrRequest>(json)
+        let notification = serde_json::from_str::<input_handler::IncomingMessage>(json)
             .expect("message with string id should be parsed");
         let expected_id = RequestId::Str("2".to_string());
         assert_eq!(notification.id, Some(expected_id));
@@ -2932,7 +3194,7 @@ mod tests {
     #[gpui::test]
     fn test_deserialize_string_id() {
         let json = r#"{"jsonrpc":"2.0","id":"anythingAtAll","method":"workspace/configuration","params":{"items":[{"scopeUri":"file:///Users/mph/Devel/personal/hello-scala/","section":"metals"}]}}"#;
-        let notification = serde_json::from_str::<NotificationOrRequest>(json)
+        let notification = serde_json::from_str::<input_handler::IncomingMessage>(json)
             .expect("message with string id should be parsed");
         let expected_id = RequestId::Str("anythingAtAll".to_string());
         assert_eq!(notification.id, Some(expected_id));
@@ -2941,7 +3203,7 @@ mod tests {
     #[gpui::test]
     fn test_deserialize_int_id() {
         let json = r#"{"jsonrpc":"2.0","id":2,"method":"workspace/configuration","params":{"items":[{"scopeUri":"file:///Users/mph/Devel/personal/hello-scala/","section":"metals"}]}}"#;
-        let notification = serde_json::from_str::<NotificationOrRequest>(json)
+        let notification = serde_json::from_str::<input_handler::IncomingMessage>(json)
             .expect("message with string id should be parsed");
         let expected_id = RequestId::Int(2);
         assert_eq!(notification.id, Some(expected_id));
@@ -2951,7 +3213,11 @@ mod tests {
     fn test_response_error_code_roundtrip() {
         for (code, number) in [
             (ResponseErrorCode::ParseError, -32700),
+            (ResponseErrorCode::InvalidRequest, -32600),
             (ResponseErrorCode::MethodNotFound, -32601),
+            (ResponseErrorCode::InvalidParams, -32602),
+            (ResponseErrorCode::InternalError, -32603),
+            (ResponseErrorCode::RequestCancelled, -32800),
             (ResponseErrorCode::RequestFailed, -32803),
             (ResponseErrorCode::ServerCancelled, -32802),
             (ResponseErrorCode::ContentModified, -32801),
@@ -2964,11 +3230,10 @@ mod tests {
 
     #[test]
     fn test_serialize_error_response_has_no_result() {
-        let response = AnyResponse {
+        let response = Response::<()> {
             jsonrpc: JSON_RPC_VERSION,
-            id: RequestId::Int(0),
-            error: Some(ResponseError::method_not_found("foo")),
-            result: None,
+            id: Some(RequestId::Int(0)),
+            value: LspResult::Error(ResponseError::method_not_found("foo")),
         };
         assert_eq!(
             serde_json::to_string(&response).unwrap(),
@@ -2977,25 +3242,15 @@ mod tests {
     }
 
     #[test]
-    fn test_serialize_has_no_nulls() {
-        // Ensure we're not setting both result and error variants. (ticket #10595)
-        let no_tag = Response::<u32> {
-            jsonrpc: "",
-            id: RequestId::Int(0),
-            value: LspResult::Ok(None),
+    fn test_serialize_unit_response_has_null_result_and_no_error() {
+        let response = Response {
+            jsonrpc: JSON_RPC_VERSION,
+            id: Some(RequestId::Int(0)),
+            value: LspResult::Ok(()),
         };
         assert_eq!(
-            serde_json::to_string(&no_tag).unwrap(),
-            "{\"jsonrpc\":\"\",\"id\":0,\"result\":null}"
-        );
-        let no_tag = Response::<u32> {
-            jsonrpc: "",
-            id: RequestId::Int(0),
-            value: LspResult::Error(None),
-        };
-        assert_eq!(
-            serde_json::to_string(&no_tag).unwrap(),
-            "{\"jsonrpc\":\"\",\"id\":0,\"error\":null}"
+            serde_json::to_value(&response).expect("serialize unit response"),
+            json!({"jsonrpc": "2.0", "id": 0, "result": null}),
         );
     }
 
@@ -3030,7 +3285,7 @@ mod tests {
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
-        let (server, _fake) = FakeLanguageServer::new(
+        let (server, mut fake) = FakeLanguageServer::new(
             LanguageServerId(0),
             LanguageServerBinary {
                 path: "path/to/language-server".into(),
@@ -3091,6 +3346,27 @@ mod tests {
         assert_eq!(semantic_tokens.overlapping_token_support, Some(false));
         assert_eq!(semantic_tokens.server_cancel_support, Some(false));
 
+        let wire = initialize_params_with_extensions(params.clone()).expect("initialize params");
+        for capability in [
+            "/workspace/foldingRange/refreshSupport",
+            "/workspace/fileOperations/willCreate",
+            "/workspace/fileOperations/didDelete",
+            "/textDocument/rangeFormatting/rangesSupport",
+            "/textDocument/typeHierarchy/dynamicRegistration",
+            "/textDocument/typeDefinition/linkSupport",
+            "/textDocument/implementation/linkSupport",
+            "/textDocument/declaration/linkSupport",
+            "/textDocument/references/dynamicRegistration",
+            "/textDocument/linkedEditingRange/dynamicRegistration",
+            "/textDocument/synchronization/willSave",
+            "/textDocument/synchronization/willSaveWaitUntil",
+        ] {
+            assert_eq!(
+                wire.pointer(&format!("/capabilities{capability}")),
+                Some(&Value::Bool(true)),
+                "{capability}"
+            );
+        }
         #[allow(deprecated)]
         let root_uri = params.root_uri.expect("root_uri should be set");
         #[allow(deprecated)]
@@ -3113,12 +3389,53 @@ mod tests {
             name: "my project".to_string(),
         }];
         assert_eq!(workspace_folders, expected_workspace_folders);
+        server.update_capabilities(|capabilities| {
+            capabilities
+                .workspace
+                .get_or_insert_default()
+                .workspace_folders = Some(WorkspaceFoldersServerCapabilities {
+                supported: Some(true),
+                change_notifications: Some(OneOf::Right("folders".into())),
+            });
+        });
+        server.remove_workspace_folder(
+            expected_workspace_folders
+                .first()
+                .expect("folder")
+                .uri
+                .clone(),
+        );
+        let change = fake
+            .receive_notification::<DidChangeWorkspaceFolders>()
+            .await;
+        assert_eq!(change.event.removed, expected_workspace_folders);
+        assert!(change.event.added.is_empty());
+        assert!(server.workspace_folders().is_empty());
     }
 
     struct ShutdownTestOutput {
         bytes: Vec<u8>,
         remaining_flushes: Option<usize>,
         blocked: bool,
+    }
+
+    impl ShutdownTestOutput {
+        fn messages(&self) -> Vec<Value> {
+            let mut frames = std::str::from_utf8(&self.bytes).expect("UTF-8 output");
+            let mut messages = Vec::new();
+            while !frames.is_empty() {
+                let (header, body) = frames.split_once("\r\n\r\n").expect("header delimiter");
+                let length = header
+                    .strip_prefix(CONTENT_LEN_HEADER)
+                    .expect("content length")
+                    .parse::<usize>()
+                    .expect("numeric length");
+                let (payload, rest) = body.split_at_checked(length).expect("complete frame");
+                messages.push(serde_json::from_str(payload).expect("JSON body"));
+                frames = rest;
+            }
+            messages
+        }
     }
 
     struct ShutdownTestWriter(Arc<Mutex<ShutdownTestOutput>>);
