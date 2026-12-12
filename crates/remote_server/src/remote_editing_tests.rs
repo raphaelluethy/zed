@@ -1982,9 +1982,23 @@ async fn test_remote_completion_resolve_edit_ranges(
         lsp::Range::new(lsp::Position::new(0, 12), lsp::Position::new(0, 19));
     let explicit_insert_range =
         lsp::Range::new(lsp::Position::new(0, 12), lsp::Position::new(0, 13));
+    let cursor = lsp::Position::new(0, 13);
+    let empty_range = lsp::Range::new(cursor, cursor);
     let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
     for (resolved_edit, expected_insert_range, expected_replace_range, expected_text) in [
         (None, Some(13..13), 13..19, "value2="),
+        (
+            Some(lsp::CompletionTextEdit::InsertAndReplace(
+                lsp::InsertReplaceEdit {
+                    insert: empty_range,
+                    replace: empty_range,
+                    new_text: String::new(),
+                },
+            )),
+            Some(13..13),
+            13..13,
+            "",
+        ),
         (
             Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
                 range: explicit_replace_range,
