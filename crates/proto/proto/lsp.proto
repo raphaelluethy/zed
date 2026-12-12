@@ -57,6 +57,24 @@ message GetTypeDefinitionResponse {
   repeated LocationLink links = 1;
 }
 
+message GetTypeHierarchy {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  Anchor position = 3;
+  repeated VectorClockEntry version = 4;
+  Direction direction = 5;
+
+  enum Direction {
+    Supertypes = 0;
+    Subtypes = 1;
+  }
+}
+
+message GetTypeHierarchyResponse {
+  bool supported = 1;
+  repeated LocationLink links = 2;
+}
+
 message GetEditPredictionTypeDefinition {
   uint64 project_id = 1;
   uint64 buffer_id = 2;

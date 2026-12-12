@@ -5034,6 +5034,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentHighlights>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
         client.add_entity_request_handler(Self::handle_lsp_command::<GetMonikers>);
+        client.add_entity_request_handler(Self::handle_get_type_hierarchy);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(|lsp_store, envelope, cx| {
             Self::handle_routed_lsp_command::<PerformRename>(lsp_store, envelope, cx, |request| {
@@ -7779,6 +7780,32 @@ impl LspStore {
         direction: TypeHierarchyDirection,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<Vec<LocationLink>>>> {
+        if let Some((upstream_client, project_id)) = self.upstream_client() {
+            use proto::get_type_hierarchy::Direction;
+
+            let buffer = buffer.read(cx);
+            let request = upstream_client.request(proto::GetTypeHierarchy {
+                project_id,
+                buffer_id: buffer.remote_id().into(),
+                position: Some(serialize_anchor(&buffer.anchor_before(position))),
+                version: serialize_version(&buffer.version()),
+                direction: match direction {
+                    TypeHierarchyDirection::Supertypes => Direction::Supertypes as i32,
+                    TypeHierarchyDirection::Subtypes => Direction::Subtypes as i32,
+                },
+            });
+            return cx.spawn(async move |store, cx| {
+                let response = request.await?;
+                if !response.supported {
+                    return Ok(None);
+                }
+                let store = store.upgrade().context("LSP store was released")?;
+                location_links_from_proto(response.links, store, cx.clone())
+                    .await
+                    .map(Some)
+            });
+        }
+
         let Some(local) = self.as_local() else {
             return Task::ready(Ok(None));
         };
@@ -11243,6 +11270,68 @@ impl LspStore {
                 &buffer_handle.read(cx).version(),
                 cx,
             ))
+        })
+    }
+
+    async fn handle_get_type_hierarchy(
+        store: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetTypeHierarchy>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetTypeHierarchyResponse> {
+        use proto::get_type_hierarchy::Direction;
+
+        let peer_id = envelope.original_sender_id().unwrap_or_default();
+        let request = envelope.payload;
+        let direction = match Direction::try_from(request.direction)? {
+            Direction::Supertypes => TypeHierarchyDirection::Supertypes,
+            Direction::Subtypes => TypeHierarchyDirection::Subtypes,
+        };
+        let position = request
+            .position
+            .and_then(deserialize_anchor)
+            .context("invalid type hierarchy position")?;
+        let buffer_id = BufferId::new(request.buffer_id)?;
+        let buffer = store.read_with(&cx, |store, cx| {
+            let buffer = store.buffer_store.read(cx).get_existing(buffer_id)?;
+            anyhow::ensure!(
+                !buffer.read(cx).file().is_some_and(|file| file.is_private()),
+                ErrorCode::UnsharedItem
+            );
+            Ok(buffer)
+        })?;
+        buffer
+            .update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&request.version))
+            })
+            .await?;
+        let position = buffer
+            .read_with(&cx, |buffer, _| {
+                buffer
+                    .can_resolve(&position)
+                    .then(|| position.to_point_utf16(buffer))
+            })
+            .context("unresolved type hierarchy position")?;
+        let Some(mut links) = store
+            .update(&mut cx, |store, cx| {
+                store.type_hierarchy_locations(&buffer, position, direction, cx)
+            })
+            .await?
+        else {
+            return Ok(proto::GetTypeHierarchyResponse::default());
+        };
+        store.update(&mut cx, |store, cx| {
+            links.retain(|link| {
+                !link
+                    .target
+                    .buffer
+                    .read(cx)
+                    .file()
+                    .is_some_and(|file| file.is_private())
+            });
+            Ok(proto::GetTypeHierarchyResponse {
+                supported: true,
+                links: location_links_to_proto(links, store, peer_id, cx),
+            })
         })
     }
 
