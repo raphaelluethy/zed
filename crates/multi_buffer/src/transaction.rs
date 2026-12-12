@@ -389,6 +389,49 @@ impl MultiBuffer {
             .collect::<Vec<_>>()
     }
 
+    pub fn record_buffer_transaction(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        transaction: &mut language::Transaction,
+        merge_into: Option<TransactionId>,
+        cx: &mut Context<Self>,
+    ) -> Option<TransactionId> {
+        let destination = if self.is_singleton() {
+            merge_into
+        } else {
+            // MultiBuffer transaction IDs are independent of the underlying buffer's IDs.
+            self.history.undo_stack.last().and_then(|previous| {
+                if Some(previous.id) != merge_into {
+                    return None;
+                }
+                previous
+                    .buffer_transactions
+                    .get(&buffer.read(cx).remote_id())
+                    .copied()
+            })
+        };
+        // An async edit may arrive after the user has edited or undone the insertion.
+        // Merging into a missing destination would discard the new undo entry.
+        if let Some(destination) = destination
+            && buffer
+                .read(cx)
+                .are_latest_undo_transactions(destination, transaction.id)
+        {
+            buffer.update(cx, |buffer, _| {
+                buffer.merge_transactions(transaction.id, destination);
+                if let Some(merged) = buffer.get_transaction(destination) {
+                    *transaction = merged.clone();
+                }
+            });
+            merge_into
+        } else if self.is_singleton() {
+            Some(transaction.id)
+        } else {
+            self.push_transaction([(buffer, &*transaction)], cx);
+            self.last_transaction_id(cx)
+        }
+    }
+
     pub fn merge_transactions(
         &mut self,
         transaction: TransactionId,

@@ -1567,6 +1567,166 @@ async fn test_remote_lsp_data_dropped_with_buffer(
 }
 
 #[gpui::test]
+async fn test_remote_shared_opt_in_language_server(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".zed": {"settings.json": json!({"languages": {
+                "Java": {"language_servers": ["intellij"]},
+                "Kotlin": {"language_servers": ["intellij", "..."]}
+            }}).to_string()},
+            "Main.java": "",
+            "Main.kt": ""
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        path!("/other"),
+        json!({
+            ".zed": {"settings.json": json!({"languages": {
+                "Java": {"language_servers": ["..."]},
+                "Kotlin": {"language_servers": ["!intellij", "..."]}
+            }}).to_string()},
+            "Other.java": "",
+            "Other.kt": ""
+        }),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let client_languages = project.read_with(cx, |project, _| project.languages().clone());
+    let host_languages = headless.read_with(server_cx, |host, _| host.languages.clone());
+    let name = LanguageServerName::new_static("intellij");
+    let adapter = host_languages
+        .load_available_lsp_adapter(&name)
+        .expect("built-in IntelliJ adapter");
+    client_languages.register_available_lsp_adapter(name.clone(), adapter.adapter.clone());
+    for languages in [&client_languages, &host_languages] {
+        for (language, suffix) in [("Java", "java"), ("Kotlin", "kt")] {
+            languages.register_test_language(LanguageConfig {
+                name: language.into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec![suffix.into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            });
+        }
+    }
+    let mut servers = host_languages.register_fake_lsp_server(
+        name.clone(),
+        lsp::ServerCapabilities {
+            completion_provider: Some(Default::default()),
+            inlay_hint_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        None,
+    );
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open project")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+    let open = |worktree_id: WorktreeId, path: &'static str, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path(path)), cx)
+        })
+    };
+    let (java, _java_handle) = open(worktree_id, "Main.java", cx).await.expect("open Java");
+    let server = servers.next().await.expect("IntelliJ started for Java");
+    cx.run_until_parked();
+    let (kotlin, _kotlin_handle) = open(worktree_id, "Main.kt", cx).await.expect("open Kotlin");
+    let other_worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/other"), true, cx)
+        })
+        .await
+        .expect("open other worktree")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+    let (wildcard, _wildcard_handle) = open(other_worktree_id, "Other.java", cx)
+        .await
+        .expect("open wildcard");
+    let (disabled, _disabled_handle) = open(other_worktree_id, "Other.kt", cx)
+        .await
+        .expect("open disabled");
+    cx.run_until_parked();
+    let server_id = server.server.server_id();
+    project.update(cx, |project, cx| {
+        let lsp_store = project.lsp_store();
+        for buffer in [&java, &kotlin] {
+            assert_eq!(
+                project.language_server_id_for_name(buffer.read(cx), &name, cx),
+                Some(server_id)
+            );
+            assert_eq!(
+                lsp_store
+                    .read(cx)
+                    .relevant_server_ids_for_capability_check(buffer, cx),
+                HashSet::from_iter([server_id])
+            );
+        }
+        for buffer in [&wildcard, &disabled] {
+            assert!(
+                lsp_store
+                    .read(cx)
+                    .relevant_server_ids_for_capability_check(buffer, cx)
+                    .is_empty()
+            );
+        }
+        kotlin.update(cx, |buffer, cx| {
+            assert!(project.any_language_server_supports_inlay_hints(buffer, cx));
+        });
+        assert!(client_languages.lsp_adapters(&"Kotlin".into()).is_empty());
+    });
+    server.set_request_handler::<lsp::request::Completion, _, _>(|params, _| async move {
+        assert!(
+            params
+                .text_document_position
+                .text_document
+                .uri
+                .as_str()
+                .ends_with("Main.kt")
+        );
+        Ok(Some(CompletionResponse::Array(vec![lsp::CompletionItem {
+            label: "shared".into(),
+            ..Default::default()
+        }])))
+    });
+    let responses = project
+        .update(cx, |project, cx| {
+            project.completions(
+                &kotlin,
+                0,
+                CompletionContext {
+                    trigger_kind: CompletionTriggerKind::INVOKED,
+                    trigger_character: None,
+                },
+                cx,
+            )
+        })
+        .await
+        .expect("Kotlin completions");
+    assert_eq!(
+        responses
+            .into_iter()
+            .flat_map(|response| response.completions)
+            .map(|completion| completion.label.text)
+            .collect::<Vec<_>>(),
+        ["shared"]
+    );
+}
+
+#[gpui::test]
 async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(

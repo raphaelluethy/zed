@@ -5145,16 +5145,26 @@ fn should_log_lsp_request_failure(message: &str) -> bool {
     !(message.ends_with("content modified") || message.ends_with("server cancelled the request"))
 }
 
+fn is_missing_license_error(error: &lsp::ResponseError) -> bool {
+    // JetBrains reports a missing license as ServerCancelled. Retrying the
+    // request cannot resolve it and can loop indefinitely for diagnostics.
+    error.code == lsp::ResponseErrorCode::ServerCancelled
+        && error
+            .message
+            .to_ascii_lowercase()
+            .contains("no active license")
+}
+
 fn should_log_lsp_response_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<lsp::ResponseError>()
-        .is_none_or(|response_error| !response_error.is_request_denied())
+        .is_none_or(|error| !error.is_request_denied() || is_missing_license_error(error))
 }
 
 fn lsp_pull_cancelled_with_retrigger(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<lsp::ResponseError>()
-        .is_some_and(|response_error| response_error.should_retrigger())
+        .is_some_and(|error| !is_missing_license_error(error) && error.should_retrigger())
 }
 
 impl LspStore {
@@ -6197,23 +6207,56 @@ impl LspStore {
                 .collect();
         }
 
-        let Some(language) = buffer.read(cx).language().cloned() else {
-            return HashSet::default();
-        };
-        let registered_language_servers = self
-            .languages
-            .lsp_adapters(&language.name())
-            .into_iter()
-            .map(|lsp_adapter| lsp_adapter.name())
-            .collect::<HashSet<_>>();
+        let relevant_language_servers = self.relevant_language_server_names(buffer.read(cx), cx);
         self.language_server_statuses
             .iter()
             .filter_map(|(server_id, server_status)| {
-                registered_language_servers
+                relevant_language_servers
                     .contains(&server_status.name)
                     .then_some(*server_id)
             })
             .collect()
+    }
+
+    pub(super) fn relevant_language_server_names(
+        &self,
+        buffer: &Buffer,
+        cx: &App,
+    ) -> HashSet<LanguageServerName> {
+        let Some(language) = buffer.language().map(|language| language.name()) else {
+            return HashSet::default();
+        };
+        let adapters = self.languages.lsp_adapters(&language);
+        let is_ssh = self
+            .as_remote()
+            .and_then(|remote| remote.upstream_client.as_ref())
+            .is_some_and(|client| !client.is_via_collab());
+        if !is_ssh {
+            return adapters.into_iter().map(|adapter| adapter.name()).collect();
+        }
+
+        // StartLanguageServer only names the first language of a shared server.
+        // Additional languages can opt in by name, but a previous registration
+        // in another worktree must not make an opt-in adapter a wildcard default.
+        let settings = LanguageSettings::for_buffer(buffer, cx);
+        if !settings.enable_language_server {
+            return HashSet::default();
+        }
+        let explicit = settings.customized_language_servers(&[]);
+        let mut names = adapters
+            .into_iter()
+            .filter(|adapter| !adapter.is_opt_in_for(&language) || explicit.contains(&adapter.name))
+            .map(|adapter| adapter.name())
+            .collect::<HashSet<_>>();
+        if !explicit.is_empty() {
+            names.extend(
+                self.languages
+                    .available_lsp_adapter_names()
+                    .into_iter()
+                    .filter(|name| explicit.contains(name)),
+            );
+        }
+        names
     }
 
     fn synced_server_capabilities(&self, server: &LanguageServer) -> SyncedServerCapabilities {
@@ -6369,10 +6412,9 @@ impl LspStore {
         // re-filters may fail open, while consumers of synced metadata must fail closed.
         let language_id = self
             .languages
-            .lsp_adapters(language)
-            .iter()
-            .find(|adapter| &adapter.name() == server_name)
-            .map(|adapter| adapter.language_id(language))?;
+            .lsp_adapter(language, server_name)
+            .or_else(|| self.languages.load_available_lsp_adapter(server_name))?
+            .language_id(language);
         Some(DocumentSelectorContext {
             language_id: Some(language_id),
             scheme: "file",
@@ -8354,8 +8396,11 @@ impl LspStore {
                                 adapters
                                     .iter()
                                     .find(|adapter| adapter.name() == server_name)
-                                    .or_else(|| adapters.first())
                                     .cloned()
+                                    .or_else(|| {
+                                        language_registry.load_available_lsp_adapter(&server_name)
+                                    })
+                                    .or_else(|| adapters.first().cloned())
                             });
                             let upstream_client = upstream_client.clone();
                             let response = this
@@ -19583,8 +19628,28 @@ mod tests {
     }
 
     #[test]
+    fn missing_license_is_logged_without_retriggering_diagnostics() {
+        let error = anyhow::Error::new(lsp::ResponseError::new(
+            lsp::ResponseErrorCode::from(-32802),
+            "No active license for GoLand",
+        ))
+        .context("request via goland failed");
+        assert!(should_log_lsp_response_error(&error));
+        assert!(!lsp_pull_cancelled_with_retrigger(&error));
+    }
+
+    #[test]
     fn should_log_lsp_response_error_suppresses_denied_requests() {
         assert!(!should_log_lsp_response_error(&server_cancellation(None)));
+        assert!(!should_log_lsp_response_error(&anyhow::Error::new(
+            lsp::ResponseError::new(
+                lsp::ResponseErrorCode::ServerCancelled,
+                "Cancelled request for LICENSE",
+            )
+        )));
+        assert!(!should_log_lsp_response_error(&anyhow::Error::new(
+            lsp::ResponseError::new(lsp::ResponseErrorCode::RequestCancelled, "cancelled")
+        )));
         assert!(!should_log_lsp_response_error(&anyhow::Error::new(
             lsp::ResponseError::new(
                 lsp::ResponseErrorCode::ContentModified,

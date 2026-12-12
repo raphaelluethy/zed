@@ -25542,6 +25542,32 @@ async fn test_completion_can_run_commands(cx: &mut TestAppContext) {
     );
 }
 
+async fn apply_completion_workspace_edit(
+    server: std::sync::Weak<lsp::LanguageServer>,
+    uri: lsp::Uri,
+    position: lsp::Position,
+    text: &str,
+) -> anyhow::Result<()> {
+    let edit = lsp::TextEdit::new(lsp::Range::new(position, position), text.to_owned());
+    let response = server
+        .upgrade()
+        .context("completion server dropped")?
+        .request::<lsp::request::ApplyWorkspaceEdit>(
+            lsp::ApplyWorkspaceEditParams {
+                label: None,
+                edit: lsp::WorkspaceEdit {
+                    changes: Some([(uri, vec![edit])].into_iter().collect()),
+                    ..Default::default()
+                },
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()?;
+    assert!(response.applied, "{:?}", response.failure_reason);
+    Ok(())
+}
+
 #[gpui::test]
 async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppContext) {
     const COMMAND: &str = "jetbrains.go.completion.apply";
@@ -25588,12 +25614,19 @@ async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppCont
             ..Default::default()
         })))
     });
-    let mut commands =
-        cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>(|_, params, _| async move {
-            assert_eq!(params.command, COMMAND);
-            assert_eq!(params.arguments, vec![json!(1)]);
-            Ok(None)
-        });
+    let mut commands = cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let server = Arc::downgrade(&cx.lsp.server);
+        move |uri, params, _| {
+            let server = server.clone();
+            async move {
+                assert_eq!(params.command, COMMAND);
+                assert_eq!(params.arguments, vec![json!(1)]);
+                apply_completion_workspace_edit(server, uri, lsp::Position::new(2, 22), "math.")
+                    .await?;
+                Ok(None)
+            }
+        }
+    });
 
     let initial_state = indoc! {"
         package main
@@ -25628,7 +25661,12 @@ async fn test_command_only_completion_requires_confirmation(cx: &mut TestAppCont
     .await
     .expect("completion command should succeed");
     cx.run_until_parked();
+    let completed_state = initial_state.replace("println(a", "println(math.a");
+    cx.assert_editor_state(&completed_state);
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
     cx.assert_editor_state(initial_state);
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(&completed_state);
     commands
         .try_recv()
         .expect("expected the completion command");
@@ -25685,12 +25723,16 @@ async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &m
     });
     let mut commands = cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
         let editor = cx.editor.downgrade();
-        move |_, params, cx| {
+        let server = Arc::downgrade(&cx.lsp.server);
+        move |uri, params, cx| {
+            let server = server.clone();
             let text = editor.read_with(&cx, |editor, cx| editor.text(cx));
             async move {
                 assert_eq!(params.command, COMMAND);
                 assert_eq!(params.arguments, vec![json!(42)]);
                 assert_eq!(text?, "use math::add;\nfn main() { add() }");
+                apply_completion_workspace_edit(server, uri, lsp::Position::new(1, 0), "pub ")
+                    .await?;
                 Ok(None)
             }
         }
@@ -25698,6 +25740,7 @@ async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &m
 
     cx.set_state("fn main() { ˇ }");
     cx.update_editor(|editor, window, cx| {
+        editor.finalize_last_transaction(cx);
         editor.disable_word_completions();
         editor.show_completions(&ShowCompletions, window, cx);
     });
@@ -25717,7 +25760,12 @@ async fn test_completion_command_from_resolve_runs_after_additional_edits(cx: &m
         .expect("resolver should be waiting");
     confirmation.await.expect("completion should succeed");
     cx.run_until_parked();
-    cx.assert_editor_state("use math::add;\nfn main() { add()ˇ }");
+    let completed_state = "use math::add;\npub fn main() { add()ˇ }";
+    cx.assert_editor_state(completed_state);
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    cx.assert_editor_state("fn main() { ˇ }");
+    cx.update_editor(|editor, window, cx| editor.redo(&Redo, window, cx));
+    cx.assert_editor_state(completed_state);
     commands.try_recv().expect("expected the resolved command");
     assert!(commands.try_recv().is_err(), "command ran more than once");
 }
