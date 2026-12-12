@@ -3015,7 +3015,8 @@ mod tests {
                 }
             }))?;
             let Some(SemanticTokensServerCapabilities::SemanticTokensOptions(options)) =
-                reply.capabilities.capabilities.semantic_tokens_provider
+                serde_json::from_value::<ServerCapabilities>(reply.capabilities)?
+                    .semantic_tokens_provider
             else {
                 anyhow::bail!("missing semantic tokens options");
             };
