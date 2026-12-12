@@ -11961,6 +11961,89 @@ async fn test_clipboard_line_numbers_from_multibuffer(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_copy_symbol_id(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            moniker_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn aˇ() {}\n/*😀*/ fn fˇoo() {}");
+    cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|uri, params, _| async move {
+        let position = params.text_document_position_params;
+        assert_eq!(position.text_document.uri, uri);
+        assert_eq!(position.position, lsp::Position::new(1, 11));
+        let moniker = |scheme: &str, identifier: &str| lsp::Moniker {
+            scheme: scheme.into(),
+            identifier: identifier.into(),
+            unique: lsp::UniquenessLevel::Project,
+            kind: None,
+        };
+        Ok(Some(vec![
+            moniker("rust", "crate::foo"),
+            moniker("", "crate::foo"),
+            moniker("other", "crate::foo"),
+            moniker("rust", ""),
+            moniker("rust", "crate::foo"),
+        ]))
+    });
+    cx.dispatch_action(CopySymbolId);
+    let expected = Some("rust:crate::foo\nother:crate::foo".to_string());
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        expected
+    );
+
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, _| async { Ok(None) });
+    cx.dispatch_action(CopySymbolId);
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        expected
+    );
+}
+
+#[gpui::test]
+async fn test_copy_symbol_id_ignores_stale_reply(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            moniker_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("fn fˇoo() {}");
+    cx.write_to_clipboard(ClipboardItem::new_string("keep".into()));
+    let mut requests =
+        cx.set_request_handler::<lsp::request::MonikerRequest, _, _>(|_, _, cx| async move {
+            cx.background_executor()
+                .timer(Duration::from_millis(10))
+                .await;
+            Ok(Some(vec![lsp::Moniker {
+                scheme: "rust".into(),
+                identifier: "crate::foo".into(),
+                unique: lsp::UniquenessLevel::Project,
+                kind: None,
+            }]))
+        });
+    cx.dispatch_action(CopySymbolId);
+    cx.set_selections_state("fn fooˇ() {}");
+    cx.executor().advance_clock(Duration::from_millis(10));
+    cx.run_until_parked();
+    assert_eq!(requests.next().now_or_never(), Some(Some(())));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|item| item.text()),
+        Some("keep".into()),
+    );
+}
+
+#[gpui::test]
 async fn test_copy_file_location_from_multibuffer(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 

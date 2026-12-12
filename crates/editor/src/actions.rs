@@ -507,6 +507,8 @@ actions!(
         CopyFileNameWithoutExtension,
         /// Copies a permalink to the current line or selection.
         CopyPermalinkToLine,
+        /// Copies each symbol ID (scheme:identifier) at the newest cursor on its own line.
+        CopySymbolId,
         /// Cuts selected text to the clipboard.
         Cut,
         /// Deletes the character after the cursor.

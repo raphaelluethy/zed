@@ -624,6 +624,7 @@ impl LocalLspStore {
                 .diagnostics
                 .lsp_pull_diagnostics
                 .enabled;
+            let is_remote_project = self.environment.read(cx).is_remote_project();
             let settings_location = SettingsLocation {
                 worktree_id,
                 path: RelPath::empty(),
@@ -666,6 +667,13 @@ impl LocalLspStore {
                             augments_syntax_tokens,
                             cx,
                         );
+                        if !is_remote_project
+                            && let Some(document) = &mut params.capabilities.text_document
+                        {
+                            document.moniker = Some(lsp::MonikerClientCapabilities {
+                                dynamic_registration: Some(false),
+                            });
+                        }
                         params.initialization_options = initialization_options;
                         adapter.adapter.prepare_initialize_params(params, cx)
                     })?;
@@ -8234,6 +8242,56 @@ impl LspStore {
             );
             cx.background_spawn(async move { Ok(Some(task.await?)) })
         }
+    }
+
+    pub(super) fn monikers(
+        &self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<lsp::Moniker>>> {
+        use lsp::request::{MonikerRequest, Request as _};
+
+        let Some((server, path)) = buffer.update(cx, |buffer, cx| {
+            let local = self.as_local()?;
+            let file = File::from_dyn(buffer.file())?.as_local()?;
+            for (adapter, server) in local.language_servers_for_buffer(buffer, cx) {
+                let mut capabilities = text_document_capabilities_for_buffer(
+                    local,
+                    MonikerRequest::METHOD,
+                    buffer,
+                    adapter,
+                    server,
+                    cx,
+                );
+                if capabilities.any(|capabilities| {
+                    matches!(
+                        capabilities.server_capabilities.moniker_provider,
+                        Some(OneOf::Left(true) | OneOf::Right(_))
+                    )
+                }) {
+                    return Some((server.clone(), file.abs_path(cx)));
+                }
+            }
+            None
+        }) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        cx.spawn(async move |_, _| {
+            let parameters = lsp::MonikerParams {
+                text_document_position_params: make_lsp_text_document_position(&path, position)?,
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            };
+            Ok(server
+                .request::<MonikerRequest>(parameters, timeout)
+                .await
+                .into_response()?
+                .unwrap_or_default())
+        })
     }
 
     pub fn code_actions(
