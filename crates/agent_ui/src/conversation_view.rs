@@ -10367,6 +10367,53 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_streamed_a2ui_updates_on_reveal_and_flush(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let chunk = |text: &str| {
+            acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(text.into()))
+        };
+        let surface = json!({"version": "1.0", "createSurface": {
+            "surfaceId": "status",
+            "components": [{"id": "root", "component": "Text", "text": {"@path": "/status"}}],
+            "dataModel": {"status": "Starting"}
+        }});
+        connection.set_next_prompt_updates(vec![chunk(&format!("```a2ui\n{surface}\n```"))]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection.clone(), "Show status", cx).await;
+        assert!(cx.debug_bounds("a2ui-status-1-0-0").is_some());
+
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
+        for (status, selector, wait_for_reveal) in [
+            ("Running", "a2ui-status-3-0-0", true),
+            ("Done", "a2ui-status-5-0-0", false),
+        ] {
+            let prompt = thread.update(cx, |thread, cx| thread.send_raw("Update status", cx));
+            cx.run_until_parked();
+            let update = json!({"version": "1.0", "updateDataModel": {
+                "surfaceId": "status", "path": "/status", "value": status
+            }});
+            for text in ["```a", &format!("2ui\n{update}\n```")] {
+                cx.update(|_, cx| connection.send_update(session_id.clone(), chunk(text), cx));
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(selector).is_none());
+            }
+
+            if wait_for_reveal {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(selector).is_some());
+            }
+            connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
+            prompt.await.expect("status update should finish");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(selector).is_some());
+        }
+    }
+
+    #[gpui::test]
     async fn test_selection_query_after_streaming_hides_clicked_syntax(cx: &mut TestAppContext) {
         use gpui::Focusable as _;
 
