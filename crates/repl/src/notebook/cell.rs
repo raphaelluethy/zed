@@ -7,7 +7,7 @@ use gpui::{
     App, Entity, EventEmitter, Focusable, Hsla, InteractiveElement, RetainAllImageCache,
     StatefulInteractiveElement, Task, prelude::*,
 };
-use jupyter_protocol::{JupyterMessage, JupyterMessageContent};
+use jupyter_protocol::{JupyterMessage, JupyterMessageContent, ReplyStatus};
 use language::{Buffer, Language, LanguageRegistry};
 use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use nbformat::v4::{CellId, CellMetadata, CellType};
@@ -144,6 +144,21 @@ fn convert_outputs(
 }
 
 impl Cell {
+    pub(super) fn metadata<'a>(&'a self, cx: &'a App) -> &'a CellMetadata {
+        match self {
+            Cell::Code(cell) => cell.read(cx).metadata(),
+            Cell::Markdown(cell) => cell.read(cx).metadata(),
+            Cell::Raw(cell) => cell.read(cx).metadata(),
+        }
+    }
+
+    pub(super) fn execution_summary(&self, cx: &App) -> Option<ExecutionSummary> {
+        match self {
+            Cell::Code(cell) => cell.read(cx).execution_summary,
+            _ => None,
+        }
+    }
+
     pub fn id(&self, cx: &App) -> CellId {
         match self {
             Cell::Code(code_cell) => code_cell.read(cx).id().clone(),
@@ -682,10 +697,20 @@ impl Render for MarkdownCell {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ExecutionSummary {
+    pub execution_order: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+}
+
 pub struct CodeCell {
     id: CellId,
     metadata: CellMetadata,
     execution_count: Option<i32>,
+    execution_summary: Option<ExecutionSummary>,
+    execution_request: Option<String>,
     source: String,
     editor: Entity<editor::Editor>,
     outputs: Vec<Output>,
@@ -770,6 +795,13 @@ impl CodeCell {
             id,
             metadata,
             execution_count,
+            execution_summary: execution_count
+                .filter(|count| *count > 0)
+                .map(|execution_order| ExecutionSummary {
+                    execution_order,
+                    success: None,
+                }),
+            execution_request: None,
             source,
             editor,
             outputs,
@@ -917,12 +949,12 @@ impl CodeCell {
                     .push(Output::new(&execute_result.data, None, window, cx));
             }
             JupyterMessageContent::ExecuteInput(input) => {
-                self.execution_count = serde_json::to_value(&input.execution_count)
-                    .ok()
-                    .and_then(|v| v.as_i64())
-                    .map(|v| v as i32);
+                self.execution_count = i32::try_from(input.execution_count.value()).ok();
             }
-            JupyterMessageContent::ExecuteReply(_) => {
+            JupyterMessageContent::ExecuteReply(reply) => {
+                if reply.execution_count.value() > 0 {
+                    self.execution_count = i32::try_from(reply.execution_count.value()).ok();
+                }
                 self.finish_execution();
             }
             JupyterMessageContent::ErrorOutput(error) => {
@@ -936,6 +968,44 @@ impl CodeCell {
             _ => {}
         }
         cx.notify();
+    }
+
+    pub(super) fn update_execution_summary(
+        &mut self,
+        request_id: &str,
+        content: &JupyterMessageContent,
+        last_execution_order: &mut i32,
+    ) -> bool {
+        let success = match content {
+            JupyterMessageContent::ExecuteInput(_) => None,
+            JupyterMessageContent::ExecuteReply(reply) => {
+                if reply.execution_count.value() == 0
+                    && self.execution_request.as_deref() != Some(request_id)
+                {
+                    return false;
+                }
+                Some(reply.status == ReplyStatus::Ok)
+            }
+            _ => return false,
+        };
+        let previous_summary = self.execution_summary;
+        if self.execution_request.as_deref() == Some(request_id) {
+            if let Some(summary) = &mut self.execution_summary {
+                summary.success = success.or(summary.success);
+            }
+        } else if let Some(count) = self.execution_count() {
+            self.execution_request = Some(request_id.to_owned());
+            // Jupyter restarts its counter with the kernel, but LSP orders executions
+            // across the lifetime of the notebook.
+            self.execution_summary = last_execution_order.checked_add(1).map(|next| {
+                *last_execution_order = next.max(count);
+                ExecutionSummary {
+                    execution_order: *last_execution_order,
+                    success,
+                }
+            });
+        }
+        previous_summary != self.execution_summary
     }
 
     pub fn gutter_output(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

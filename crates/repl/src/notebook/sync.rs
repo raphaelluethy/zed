@@ -1,13 +1,10 @@
 use std::sync::{Arc, Weak};
 
 use collections::{HashMap, HashSet};
-use globset::GlobBuilder;
-use lsp::{GlobPattern, LanguageServer, LanguageServerId, OneOf, TextDocumentItem, Uri};
-use serde::Deserialize;
+use lsp::{LanguageServer, LanguageServerId, TextDocumentItem, Uri};
+use project::lsp_store::notebook::JUPYTER_NOTEBOOK_TYPE;
 use serde_json::{Value, json};
 use util::ResultExt;
-
-const NOTEBOOK_TYPE: &str = "jupyter-notebook";
 
 pub(super) enum DidOpen {}
 impl lsp::notification::Notification for DidOpen {
@@ -33,123 +30,78 @@ impl lsp::notification::Notification for DidClose {
     const METHOD: &'static str = "notebookDocument/didClose";
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct SyncOptions {
-    notebook_selector: Vec<Selector>,
-    #[serde(default)]
-    save: bool,
-}
-
-#[derive(Deserialize)]
-struct Selector {
-    notebook: Option<OneOf<String, NotebookFilter>>,
-    cells: Option<Vec<CellFilter>>,
-}
-
-#[derive(Deserialize)]
-struct CellFilter {
-    language: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct NotebookFilter {
-    notebook_type: Option<String>,
-    scheme: Option<String>,
-    pattern: Option<GlobPattern>,
-}
-
-fn pattern_matches(pattern: &GlobPattern, uri: &Uri) -> bool {
-    let Ok(path) = uri.to_file_path() else {
-        return false;
-    };
-    let (pattern, path) = match pattern {
-        GlobPattern::String(pattern) => (pattern, path),
-        GlobPattern::Relative(relative) => {
-            let base = match &relative.base_uri {
-                OneOf::Left(folder) => &folder.uri,
-                OneOf::Right(uri) => uri,
-            };
-            let Ok(base) = base.to_file_path() else {
-                return false;
-            };
-            let Ok(path) = path.strip_prefix(base) else {
-                return false;
-            };
-            (&relative.pattern, path.to_owned())
-        }
-    };
-    GlobBuilder::new(pattern)
-        .literal_separator(true)
-        .build()
-        .is_ok_and(|glob| glob.compile_matcher().is_match(path))
-}
-
-impl Selector {
-    fn matches_notebook(&self, uri: &Uri) -> bool {
-        let matches_type = |name: &str| name == "*" || name == NOTEBOOK_TYPE;
-        match &self.notebook {
-            None => self.cells.is_some(),
-            Some(OneOf::Left(name)) => matches_type(name),
-            Some(OneOf::Right(filter)) => {
-                (filter.notebook_type.is_some()
-                    || filter.scheme.is_some()
-                    || filter.pattern.is_some())
-                    && filter.notebook_type.as_deref().is_none_or(matches_type)
-                    && filter
-                        .scheme
-                        .as_deref()
-                        .is_none_or(|scheme| scheme == "*" || scheme == uri.scheme())
-                    && filter
-                        .pattern
-                        .as_ref()
-                        .is_none_or(|pattern| pattern_matches(pattern, uri))
-            }
-        }
-    }
-}
-
-impl SyncOptions {
-    pub(super) fn select(&self, uri: &Uri) -> impl Fn(&str) -> bool + '_ {
-        let selectors = self
-            .notebook_selector
-            .iter()
-            .filter(|selector| selector.matches_notebook(uri))
-            .collect::<Vec<_>>();
-        move |language| {
-            selectors.iter().any(|selector| {
-                selector.cells.as_ref().is_none_or(|cells| {
-                    cells
-                        .iter()
-                        .any(|cell| cell.language == "*" || cell.language == language)
-                })
-            })
-        }
-    }
-}
-
 pub(super) struct CellDocument {
     pub code: bool,
+    pub metadata: Value,
+    pub execution_summary: Option<super::cell::ExecutionSummary>,
     pub document: TextDocumentItem,
 }
 
 impl CellDocument {
     fn description(&self) -> Value {
-        json!({"kind": if self.code { 2 } else { 1 }, "document": self.document.uri})
+        let mut description =
+            json!({"kind": if self.code { 2 } else { 1 }, "document": self.document.uri});
+        if self
+            .metadata
+            .as_object()
+            .is_some_and(|metadata| !metadata.is_empty())
+        {
+            description["metadata"] = self.metadata.clone();
+        }
+        if let Some(summary) = self.execution_summary {
+            description["executionSummary"] = json!(summary);
+        }
+        description
     }
 
     fn identifier(&self) -> Value {
         json!({"uri": self.document.uri})
     }
 
-    fn change(&mut self, version: i32) -> Value {
+    fn change(&mut self, version: i32, previous: &str) -> Value {
         self.document.version = version;
         json!({
             "document": {"uri": self.document.uri, "version": version},
-            "changes": [{"text": self.document.text}]
+            "changes": [text_change(previous, &self.document.text)]
         })
     }
+}
+
+fn text_change(previous: &str, text: &str) -> Value {
+    fn position(text: &str) -> lsp::Position {
+        let mut position = lsp::Position::default();
+        for character in text.chars() {
+            if character == '\n' {
+                position.line += 1;
+                position.character = 0;
+            } else {
+                position.character += character.len_utf16() as u32;
+            }
+        }
+        position
+    }
+
+    let prefix = previous
+        .chars()
+        .zip(text.chars())
+        .take_while(|(old, new)| old == new)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    let (unchanged, removed) = previous.split_at(prefix);
+    let (_, inserted) = text.split_at(prefix);
+    let suffix = removed
+        .chars()
+        .rev()
+        .zip(inserted.chars().rev())
+        .take_while(|(old, new)| old == new)
+        .map(|(character, _)| character.len_utf8())
+        .sum::<usize>();
+    let (before_end, _) = previous.split_at(previous.len() - suffix);
+    let (replacement, _) = inserted.split_at(inserted.len() - suffix);
+    json!({
+        "range": {"start": position(unchanged), "end": position(before_end)},
+        "text": replacement
+    })
 }
 
 struct Session {
@@ -157,14 +109,16 @@ struct Session {
     uri: Uri,
     version: i32,
     save: bool,
+    metadata: Value,
     cells: Vec<CellDocument>,
 }
 
 impl Session {
-    fn changes(&self, cells: &mut [CellDocument]) -> Option<Value> {
+    fn cell_changes(&self, cells: &mut [CellDocument]) -> Option<Value> {
         let version = self.version + 1;
         let mut changes = json!({});
         let mut text_changes = Vec::new();
+        let mut data_changes = Vec::new();
         let mut opened = Vec::new();
         let mut old_cells = self
             .cells
@@ -182,8 +136,12 @@ impl Session {
         }
         for cell in cells.iter_mut() {
             if let Some(old) = old_cells.remove(&cell.document.uri) {
+                if old.metadata != cell.metadata || old.execution_summary != cell.execution_summary
+                {
+                    data_changes.push(cell.description());
+                }
                 if old.document.text != cell.document.text {
-                    text_changes.push(cell.change(version));
+                    text_changes.push(cell.change(version, &old.document.text));
                 } else {
                     cell.document.version = old.document.version;
                 }
@@ -203,6 +161,8 @@ impl Session {
                 "didOpen": opened,
                 "didClose": old_cells.values().map(|cell| cell.identifier()).collect::<Vec<_>>()
             });
+        } else if !data_changes.is_empty() {
+            changes["data"] = Value::Array(data_changes);
         }
         if !text_changes.is_empty() {
             changes["textContent"] = Value::Array(text_changes);
@@ -210,15 +170,20 @@ impl Session {
         Some(changes)
     }
 
-    fn send_change(&mut self, server: &LanguageServer, cells: Value) -> bool {
-        self.version += 1;
-        server
+    fn send_change(&mut self, server: &LanguageServer, change: Value) -> bool {
+        let version = self.version + 1;
+        if server
             .notify::<DidChange>(json!({
-                "notebookDocument": {"uri": self.uri, "version": self.version},
-                "change": {"cells": cells}
+                "notebookDocument": {"uri": self.uri, "version": version},
+                "change": change
             }))
             .log_err()
-            .is_some()
+            .is_none()
+        {
+            return false;
+        }
+        self.version = version;
+        true
     }
 }
 
@@ -243,15 +208,25 @@ impl NotebookSync {
         &mut self,
         server: &Arc<LanguageServer>,
         uri: &Uri,
-        options: &SyncOptions,
+        save: bool,
+        metadata: Value,
         mut cells: Vec<CellDocument>,
     ) {
         let id = server.server_id();
         if let Some(session) = self.sessions.get_mut(&id)
             && session.uri == *uri
-            && let Some(changes) = session.changes(&mut cells)
+            && let Some(cell_changes) = session.cell_changes(&mut cells)
         {
-            if changes != json!({}) && session.send_change(server, changes) {
+            session.save = save;
+            let mut change = json!({});
+            if cell_changes != json!({}) {
+                change["cells"] = cell_changes;
+            }
+            if session.metadata != metadata {
+                change["metadata"] = metadata.clone();
+            }
+            if change != json!({}) && session.send_change(server, change) {
+                session.metadata = metadata;
                 session.cells = cells;
             }
             return;
@@ -260,7 +235,8 @@ impl NotebookSync {
         if server
             .notify::<DidOpen>(json!({
                 "notebookDocument": {
-                    "uri": uri, "notebookType": NOTEBOOK_TYPE, "version": 0,
+                    "uri": uri, "notebookType": JUPYTER_NOTEBOOK_TYPE, "version": 0,
+                    "metadata": metadata,
                     "cells": cells.iter().map(CellDocument::description).collect::<Vec<_>>()
                 },
                 "cellTextDocuments": cells.iter().map(|cell| &cell.document).collect::<Vec<_>>()
@@ -274,7 +250,8 @@ impl NotebookSync {
                     server: Arc::downgrade(server),
                     uri: uri.clone(),
                     version: 0,
-                    save: options.save,
+                    save,
+                    metadata,
                     cells,
                 },
             );
@@ -298,9 +275,9 @@ impl NotebookSync {
                     .find(|cell| cell.document.uri.fragment() == Some(cell_id))
                 && cell.document.text != text
             {
-                cell.document.text = text.to_owned();
-                let content = cell.change(session.version + 1);
-                session.send_change(&server, json!({"textContent": [content]}));
+                let previous = std::mem::replace(&mut cell.document.text, text.to_owned());
+                let content = cell.change(session.version + 1, &previous);
+                session.send_change(&server, json!({"cells": {"textContent": [content]}}));
             }
         }
     }
@@ -323,27 +300,80 @@ mod tests {
     use super::*;
 
     #[test]
-    fn changing_cell_order_preserves_versions_and_only_opens_new_documents() -> anyhow::Result<()> {
-        fn cell(id: &str, text: &str) -> anyhow::Result<CellDocument> {
-            Ok(CellDocument {
-                code: true,
-                document: TextDocumentItem::new(
-                    format!("zed-notebook-cell:///demo/test.ipynb#{id}").parse()?,
-                    "python".to_owned(),
-                    0,
-                    text.to_owned(),
-                ),
+    fn incremental_changes_use_utf16_and_preserve_unchanged_text() {
+        assert_eq!(
+            text_change("a\n😀x\ny!", "a\n😀é!"),
+            json!({
+                "range": {
+                    "start": {"line": 1, "character": 2},
+                    "end": {"line": 2, "character": 1}
+                },
+                "text": "é"
             })
-        }
+        );
+        assert_eq!(
+            text_change("aaa", "aaaa"),
+            json!({
+                "range": {
+                    "start": {"line": 0, "character": 3},
+                    "end": {"line": 0, "character": 3}
+                },
+                "text": "a"
+            })
+        );
+    }
+
+    fn cell(id: &str, text: &str) -> anyhow::Result<CellDocument> {
+        Ok(CellDocument {
+            code: true,
+            metadata: json!({}),
+            execution_summary: None,
+            document: TextDocumentItem::new(
+                format!("zed-notebook-cell:///demo/test.ipynb#{id}").parse()?,
+                "python".to_owned(),
+                0,
+                text.to_owned(),
+            ),
+        })
+    }
+
+    #[test]
+    fn metadata_changes_preserve_the_cell_text_version() -> anyhow::Result<()> {
+        let mut original = cell("a", "x")?;
+        original.document.version = 2;
         let session = Session {
             server: Weak::new(),
             uri: "file:///demo/test.ipynb".parse()?,
             save: false,
+            metadata: json!({}),
+            version: 4,
+            cells: vec![original],
+        };
+        let mut updated = cell("a", "x")?;
+        updated.metadata = json!({"tags": ["demo"]});
+        let changes = session.cell_changes(std::slice::from_mut(&mut updated));
+        assert_eq!(
+            changes,
+            Some(json!({"data": [{
+                "kind": 2, "document": updated.document.uri, "metadata": {"tags": ["demo"]}
+            }]}))
+        );
+        assert_eq!(updated.document.version, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn changing_cell_order_preserves_versions_and_only_opens_new_documents() -> anyhow::Result<()> {
+        let session = Session {
+            server: Weak::new(),
+            uri: "file:///demo/test.ipynb".parse()?,
+            save: false,
+            metadata: json!({}),
             version: 4,
             cells: vec![cell("a", "x")?, cell("b", "y")?, cell("c", "z")?],
         };
         let mut cells = [cell("c", "z")?, cell("a", "new")?, cell("d", "")?];
-        let change = session.changes(&mut cells).expect("same language");
+        let change = session.cell_changes(&mut cells).expect("same language");
         let [first, second, third] = cells;
         assert_eq!(first.document.version, 0);
         assert_eq!(second.document.version, 5);
@@ -357,30 +387,11 @@ mod tests {
             change["textContent"],
             json!([{
                 "document": {"uri": second.document.uri, "version": 5},
-                "changes": [{"text": "new"}]
+                "changes": [{"range": {
+                    "start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}
+                }, "text": "new"}]
             }])
         );
-        Ok(())
-    }
-
-    #[test]
-    fn selects_only_matching_notebooks_and_languages() -> anyhow::Result<()> {
-        let options: SyncOptions = serde_json::from_value(json!({
-            "notebookSelector": [
-                {"notebook": "other"},
-                {"notebook": {"scheme": "untitled"}},
-                {"notebook": {"notebookType": "jupyter-notebook", "scheme": "file", "pattern": "**/demo/*.ipynb"},
-                 "cells": [{"language": "python"}]},
-                {"cells": [{"language": "markdown"}]}
-            ]
-        }))?;
-        let demo = "file:///demo/test.ipynb".parse()?;
-        let other = "file:///other/test.ipynb".parse()?;
-        assert!(options.select(&demo)("python"));
-        assert!(!options.select(&demo)("ruby"));
-        assert!(!options.select(&other)("python"));
-        assert!(options.select(&other)("markdown"));
-        assert!(!options.save);
         Ok(())
     }
 }

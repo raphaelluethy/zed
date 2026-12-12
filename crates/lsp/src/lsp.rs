@@ -1395,13 +1395,13 @@ impl LanguageServer {
         use request::Request as _;
 
         let handlers = self.notification_handlers.lock();
+        let dynamic = handlers.contains_key(RegisterCapability::METHOD)
+            && handlers.contains_key(UnregisterCapability::METHOD);
         if handlers.contains_key(TextDocumentContentRefresh::METHOD)
             && let Some(workspace) = params
                 .pointer_mut("/capabilities/workspace")
                 .and_then(Value::as_object_mut)
         {
-            let dynamic = handlers.contains_key(RegisterCapability::METHOD)
-                && handlers.contains_key(UnregisterCapability::METHOD);
             workspace.insert(
                 "textDocumentContent".into(),
                 json!({"dynamicRegistration": dynamic}),
@@ -1409,7 +1409,7 @@ impl LanguageServer {
         }
         if self.notebook_sync_enabled {
             params["capabilities"]["notebookDocument"] = json!({
-                "synchronization": {"dynamicRegistration": false, "executionSummarySupport": false}
+                "synchronization": {"dynamicRegistration": dynamic, "executionSummarySupport": true}
             });
         }
     }
@@ -1788,6 +1788,10 @@ impl LanguageServer {
 
     pub fn enable_notebook_sync(&mut self) {
         self.notebook_sync_enabled = true;
+    }
+
+    pub fn notebook_sync_enabled(&self) -> bool {
+        self.notebook_sync_enabled
     }
 
     pub fn notebook_document_sync(&self) -> Option<&Value> {

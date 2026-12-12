@@ -17,6 +17,7 @@ use lsp::{
 use crate::lsp_store::{
     CompiledDocumentSelector, FileOperationFilters, LanguageServerState, LspStore,
     completion_trigger_characters_for_buffer, lsp_workspace_diagnostics_refresh,
+    notebook::{self, NotebookRegistrations, NotebookSyncChanged},
 };
 
 #[derive(Debug)]
@@ -64,6 +65,7 @@ pub(super) type TextDocumentRegistrations =
 
 #[derive(Default, Debug)]
 pub(super) struct DynamicRegistrations {
+    pub(super) notebooks: NotebookRegistrations,
     pub(super) did_change_watched_files: HashSet<String>,
     pub(super) text_documents: TextDocumentRegistrations,
     pub(super) text_document_content: HashMap<String, lsp::TextDocumentContentOptions>,
@@ -568,6 +570,24 @@ impl LspStore {
             .with_context(|| format!("no server {server_id} found"))?;
         let mut register_capability = |reg: lsp::Registration| -> Result<()> {
             match reg.method.as_str() {
+                notebook::SYNC_METHOD => {
+                    anyhow::ensure!(
+                        server.notebook_sync_enabled(),
+                        "notebook synchronization is disabled"
+                    );
+                    self.as_local_mut()
+                        .context("expected a local LSP store")?
+                        .language_server_dynamic_registrations
+                        .entry(server_id)
+                        .or_default()
+                        .notebooks
+                        .register(
+                            Some(reg.id),
+                            reg.register_options
+                                .context("missing notebook synchronization options")?,
+                        )?;
+                    cx.emit(NotebookSyncChanged);
+                }
                 "workspace/textDocumentContent" => {
                     let options = serde_json::from_value(
                         reg.register_options
@@ -1305,6 +1325,16 @@ impl LspStore {
         let mut refresh_documents = false;
         for unreg in params.unregisterations.iter() {
             match unreg.method.as_str() {
+                notebook::SYNC_METHOD => {
+                    if let Some(registrations) = self.as_local_mut().and_then(|local| {
+                        local
+                            .language_server_dynamic_registrations
+                            .get_mut(&server_id)
+                    }) && registrations.notebooks.unregister(&unreg.id)
+                    {
+                        cx.emit(NotebookSyncChanged);
+                    }
+                }
                 "workspace/textDocumentContent" => {
                     if let Some(registrations) = self.as_local_mut().and_then(|local| {
                         local
