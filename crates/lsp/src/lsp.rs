@@ -1158,7 +1158,7 @@ impl LanguageServer {
                         dynamic_registration: Some(true),
                     }),
                     selection_range: Some(SelectionRangeClientCapabilities {
-                        dynamic_registration: Some(false),
+                        dynamic_registration: Some(true),
                     }),
                     document_highlight: Some(DocumentHighlightClientCapabilities {
                         dynamic_registration: Some(true),
@@ -1312,7 +1312,7 @@ impl LanguageServer {
                         dynamic_registration: Some(true),
                     }),
                     moniker: Some(MonikerClientCapabilities {
-                        dynamic_registration: Some(false),
+                        dynamic_registration: Some(true),
                     }),
                     type_hierarchy: Some(TypeHierarchyClientCapabilities {
                         dynamic_registration: Some(true),
@@ -2138,18 +2138,16 @@ impl LanguageServer {
         language_id: String,
         version: i32,
         initial_text: String,
-    ) {
+    ) -> Result<()> {
         self.notify::<notification::DidOpenTextDocument>(DidOpenTextDocumentParams {
             text_document: TextDocumentItem::new(uri, language_id, version, initial_text),
         })
-        .ok();
     }
 
-    pub fn unregister_buffer(&self, uri: Uri) {
+    pub fn unregister_buffer(&self, uri: Uri) -> Result<()> {
         self.notify::<notification::DidCloseTextDocument>(DidCloseTextDocumentParams {
             text_document: TextDocumentIdentifier::new(uri),
         })
-        .ok();
     }
 }
 
@@ -3353,6 +3351,9 @@ mod tests {
             "/textDocument/declaration/linkSupport",
             "/textDocument/references/dynamicRegistration",
             "/textDocument/linkedEditingRange/dynamicRegistration",
+            "/textDocument/selectionRange/dynamicRegistration",
+            "/textDocument/moniker/dynamicRegistration",
+            "/textDocument/synchronization/dynamicRegistration",
             "/textDocument/synchronization/willSave",
             "/textDocument/synchronization/willSaveWaitUntil",
         ] {

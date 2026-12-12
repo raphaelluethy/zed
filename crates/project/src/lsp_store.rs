@@ -390,7 +390,9 @@ pub struct LocalLspStore {
     _binary_status_task: Task<()>,
     lsp_tree: LanguageServerTree,
     registered_buffers: HashMap<BufferId, usize>,
+    // Server associations also drive request routing, independently of didOpen/didClose.
     buffers_opened_in_servers: HashMap<BufferId, HashSet<LanguageServerId>>,
+    opened_documents: HashMap<LanguageServerId, HashMap<Uri, OpenedDocument>>,
     buffer_pull_diagnostics_result_ids: HashMap<
         LanguageServerId,
         HashMap<Option<SharedString>, HashMap<PathBuf, Option<SharedString>>>,
@@ -3401,7 +3403,6 @@ impl LocalLspStore {
         let Some(uri) = file_path_to_lsp_url(&abs_path).log_err() else {
             return;
         };
-        let initial_snapshot = buffer.text_snapshot();
         let worktree_id = file.worktree_id(cx);
 
         let Some(language) = buffer.language().cloned() else {
@@ -3442,33 +3443,7 @@ impl LocalLspStore {
                 );
             });
 
-            let snapshot = LspBufferSnapshot {
-                version: 0,
-                snapshot: initial_snapshot.clone(),
-            };
-
-            let mut registered = false;
-            self.buffer_snapshots
-                .entry(buffer_id)
-                .or_default()
-                .entry(server.server_id())
-                .or_insert_with(|| {
-                    registered = true;
-                    server.register_buffer(
-                        uri.clone(),
-                        adapter.language_id(&language.name()),
-                        0,
-                        initial_snapshot.text_with_line_endings(),
-                    );
-
-                    vec![snapshot]
-                });
-
-            self.buffers_opened_in_servers
-                .entry(buffer_id)
-                .or_default()
-                .insert(server.server_id());
-            if registered {
+            if self.attach_buffer_to_server(buffer_handle.read(cx), &uri, &adapter, &server, cx) {
                 cx.emit(LspStoreEvent::LanguageServerUpdate {
                     language_server_id: server.server_id(),
                     name: None,
@@ -3481,6 +3456,187 @@ impl LocalLspStore {
                 });
             }
         }
+    }
+
+    fn attach_buffer_to_server(
+        &mut self,
+        buffer: &Buffer,
+        uri: &Uri,
+        adapter: &CachedLspAdapter,
+        server: &LanguageServer,
+        cx: &App,
+    ) -> bool {
+        let buffer_id = buffer.remote_id();
+        let server_id = server.server_id();
+        if !self
+            .buffers_opened_in_servers
+            .entry(buffer_id)
+            .or_default()
+            .insert(server_id)
+        {
+            return false;
+        }
+        self.buffer_snapshots.entry(buffer_id).or_default().insert(
+            server_id,
+            vec![LspBufferSnapshot {
+                version: 0,
+                snapshot: buffer.text_snapshot(),
+            }],
+        );
+        self.open_document_if_needed(buffer, uri, adapter, server, cx)
+            .log_err();
+        true
+    }
+
+    fn clear_server_documents(&mut self, server_id: LanguageServerId) {
+        self.opened_documents.remove(&server_id);
+        for buffer_servers in self.buffers_opened_in_servers.values_mut() {
+            buffer_servers.remove(&server_id);
+        }
+        for snapshots in self.buffer_snapshots.values_mut() {
+            snapshots.remove(&server_id);
+        }
+    }
+
+    fn open_close_notification_enabled(
+        &self,
+        server_id: LanguageServerId,
+        method: &str,
+        context: &DocumentSelectorContext,
+    ) -> bool {
+        let static_sync = self
+            .initial_server_capabilities
+            .get(&server_id)
+            .and_then(|capabilities| capabilities.text_document_sync.as_ref())
+            .and_then(|sync| match sync {
+                lsp::TextDocumentSyncCapability::Kind(kind) => {
+                    Some(*kind != lsp::TextDocumentSyncKind::NONE)
+                }
+                lsp::TextDocumentSyncCapability::Options(options) => options.open_close,
+            });
+        let registrations = self
+            .language_server_dynamic_registrations
+            .get(&server_id)
+            .and_then(|registrations| registrations.text_documents.get(method))
+            .filter(|registrations| !registrations.is_empty());
+        // Historically Zed sends both notifications when the server omits openClose.
+        // An explicit selector replaces that fallback only for its own method.
+        static_sync.unwrap_or(registrations.is_none())
+            || registrations.is_some_and(|registrations| {
+                registrations.values().any(|registration| {
+                    document_selector_matches(registration.document_selector.as_ref(), context)
+                })
+            })
+    }
+
+    fn open_document_if_needed(
+        &mut self,
+        buffer: &Buffer,
+        uri: &Uri,
+        adapter: &CachedLspAdapter,
+        server: &LanguageServer,
+        cx: &App,
+    ) -> Result<()> {
+        let server_id = server.server_id();
+        let (context, previous_version) = match self
+            .opened_documents
+            .get(&server_id)
+            .and_then(|documents| documents.get(uri))
+        {
+            Some(document) => {
+                let Some(version) = document.detached_version else {
+                    return Ok(());
+                };
+                (document.context.clone(), Some(version))
+            }
+            None => {
+                let context = document_selector_context_for_buffer(buffer, adapter, cx);
+                if !self.open_close_notification_enabled(
+                    server_id,
+                    "textDocument/didOpen",
+                    &context,
+                ) {
+                    return Ok(());
+                }
+                (context, None)
+            }
+        };
+        let sync_kind = previous_version
+            .and_then(|_| text_document_sync_kind_for_buffer(self, buffer, adapter, server, cx));
+        let Some(snapshot) = self
+            .buffer_snapshots
+            .get_mut(&buffer.remote_id())
+            .and_then(|servers| servers.get_mut(&server_id))
+            .and_then(|snapshots| snapshots.last_mut())
+        else {
+            return Ok(());
+        };
+        // Changes before a late didOpen may not have been synchronized.
+        snapshot.snapshot = buffer.text_snapshot();
+        if let Some(version) = previous_version {
+            snapshot.version = version;
+            if matches!(
+                sync_kind,
+                Some(lsp::TextDocumentSyncKind::FULL | lsp::TextDocumentSyncKind::INCREMENTAL)
+            ) {
+                snapshot.version += 1;
+                server.notify::<lsp::notification::DidChangeTextDocument>(
+                    lsp::DidChangeTextDocumentParams {
+                        text_document: lsp::VersionedTextDocumentIdentifier::new(
+                            uri.clone(),
+                            snapshot.version,
+                        ),
+                        content_changes: vec![lsp::TextDocumentContentChangeEvent {
+                            range: None,
+                            range_length: None,
+                            text: snapshot.snapshot.text_with_line_endings(),
+                        }],
+                    },
+                )?;
+            }
+        } else {
+            server.register_buffer(
+                uri.clone(),
+                context
+                    .language_id
+                    .clone()
+                    .context("missing document language")?,
+                snapshot.version,
+                snapshot.snapshot.text_with_line_endings(),
+            )?;
+        }
+        self.opened_documents.entry(server_id).or_default().insert(
+            uri.clone(),
+            OpenedDocument {
+                context,
+                detached_version: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn close_detached_document(&mut self, server_id: LanguageServerId, uri: &Uri) -> Result<()> {
+        let Some(document) = self
+            .opened_documents
+            .get(&server_id)
+            .and_then(|documents| documents.get(uri))
+        else {
+            return Ok(());
+        };
+        if document.detached_version.is_some()
+            && self.open_close_notification_enabled(
+                server_id,
+                "textDocument/didClose",
+                &document.context,
+            )
+            && let Some(LanguageServerState::Running { server, .. }) =
+                self.language_servers.get(&server_id)
+            && let Some(documents) = self.opened_documents.get_mut(&server_id)
+        {
+            server.unregister_buffer(uri.clone())?;
+            documents.remove(uri);
+        }
+        Ok(())
     }
 
     fn reuse_existing_language_server<'lang_name>(
@@ -3574,18 +3730,25 @@ impl LocalLspStore {
         let abs_path = file_url.to_file_path().ok();
         buffer.update(cx, |buffer, cx| {
             let buffer_id = buffer.remote_id();
-            let mut snapshots = self.buffer_snapshots.remove(&buffer_id);
-
             let mut detached_servers = Vec::new();
-            for (_, language_server) in self.language_servers_for_buffer(buffer, cx) {
-                let server_id = language_server.server_id();
-                if snapshots
-                    .as_mut()
-                    .is_some_and(|map| map.remove(&server_id).is_some())
-                {
-                    language_server.unregister_buffer(file_url.clone());
-                    detached_servers.push(server_id);
+            for (server_id, snapshots) in self
+                .buffer_snapshots
+                .remove(&buffer_id)
+                .into_iter()
+                .flatten()
+            {
+                if !self.language_servers.contains_key(&server_id) {
+                    continue;
                 }
+                if let Some(document) = self
+                    .opened_documents
+                    .get_mut(&server_id)
+                    .and_then(|documents| documents.get_mut(file_url))
+                {
+                    document.detached_version = snapshots.last().map(|snapshot| snapshot.version);
+                    self.close_detached_document(server_id, file_url).log_err();
+                }
+                detached_servers.push(server_id);
             }
 
             for &server_id in &detached_servers {
@@ -4284,13 +4447,11 @@ impl LocalLspStore {
             self.language_server_dynamic_registrations
                 .remove(server_id_to_remove);
             self.initial_server_capabilities.remove(server_id_to_remove);
+            self.clear_server_documents(*server_id_to_remove);
             self.buffer_pull_diagnostics_result_ids
                 .remove(server_id_to_remove);
             self.workspace_pull_diagnostics_result_ids
                 .remove(server_id_to_remove);
-            for buffer_servers in self.buffers_opened_in_servers.values_mut() {
-                buffer_servers.remove(server_id_to_remove);
-            }
             cx.emit(LspStoreEvent::LanguageServerRemoved(*server_id_to_remove));
         }
         servers_to_remove.into_iter().collect()
@@ -5173,6 +5334,7 @@ impl LspStore {
                 registered_buffers: HashMap::default(),
                 virtual_documents: HashMap::default(),
                 buffers_opened_in_servers: HashMap::default(),
+                opened_documents: HashMap::default(),
                 buffer_pull_diagnostics_result_ids: HashMap::default(),
                 workspace_pull_diagnostics_result_ids: HashMap::default(),
                 restricted_worktrees_tasks: HashMap::default(),
@@ -5674,11 +5836,6 @@ impl LspStore {
                                 for buffer in buffer_store.buffers() {
                                     if let Some(f) = File::from_dyn(buffer.read(cx).file()).cloned()
                                     {
-                                        // Detach before the language is unassigned: the
-                                        // detachment resolves the buffer's servers through
-                                        // its current language, and with the language gone
-                                        // it skips didClose and leaks the per-server state
-                                        // while still dropping the snapshots.
                                         if let Some(local) = this.as_local_mut()
                                             && local
                                                 .registered_buffers
@@ -9895,6 +10052,44 @@ impl LspStore {
             })
     }
 
+    fn refresh_document_sync(&mut self, server: &LanguageServer, cx: &App) -> Result<()> {
+        let server_id = server.server_id();
+        let buffer_store = self.buffer_store.clone();
+        let Some(local) = self.as_local_mut() else {
+            return Ok(());
+        };
+        let Some(LanguageServerState::Running { adapter, .. }) =
+            local.language_servers.get(&server_id)
+        else {
+            return Ok(());
+        };
+        let adapter = adapter.clone();
+        let detached = local
+            .opened_documents
+            .get(&server_id)
+            .into_iter()
+            .flatten()
+            .filter(|(_, document)| document.detached_version.is_some())
+            .map(|(uri, _)| uri.clone())
+            .collect::<Vec<_>>();
+        for uri in detached {
+            local.close_detached_document(server_id, &uri)?;
+        }
+        for handle in buffer_store.read(cx).buffers() {
+            let buffer = handle.read(cx);
+            if local
+                .buffers_opened_in_servers
+                .get(&buffer.remote_id())
+                .is_some_and(|servers| servers.contains(&server_id))
+                && let Some(file) = File::from_dyn(buffer.file())
+                && let Some(uri) = file_path_to_lsp_url(&file.abs_path(cx)).log_err()
+            {
+                local.open_document_if_needed(buffer, &uri, &adapter, server, cx)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn on_buffer_edited(
         &mut self,
         buffer: Entity<Buffer>,
@@ -9925,11 +10120,15 @@ impl LspStore {
         let line_ending = next_snapshot.line_ending();
 
         for (language_server, document_sync_kind) in language_servers {
-            let buffer_snapshots = self
-                .as_local_mut()?
+            let local = self.as_local_mut()?;
+            let server_id = language_server.server_id();
+            let Some(buffer_snapshots) = local
                 .buffer_snapshots
                 .get_mut(&buffer.remote_id())
-                .and_then(|m| m.get_mut(&language_server.server_id()))?;
+                .and_then(|servers| servers.get_mut(&server_id))
+            else {
+                continue;
+            };
             let previous_snapshot = buffer_snapshots.last()?;
 
             // If the line ending differs from what this server was last sent, the LF-normalized
@@ -9979,17 +10178,15 @@ impl LspStore {
             let content_changes: Vec<_> = match document_sync_kind {
                 Some(lsp::TextDocumentSyncKind::FULL) => build_full_change(),
                 Some(lsp::TextDocumentSyncKind::INCREMENTAL) => build_change(),
-                _ => {
-                    #[cfg(any(test, feature = "test-support"))]
-                    {
-                        build_change()
-                    }
-
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    {
-                        continue;
-                    }
+                #[cfg(any(test, feature = "test-support"))]
+                None if local
+                    .opened_documents
+                    .get(&server_id)
+                    .is_some_and(|documents| documents.contains_key(&uri)) =>
+                {
+                    build_change()
                 }
+                _ => continue,
             };
 
             let next_version = previous_snapshot.version + 1;
@@ -14254,7 +14451,6 @@ impl LspStore {
                 {
                     continue;
                 }
-                // didOpen
                 let file = match file.as_local() {
                     Some(file) => file,
                     None => continue,
@@ -14273,39 +14469,9 @@ impl LspStore {
                         }
                     };
 
-                    let versions = local
-                        .buffer_snapshots
-                        .entry(buffer_id)
-                        .or_default()
-                        .entry(server_id)
-                        .and_modify(|_| {
-                            assert!(
-                            false,
-                            "There should not be an existing snapshot for a newly inserted buffer"
-                        )
-                        })
-                        .or_insert_with(|| {
-                            vec![LspBufferSnapshot {
-                                version: 0,
-                                snapshot: buffer.text_snapshot(),
-                            }]
-                        });
-
-                    let snapshot = versions.last().unwrap();
-                    let version = snapshot.version;
-                    let initial_snapshot = &snapshot.snapshot;
-                    language_server.register_buffer(
-                        uri,
-                        adapter.language_id(&language.name()),
-                        version,
-                        initial_snapshot.text_with_line_endings(),
-                    );
-                    buffer_paths_registered.push((buffer_id, abs_path));
-                    local
-                        .buffers_opened_in_servers
-                        .entry(buffer_id)
-                        .or_default()
-                        .insert(server_id);
+                    if local.attach_buffer_to_server(buffer, &uri, &adapter, &language_server, cx) {
+                        buffer_paths_registered.push((buffer_id, abs_path));
+                    }
                 }
                 buffer_handle.update(cx, |buffer, cx| {
                     buffer.set_completion_triggers(
@@ -14850,13 +15016,11 @@ impl LspStore {
             local
                 .virtual_documents
                 .retain(|(server_id, _), _| *server_id != for_server);
+            local.clear_server_documents(for_server);
             local.buffer_pull_diagnostics_result_ids.remove(&for_server);
             local
                 .workspace_pull_diagnostics_result_ids
                 .remove(&for_server);
-            for buffer_servers in local.buffers_opened_in_servers.values_mut() {
-                buffer_servers.remove(&for_server);
-            }
         }
     }
 
@@ -17056,6 +17220,13 @@ impl LanguageServerWatchedPaths {
             }
         })
     }
+}
+
+struct OpenedDocument {
+    context: DocumentSelectorContext,
+    // A didOpen-only registration can outlive the editor handle. Keep the URI and
+    // version until the server accepts didClose, without retaining the buffer.
+    detached_version: Option<i32>,
 }
 
 struct LspBufferSnapshot {
