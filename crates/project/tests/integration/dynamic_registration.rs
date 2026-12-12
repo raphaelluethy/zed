@@ -3465,6 +3465,196 @@ async fn test_registration_patterns_respect_globstar_and_character_class_separat
     }
 }
 
+#[gpui::test]
+async fn test_dynamic_navigation_registration(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let methods = [
+        "textDocument/declaration",
+        "textDocument/typeDefinition",
+        "textDocument/implementation",
+        "textDocument/references",
+        "textDocument/linkedEditingRange",
+    ];
+    for method in methods {
+        register_capability(
+            &server,
+            method,
+            "navigation",
+            Some(json!({"documentSelector": [{"language": "rust"}]})),
+        )
+        .await;
+    }
+    let capabilities = server_capabilities(&project, server.server.server_id(), cx);
+    assert!(capabilities.declaration_provider.is_some());
+    assert!(capabilities.type_definition_provider.is_some());
+    assert!(capabilities.implementation_provider.is_some());
+    assert!(capabilities.references_provider.is_some());
+    assert!(capabilities.linked_editing_range_provider.is_some());
+    for method in methods {
+        unregister_capabilities(&server, method, &["navigation"]).await;
+    }
+    let capabilities = server_capabilities(&project, server.server.server_id(), cx);
+    assert!(capabilities.declaration_provider.is_none());
+    assert!(capabilities.type_definition_provider.is_none());
+    assert!(capabilities.implementation_provider.is_none());
+    assert!(capabilities.references_provider.is_none());
+    assert!(capabilities.linked_editing_range_provider.is_none());
+    server
+        .request::<lsp::FoldingRangeRefresh>((), DEFAULT_LSP_REQUEST_TIMEOUT)
+        .await
+        .into_response()
+        .expect("refresh folding ranges");
+}
+
+#[gpui::test]
+async fn test_will_save_edits_and_stale_workspace_edit(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, mut server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/the-root/a.rs"), cx)
+        })
+        .await
+        .expect("open buffer");
+    for method in [
+        "textDocument/willSave",
+        "textDocument/willSaveWaitUntil",
+        "textDocument/didSave",
+    ] {
+        register_capability(
+            &server,
+            method,
+            "save",
+            Some(json!({
+                "documentSelector": [{"language": "rust"}], "includeText": true
+            })),
+        )
+        .await;
+    }
+    server.set_request_handler::<lsp::WillSaveWaitUntil, _, _>(|params, _| async move {
+        assert_eq!(params.reason, lsp::TextDocumentSaveReason::MANUAL);
+        Ok(Some(vec![lsp::TextEdit {
+            range: Default::default(),
+            new_text: "saved".into(),
+        }]))
+    });
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .expect("save");
+    let before = server
+        .receive_notification::<lsp::notification::WillSaveTextDocument>()
+        .await;
+    let after = server
+        .receive_notification::<lsp::notification::DidSaveTextDocument>()
+        .await;
+    assert_eq!(before.text_document, after.text_document);
+    assert_eq!(after.text.as_deref(), Some("saved"));
+    let response = server
+        .request::<lsp::ApplyWorkspaceEdit>(
+            lsp::ApplyWorkspaceEditParams {
+                label: None,
+                edit: lsp::WorkspaceEdit {
+                    document_changes: Some(DocumentChanges::Edits(vec![TextDocumentEdit {
+                        text_document: lsp::OptionalVersionedTextDocumentIdentifier {
+                            uri: after.text_document.uri,
+                            version: Some(0),
+                        },
+                        edits: vec![lsp::Edit::Plain(lsp::TextEdit {
+                            range: Default::default(),
+                            new_text: "stale".into(),
+                        })],
+                    }])),
+                    ..Default::default()
+                },
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("workspace edit response");
+    assert!(!response.applied);
+    assert!(response.failure_reason.is_some());
+    assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "saved");
+}
+
+#[gpui::test]
+async fn test_dynamic_create_and_delete_files(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let (project, mut server) = setup_dynamic_registration_test(cx, Default::default()).await;
+    for method in [
+        "workspace/willCreateFiles",
+        "workspace/didCreateFiles",
+        "workspace/willDeleteFiles",
+        "workspace/didDeleteFiles",
+    ] {
+        register_capability(
+            &server,
+            method,
+            "files",
+            Some(json!({
+                "filters": [{"scheme": "file", "pattern": {"glob": "**/*.rs", "matches": "file"}}]
+            })),
+        )
+        .await;
+    }
+    let mut create =
+        server.set_request_handler::<lsp::WillCreateFiles, _, _>(|params, _| async move {
+            assert_eq!(
+                params.files.first().expect("file").uri,
+                uri!("file:///the-root/new.rs")
+            );
+            Ok(None)
+        });
+    let mut delete =
+        server.set_request_handler::<lsp::WillDeleteFiles, _, _>(|params, _| async move {
+            assert_eq!(
+                params.files.first().expect("file").uri,
+                uri!("file:///the-root/new.rs")
+            );
+            Ok(None)
+        });
+    let worktree = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().expect("worktree")
+    });
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    project
+        .update(cx, |project, cx| {
+            project.create_entry((worktree_id, rel_path("new.rs")), false, cx)
+        })
+        .await
+        .expect("create");
+    create.next().await.expect("will create");
+    let created = server
+        .receive_notification::<lsp::notification::DidCreateFiles>()
+        .await;
+    assert_eq!(
+        created.files.first().expect("file").uri,
+        uri!("file:///the-root/new.rs")
+    );
+    unregister_capabilities(&server, "workspace/didCreateFiles", &["files"]).await;
+    let id = worktree.read_with(cx, |worktree, _| {
+        worktree
+            .entry_for_path(rel_path("new.rs"))
+            .expect("created")
+            .id
+    });
+    project
+        .update(cx, |project, cx| project.delete_entry(id, cx))
+        .expect("entry")
+        .await
+        .expect("delete");
+    delete.next().await.expect("will delete");
+    let deleted = server
+        .receive_notification::<lsp::notification::DidDeleteFiles>()
+        .await;
+    assert_eq!(
+        deleted.files.first().expect("file").uri,
+        uri!("file:///the-root/new.rs")
+    );
+}
+
 async fn setup_dynamic_registration_test(
     cx: &mut gpui::TestAppContext,
     capabilities: lsp::ServerCapabilities,

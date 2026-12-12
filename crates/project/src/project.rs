@@ -2706,8 +2706,20 @@ impl Project {
                 "No worktree for path {project_path:?}"
             ))));
         };
-        worktree.update(cx, |worktree, cx| {
-            worktree.create_entry(project_path.path, is_directory, None, cx)
+        let path = worktree.read(cx).absolutize(&project_path.path);
+        self.lsp_store().update(cx, |store, cx| {
+            store.run_file_operation(
+                lsp_store::FileOperation::Create,
+                project_path.worktree_id,
+                &path,
+                is_directory,
+                cx,
+                move |cx| {
+                    worktree.update(cx, |worktree, cx| {
+                        worktree.create_entry(project_path.path, is_directory, None, cx)
+                    })
+                },
+            )
         })
     }
 
@@ -2821,9 +2833,9 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<TrashId>>> {
-        let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.trash_entry(entry_id, cx))
+        self.remove_entry(entry_id, cx, |worktree, entry_id, cx| {
+            worktree.trash_entry(entry_id, cx)
+        })
     }
 
     #[inline]
@@ -2832,9 +2844,51 @@ impl Project {
         entry_id: ProjectEntryId,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
+        self.remove_entry(entry_id, cx, |worktree, entry_id, cx| {
+            worktree.delete_entry(entry_id, cx)
+        })
+    }
+
+    fn remove_entry<T: 'static>(
+        &mut self,
+        entry_id: ProjectEntryId,
+        cx: &mut Context<Self>,
+        remove: impl 'static
+        + FnOnce(
+            &mut Worktree,
+            ProjectEntryId,
+            &mut Context<Worktree>,
+        ) -> Option<Task<Result<T>>>,
+    ) -> Option<Task<Result<T>>> {
         let worktree = self.worktree_for_entry(entry_id, cx)?;
-        cx.emit(Event::DeletedEntry(worktree.read(cx).id(), entry_id));
-        worktree.update(cx, |worktree, cx| worktree.delete_entry(entry_id, cx))
+        let snapshot = worktree.read(cx);
+        let entry = snapshot.entry_for_id(entry_id)?;
+        let path = snapshot.absolutize(&entry.path);
+        let expected_path = entry.path.clone();
+        let is_dir = entry.is_dir();
+        let worktree_id = snapshot.id();
+        cx.emit(Event::DeletedEntry(worktree_id, entry_id));
+        Some(self.lsp_store().update(cx, |store, cx| {
+            store.run_file_operation(
+                lsp_store::FileOperation::Delete,
+                worktree_id,
+                &path,
+                is_dir,
+                cx,
+                move |cx| {
+                    worktree.update(cx, |worktree, cx| {
+                        if !worktree
+                            .entry_for_id(entry_id)
+                            .is_some_and(|entry| entry.path == expected_path)
+                        {
+                            return Task::ready(Err(anyhow!("Entry changed before deletion")));
+                        }
+                        remove(worktree, entry_id, cx)
+                            .unwrap_or_else(|| Task::ready(Err(anyhow!("Entry no longer exists"))))
+                    })
+                },
+            )
+        }))
     }
 
     #[inline]
@@ -3527,19 +3581,49 @@ impl Project {
         buffers: HashSet<Entity<Buffer>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        cx.spawn(async move |this, cx| {
-            let save_tasks = buffers.into_iter().filter_map(|buffer| {
-                this.update(cx, |this, cx| this.save_buffer(buffer, cx))
-                    .ok()
-            });
-            try_join_all(save_tasks).await?;
+        self.save_buffers_with_reason(buffers, lsp::TextDocumentSaveReason::MANUAL, cx)
+    }
+
+    pub fn save_buffers_with_reason(
+        &self,
+        buffers: HashSet<Entity<Buffer>>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let tasks = buffers
+            .into_iter()
+            .map(|buffer| self.save_buffer_with_reason(buffer, reason, cx))
+            .collect::<Vec<_>>();
+        cx.spawn(async move |_, _| {
+            try_join_all(tasks).await?;
             Ok(())
         })
     }
 
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.save_buffer_with_reason(buffer, lsp::TextDocumentSaveReason::MANUAL, cx)
+    }
+
+    fn save_buffer_with_reason(
+        &self,
+        buffer: Entity<Buffer>,
+        reason: lsp::TextDocumentSaveReason,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if let Some(will_save) = self
+            .lsp_store
+            .update(cx, |store, cx| store.will_save_buffer(&buffer, reason, cx))
+        {
+            let buffer_store = self.buffer_store.clone();
+            return cx.spawn(async move |_, cx| {
+                will_save.await?;
+                buffer_store
+                    .update(cx, |store, cx| store.save_buffer(buffer, cx))
+                    .await
+            });
+        }
         self.buffer_store
-            .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
+            .update(cx, |store, cx| store.save_buffer(buffer, cx))
     }
 
     pub fn save_buffer_as(
