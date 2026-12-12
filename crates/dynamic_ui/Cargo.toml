@@ -1,0 +1,29 @@
+[package]
+name = "dynamic_ui"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "src/dynamic_ui.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[features]
+renderer = ["dep:editor", "dep:gpui", "dep:project", "dep:ui", "dep:util", "dep:workspace"]
+
+[dependencies]
+anyhow.workspace = true
+chrono = { workspace = true, features = ["now"] }
+editor = { workspace = true, optional = true }
+gpui = { workspace = true, optional = true }
+project = { workspace = true, optional = true }
+schemars.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+ui = { workspace = true, optional = true }
+util = { workspace = true, optional = true }
+workspace = { workspace = true, optional = true }

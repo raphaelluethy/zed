@@ -888,6 +888,67 @@ impl ToolCallLayout {
     }
 }
 
+fn is_code_graph_tool(name: &str) -> bool {
+    use dynamic_ui::code_graph::TOOL_NAME;
+
+    let Some(qualified) = name
+        .strip_prefix("mcp")
+        .and_then(|name| name.strip_suffix(TOOL_NAME))
+    else {
+        return name == TOOL_NAME;
+    };
+    ["__", ":", ".", "/"].into_iter().any(|separator| {
+        qualified
+            .strip_prefix(separator)
+            .and_then(|rest| rest.strip_suffix(separator))
+            .is_some_and(|server| !server.is_empty())
+    })
+}
+
+fn code_graph_tool_result<'a>(
+    call: &'a ToolCall,
+    cx: &App,
+) -> Option<(&'a Entity<Markdown>, &'static str)> {
+    use dynamic_ui::code_graph::MAX_BYTES;
+
+    let name = call
+        .tool_name
+        .as_deref()
+        .unwrap_or_else(|| call.label.read(cx).source().as_str());
+    if !is_code_graph_tool(name)
+        || call
+            .raw_output
+            .as_ref()
+            .is_some_and(|result| result["isError"] == true)
+    {
+        return None;
+    }
+    match call.content() {
+        [content] => {
+            let text = content.text_content(cx)?;
+            if text.len() <= MAX_BYTES + "```zed-graph\r\n\r\n```\r\n".len()
+                && let Some((language, body)) = text.split_once('\n')
+                && language.trim_end() == "```zed-graph"
+                && let Some(source) = body.trim_end().strip_suffix("\n```")
+                && !source
+                    .lines()
+                    .any(|line| line.trim_start().starts_with("```"))
+            {
+                return Some((content.markdown()?, "zed-graph"));
+            }
+        }
+        [] => {}
+        _ => return None,
+    }
+
+    // Some ACP bridges forward the arguments but only acknowledge the result.
+    // The raw input is already stored as a JSON code block.
+    call.raw_input.as_ref()?.get("nodes")?.as_array()?;
+    let markdown = call.raw_input_markdown.as_ref()?;
+    (markdown.read(cx).source().len() <= MAX_BYTES + "```json\n\n```".len())
+        .then_some((markdown, "json"))
+}
+
 fn full_path_for_empty_project_path(file: &dyn language::File, cx: &App) -> Option<String> {
     if file.path().file_name().is_some() {
         return None;
@@ -9076,16 +9137,7 @@ impl ThreadView {
                     let content = if allow_agent_ui && a2ui::payload(block, cx).is_some() {
                         self.render_a2ui((entry_ix, chunk_ix, block_ix), block, default_content, cx)
                     } else if allow_agent_ui && let Some(markdown) = block.plain_markdown() {
-                        let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
-                        let thread = cx.weak_entity();
-                        let message = markdown.entity_id();
-                        self.render_markdown(markdown.clone(), style, cx)
-                            .render_fence(move |language, source, offset, window, cx| {
-                                if language != "zed-graph" {
-                                    return None;
-                                }
-                                code_graph::render(source, message, offset, &thread, window, cx)
-                            })
+                        self.render_graph_markdown(markdown, "zed-graph", window, cx)
                             .into_any()
                     } else {
                         default_content()
@@ -9103,6 +9155,25 @@ impl ThreadView {
                         ))
                 }),
         )
+    }
+
+    fn render_graph_markdown(
+        &self,
+        markdown: &Entity<Markdown>,
+        fence: &'static str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> MarkdownElement {
+        let style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+        let thread = cx.weak_entity();
+        let message = markdown.entity_id();
+        self.render_markdown(markdown.clone(), style, cx)
+            .render_fence(move |language, source, offset, window, cx| {
+                if language != fence {
+                    return None;
+                }
+                code_graph::render(source, message, offset, &thread, window, cx)
+            })
     }
 
     fn render_thinking_block(
@@ -10101,7 +10172,16 @@ impl ThreadView {
         let has_content = !tool_call.content().is_empty()
             || (should_show_raw_input && tool_call.raw_input.is_some());
 
-        let is_collapsible = has_content && !needs_confirmation;
+        let graph = if layout == ToolCallLayout::Standalone
+            && !self.is_subagent()
+            && !use_card_layout
+            && tool_call.status() == ToolCallStatus::Completed
+        {
+            code_graph_tool_result(tool_call, cx)
+        } else {
+            None
+        };
+        let is_collapsible = has_content && !needs_confirmation && graph.is_none();
         let is_open = self
             .entry_view_state
             .read(cx)
@@ -10115,7 +10195,12 @@ impl ThreadView {
                 .buffer_font(cx)
         };
 
-        let tool_output_display = if is_open {
+        let tool_output_display = if let Some((markdown, fence)) = graph {
+            Some(
+                self.render_graph_markdown(markdown, fence, window, cx)
+                    .into_any(),
+            )
+        } else if is_open {
             match tool_call.status() {
                 ToolCallStatus::WaitingForConfirmation => {
                     let confirmation_content = v_flex()

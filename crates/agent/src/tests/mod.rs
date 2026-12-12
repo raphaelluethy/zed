@@ -1727,6 +1727,57 @@ async fn test_concurrent_tool_calls(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_render_code_graph_follows_tool_profiles(cx: &mut TestAppContext) {
+    let ThreadTest {
+        fake,
+        model,
+        thread,
+        ..
+    } = setup(cx, TestModel::Fake).await;
+    let environment = Rc::new(cx.update(|cx| {
+        FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
+    }));
+    thread.update(cx, |thread, cx| thread.add_default_tools(environment, cx));
+    for (profile, enabled) in [
+        ("write", true),
+        ("ask", true),
+        ("minimal", false),
+        ("test-profile", false),
+    ] {
+        thread
+            .update(cx, |thread, cx| {
+                thread.set_profile(AgentProfileId(profile.into()), cx);
+                thread.send(ClientUserMessageId::new(), ["Show a diagram"], cx)
+            })
+            .expect("send request");
+        cx.run_until_parked();
+        let completion = fake.pending_completions().pop().expect("model request");
+        assert_eq!(
+            completion
+                .tools
+                .iter()
+                .any(|tool| tool.name == RenderCodeGraphTool::NAME),
+            enabled,
+            "{profile}"
+        );
+        let Some(MessageContent::Text(prompt)) = completion
+            .messages
+            .first()
+            .and_then(|message| message.content.first())
+        else {
+            panic!("Expected the system prompt");
+        };
+        assert_eq!(
+            prompt.contains(RenderCodeGraphTool::NAME),
+            enabled,
+            "{profile}"
+        );
+        fake.end_last(&model);
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
 async fn test_profiles(cx: &mut TestAppContext) {
     let ThreadTest {
         model,

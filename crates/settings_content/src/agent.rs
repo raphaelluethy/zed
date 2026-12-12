@@ -647,6 +647,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "move_path",
         "read_file",
         "rename_symbol",
+        "render_code_graph",
         "search_web",
         "skill",
         "spawn_agent",

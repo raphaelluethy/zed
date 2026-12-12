@@ -1,4 +1,5 @@
 mod acp;
+pub mod code_graph_mcp;
 mod custom;
 
 #[cfg(any(test, feature = "test-support"))]

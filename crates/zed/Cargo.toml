@@ -34,7 +34,6 @@ visual-tests = [
     "dep:image",
     "dep:tempfile",
     "dep:action_log",
-    "dep:agent_servers",
     "dep:env_logger",
     "workspace/test-support",
     "project/test-support",
@@ -69,7 +68,7 @@ action_log = { workspace = true, optional = true }
 activity_indicator.workspace = true
 agent-client-protocol.workspace = true
 agent.workspace = true
-agent_servers = { workspace = true, optional = true }
+agent_servers.workspace = true
 agent_settings.workspace = true
 agent_skills.workspace = true
 agent_ui = { workspace = true, features = ["audio"] }

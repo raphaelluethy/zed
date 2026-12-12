@@ -39,7 +39,6 @@ use crate::ExpandMessageEditor;
 use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
-use crate::message_editor::MessageEditor;
 use crate::system_notifications::NotificationTag;
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
@@ -106,21 +105,6 @@ use workspace::{
     item::{ItemEvent, ItemHandle},
     notifications::NotifyTaskExt as _,
 };
-
-gpui::actions!(
-    agent,
-    [
-        /// Appends a request for an interactive code graph to the current draft.
-        InsertCodeGraphPrompt,
-    ]
-);
-
-const CODE_GRAPH_PROMPT: &str = "Include an interactive code graph in a fenced `zed-graph` block. \
-    Use a JSON object with `title`, `nodes` and `edges`. Each node needs a unique string `id`, \
-    `label`, a real project-relative `file` path and a verified one-based `line` number. \
-    Each edge links node IDs via `from` and `to`. Node `detail` and edge `label` are optional. \
-    For a bar chart, set `kind` to `bar`, give a shared `unit` and a measured nonnegative \
-    `value` for each node, and omit `edges`. Use only these fields, up to 64 nodes and 128 edges.";
 
 struct AgentAccountLabels {
     status: watch::Receiver<Option<acp_v2::AuthStatusResponse>>,
@@ -3852,34 +3836,6 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    fn editable_message_editor(&self, cx: &App) -> Option<Entity<MessageEditor>> {
-        let conversation = self.visible_conversation_view()?.read(cx);
-        let thread = conversation.active_thread()?.read(cx);
-        let editor = &thread.message_editor;
-        if thread.parent_session_id.is_some() || editor.read(cx).editor().read(cx).read_only(cx) {
-            return None;
-        }
-        Some(editor.clone())
-    }
-
-    fn insert_code_graph_prompt(
-        &mut self,
-        _: &InsertCodeGraphPrompt,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(message_editor) = self.editable_message_editor(cx) else {
-            return;
-        };
-        window.focus(&message_editor.focus_handle(cx), cx);
-        message_editor.update(cx, |editor, cx| {
-            let end = editor.editor().read(cx).buffer().read(cx).len(cx).0;
-            editor.set_cursor_offset(end, window, cx);
-            let separator = if end == 0 { "" } else { "\n\n" };
-            editor.insert_text(&format!("{separator}{CODE_GRAPH_PROMPT}"), window, cx);
-        });
-    }
-
     fn expand_message_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conversation_view) = self.active_conversation_view() else {
             return;
@@ -5986,7 +5942,6 @@ impl AgentPanel {
         let has_thread_messages = conversation_view.as_ref().is_some_and(|conversation_view| {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
-        let can_insert_code_graph_prompt = self.editable_message_editor(cx).is_some();
 
         let can_fork_thread = cx.has_flag::<AcpBetaFeatureFlag>()
             && conversation_view.as_ref().is_some_and(|conversation_view| {
@@ -6035,19 +5990,10 @@ impl AgentPanel {
                     Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
                         menu = menu.context(menu_action_context.clone());
 
-                        if has_thread_messages || can_insert_code_graph_prompt {
+                        if has_thread_messages {
                             menu = menu.header("Current Thread");
 
-                            if can_insert_code_graph_prompt {
-                                menu = menu.action(
-                                    "Insert Code Graph Prompt",
-                                    Box::new(InsertCodeGraphPrompt),
-                                );
-                            }
-
-                            if has_thread_messages
-                                && let Some(conversation_view) = conversation_view.as_ref()
-                            {
+                            if let Some(conversation_view) = conversation_view.as_ref() {
                                 if can_regenerate_thread_title {
                                     menu = menu.entry("Regenerate Thread Title", None, {
                                         let conversation_view = conversation_view.clone();
@@ -6997,9 +6943,6 @@ impl Render for AgentPanel {
                 this.open_configuration(window, cx);
             }))
             .on_action(cx.listener(Self::open_active_thread_as_markdown))
-            .when(self.editable_message_editor(cx).is_some(), |this| {
-                this.on_action(cx.listener(Self::insert_code_graph_prompt))
-            })
             .on_action(cx.listener(Self::manage_skills))
             .on_action(cx.listener(Self::toggle_options_menu))
             .on_action(cx.listener(Self::increase_font_size))
@@ -10580,57 +10523,6 @@ mod tests {
             assert_eq!(panel.active_terminal_id(), None);
             assert!(panel.has_terminal(terminal_id));
             assert!(!panel.should_create_terminal_for_new_entry(cx));
-        });
-    }
-
-    #[gpui::test]
-    async fn test_insert_code_graph_prompt_preserves_draft_and_mentions(cx: &mut TestAppContext) {
-        let (panel, mut cx) = setup_visible_panel(cx).await;
-        crate::test_support::open_draft_with_connection(
-            &panel,
-            StubAgentConnection::new(),
-            &mut cx,
-        );
-        let message_editor = panel.read_with(&cx, |panel, cx| {
-            panel.editable_message_editor(cx).expect("editable draft")
-        });
-        let file = MentionUri::File {
-            abs_path: util::path!("/project/file.txt").into(),
-        };
-        let draft = message_editor.update_in(&mut cx, |editor, window, cx| {
-            editor.set_message(
-                vec![
-                    "What uses ".into(),
-                    acp_v2::ContentBlock::ResourceLink(acp_v2::ResourceLink::new(
-                        file.name(),
-                        file.to_uri().to_string(),
-                    )),
-                    "?".into(),
-                ],
-                window,
-                cx,
-            );
-            editor.set_cursor_offset(0, window, cx);
-            editor.text(cx)
-        });
-
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.toggle_options_menu(&ToggleOptionsMenu, window, cx);
-        });
-        cx.run_until_parked();
-        let entry = cx
-            .debug_bounds("MENU_ITEM-Insert Code Graph Prompt")
-            .expect("graph prompt should be available before the first message");
-        cx.simulate_click(entry.center(), Modifiers::default());
-        cx.run_until_parked();
-
-        message_editor.update_in(&mut cx, |editor, window, cx| {
-            assert_eq!(editor.text(cx), format!("{draft}\n\n{CODE_GRAPH_PROMPT}"));
-            assert!(editor.mention_set().read(cx).mentions().contains(&file));
-            assert!(editor.focus_handle(cx).is_focused(window));
-        });
-        panel.read_with(&cx, |panel, cx| {
-            assert!(!panel.active_thread_has_messages(cx));
         });
     }
 

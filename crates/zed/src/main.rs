@@ -222,6 +222,15 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
+    match agent_servers::code_graph_mcp::run_stdio_if_invoked() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Graph MCP server failed: {error}");
+            process::exit(1);
+        }
+    }
+
     let args = Args::parse();
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass

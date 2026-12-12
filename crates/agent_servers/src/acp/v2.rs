@@ -7,6 +7,7 @@ use super::{
     is_disconnect_error, is_resource_not_found, map_acp_error, mcp_configurations_for_project,
     runtime, transport, with_v2_client_ingress, work_dirs_from_session_info,
 };
+use crate::code_graph_mcp::{GraphServer, NAME, STDIO_FLAG, Transport};
 use acp_thread::{
     AcpThread, AgentConnection, AgentSessionConfigOptions, AgentSessionInfo, AgentSessionList,
     AgentSessionListRequest, AgentSessionListResponse, ElicitationStore, ProtocolErrorInfo,
@@ -195,6 +196,7 @@ fn shared_session_error(error: Arc<anyhow::Error>) -> anyhow::Error {
 
 /// An ACP v2 backend with auth, initial sessions/config and receipt-driven prompts.
 pub struct AcpV2Connection {
+    graph_server: GraphServer,
     id: AgentId,
     connection: V2ConnectionTo<Agent>,
     initialize_request: acp::InitializeRequest,
@@ -354,8 +356,24 @@ impl AcpV2Connection {
         let dispatch_tx = client_runtime.sender();
         let (sender, received) = futures::channel::oneshot::channel();
         let cleanup = runtime::disconnect_cleanup(dispatch_tx.clone());
+        let graph_server = GraphServer::default();
+        let graph_handler = graph_server.clone();
         let connection_future =
             with_v2_client_ingress(Client.v2().name("zed-v2"), dispatch_tx.clone())
+                .on_receive_request(
+                    async move |request: acp::MessageMcpRequest, responder, _| match graph_handler
+                        .request(&request.server_id.0, &request.method, request.params)
+                    {
+                        Ok(Ok(result)) => {
+                            responder.respond(acp::MessageMcpResponse::success(result))
+                        }
+                        Ok(Err((code, message))) => responder.respond(
+                            acp::MessageMcpResponse::error(acp::McpError::new(code, message)),
+                        ),
+                        Err(error) => responder.respond_with_error(error),
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
                 .on_close({
                     let cleanup = cleanup.clone();
                     async move |_connection: V2ConnectionTo<Agent>| cleanup.await
@@ -452,6 +470,7 @@ impl AcpV2Connection {
             .is_some_and(|auth| auth.status.is_some())
             .then_some(auth_status);
         let result = Self {
+            graph_server,
             id,
             connection,
             initialize_request,
@@ -623,6 +642,38 @@ impl AcpV2Connection {
             Ok(response)
         }
         .boxed_local()
+    }
+
+    fn project_session_context(
+        &self,
+        project: &Entity<Project>,
+        work_dirs: &PathList,
+        cx: &App,
+    ) -> Result<SessionContext> {
+        let path_style = project.read(cx).path_style(cx);
+        let mut context = self.session_context(
+            mcp_configurations_for_project(project, cx),
+            work_dirs,
+            |path| path_style.is_absolute(path),
+        )?;
+        if let Some(mcp) = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()
+            .and_then(|session| session.mcp.as_ref())
+            && let Some(transport) =
+                self.graph_server
+                    .transport(project, cx, mcp.acp.is_some(), mcp.stdio.is_some())
+        {
+            context.mcp_servers.push(match transport {
+                Transport::Acp(id) => acp::McpServer::Acp(acp::McpServerAcp::new(NAME, id)),
+                Transport::Stdio(command) => acp::McpServer::Stdio(
+                    acp::McpServerStdio::new(NAME, command).args(vec![STDIO_FLAG.into()]),
+                ),
+            });
+        }
+        Ok(context)
     }
 
     fn session_context(
@@ -1024,12 +1075,7 @@ impl AcpV2Connection {
                 "ACP subagent sessions are loaded with their parent"
             )));
         }
-        let path_style = project.read(cx).path_style(cx);
-        let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
-            &work_dirs,
-            |path| path_style.is_absolute(path),
-        ) {
+        let context = match self.project_session_context(&project, &work_dirs, cx) {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -1390,12 +1436,7 @@ impl AgentConnection for AcpV2Connection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        let path_style = project.read(cx).path_style(cx);
-        let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
-            &work_dirs,
-            |path| path_style.is_absolute(path),
-        ) {
+        let context = match self.project_session_context(&project, &work_dirs, cx) {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -1580,12 +1621,7 @@ impl AgentConnection for AcpV2Connection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<acp::SessionId>> {
-        let path_style = project.read(cx).path_style(cx);
-        let context = match self.session_context(
-            mcp_configurations_for_project(&project, cx),
-            &work_dirs,
-            |path| path_style.is_absolute(path),
-        ) {
+        let context = match self.project_session_context(&project, &work_dirs, cx) {
             Ok(context) => context,
             Err(error) => return Task::ready(Err(error)),
         };
@@ -7458,6 +7494,64 @@ done
             connection.upgrade().is_none(),
             "session initialization must not form an ownership cycle"
         );
+    }
+
+    #[gpui::test]
+    async fn v2_code_graph_mcp_on_new_and_resumed_sessions(cx: &mut TestAppContext) {
+        let mcp = acp::McpCapabilities::new()
+            .stdio(acp::McpStdioCapabilities::new())
+            .acp(acp::McpAcpCapabilities::new());
+        let harness = SessionHarness::new(
+            acp::AgentCapabilities::new().session(acp::SessionCapabilities::new().mcp(mcp)),
+            Vec::new(),
+            Vec::new(),
+            cx,
+        )
+        .await;
+        let mut creation = harness.create(cx);
+        let (request, _) = harness.new_request(&mut creation, cx).await;
+        let [acp::McpServer::Acp(server)] = request.mcp_servers.as_slice() else {
+            panic!("Expected a single in-process graph tool server");
+        };
+        assert_eq!(server.name, NAME);
+        harness
+            .new_responses
+            .try_send(Ok(initial_response()))
+            .expect("session response");
+        let _thread = bounded(creation, cx).await.expect("create thread");
+
+        let graph =
+            json!({"nodes":[{"id":"entry", "label":"Entry", "file":"src/main.rs", "line":1}]});
+        let params = json!({
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}
+            },
+            "name": dynamic_ui::code_graph::TOOL_NAME,
+            "arguments": graph
+        });
+        let call = acp::MessageMcpRequest::new(server.server_id.clone(), "graph-1", "tools/call")
+            .params(params.as_object().cloned());
+        let response = bounded(harness.agent.send_request(call).block_task(), cx)
+            .await
+            .expect("MCP request reached Zed");
+        let acp::MessageMcpResponse::Result { result, .. } = response else {
+            panic!("Expected a successful graph result");
+        };
+        assert_eq!(
+            result["content"][0]["text"],
+            dynamic_ui::code_graph::render(graph).expect("valid graph")
+        );
+
+        let loading = harness.reopen(false, cx);
+        let (resumed, responder) = bounded(harness.resume_requests.recv(), cx)
+            .await
+            .expect("resume");
+        assert_eq!(resumed.mcp_servers, request.mcp_servers);
+        responder
+            .respond(acp::ResumeSessionResponse::new())
+            .expect("resume response");
+        bounded(loading, cx).await.expect("resumed thread");
     }
 
     #[gpui::test]

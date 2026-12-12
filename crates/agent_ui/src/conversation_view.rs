@@ -10829,6 +10829,209 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_a2ui_chart_updates_and_table_navigation(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let project = conversation.read_with(cx, |view, _| view.project.clone());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            util::path!("/project"),
+            json!({"main.rs": "first\nsecond\n"}),
+        )
+        .await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/project"), true, cx)
+            })
+            .await
+            .expect("open project");
+        project
+            .read_with(cx, |project, cx| project.wait_for_initial_scan(cx))
+            .await;
+
+        let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
+        let chart = |kind| {
+            json!({
+                "id":"root", "component":"Chart", "data":{
+                    "kind":kind,
+                    "nodes":[
+                        {"id":"first","label":"First","x":1,"value":20},
+                        {"id":"second","label":"Second","x":2,"value":30}
+                    ]
+                }
+            })
+        };
+        let table = json!({
+            "id":"root", "component":"Table", "data":{
+                "kind":"table", "columns":["Name","Value"],
+                "nodes":[{"id":"first","label":"First","cells":["20"],"file":"main.rs","line":2}]
+            }
+        });
+        for (message, component, selector) in [
+            ("createSurface", chart("line"), "code-graph-line"),
+            ("updateComponents", chart("scatter"), "code-graph-scatter"),
+            ("updateComponents", table, "code-graph-table"),
+        ] {
+            let payload = json!({"version":"1.0", (message): {
+                "surfaceId":"stats","components":[component]
+            }});
+            let response = format!("```a2ui\n{payload}\n```");
+            connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+                acp_v1::ContentChunk::new(response.as_str().into()),
+            )]);
+            thread
+                .update(cx, |thread, cx| thread.send_raw("Show stats", cx))
+                .await
+                .expect("show stats");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        assert!(cx.debug_bounds("code-graph-scatter").is_none());
+        let row = cx.debug_bounds("code-graph-node-0").expect("linked row");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let editor = conversation.read_with(cx, |view, cx| {
+            view.workspace
+                .upgrade()
+                .expect("workspace")
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .expect("table opened the selected file")
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), "first\nsecond\n");
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor.selections.newest::<Point>(&snapshot).head(),
+                Point::new(1, 0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_tool_shows_only_the_completed_result(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation.clone(), true, cx);
+        let view = active_thread(&conversation, cx);
+        let thread = view.read_with(cx, |view, _| view.thread.clone());
+        let id = acp_v2::ToolCallId::new("graph");
+        let input = json!({"nodes": [{"id":"entry", "label":"Entry point"}]});
+        let output = dynamic_ui::code_graph::render(input.clone()).expect("valid graph");
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_local_tool_call(
+                    acp_v2::ToolCallUpdate::new(id.clone())
+                        .title("Render code graph")
+                        .meta(acp_thread::meta_with_tool_name(
+                            dynamic_ui::code_graph::TOOL_NAME,
+                        ))
+                        .status(acp_v2::ToolCallStatus::InProgress)
+                        .raw_input(input)
+                        .content(vec![output.into()]),
+                    cx,
+                )
+            })
+            .expect("start graph tool");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph").is_none());
+        thread
+            .update(cx, |thread, cx| {
+                thread.upsert_local_tool_call(
+                    acp_v2::ToolCallUpdate::new(id.clone())
+                        .status(acp_v2::ToolCallStatus::Completed),
+                    cx,
+                )
+            })
+            .expect("complete graph tool");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-node-0").is_some());
+        let state = view.read_with(cx, |view, _| view.entry_view_state.clone());
+        state.update(cx, |state, cx| {
+            assert!(!state.is_tool_call_expanded(&id));
+            state.expand_tool_call(id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-node-0").is_some());
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_code_graph_tool_accepts_acp_results_and_mcp_arguments(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        let graph = json!({"nodes": [{"id":"entry", "label":"Entry point"}]});
+        let output = dynamic_ui::code_graph::render(graph).expect("valid graph");
+        let tool = |id, name, status| {
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new(id, "render_code_graph")
+                    .name(name)
+                    .status(status)
+                    .content(vec![output.clone().into()]),
+            )
+        };
+        connection.set_next_prompt_updates(vec![
+            tool("echo", "read_file", acp_v1::ToolCallStatus::Completed),
+            tool(
+                "suffix",
+                "other_render_code_graph",
+                acp_v1::ToolCallStatus::Completed,
+            ),
+            acp_v1::SessionUpdate::ToolCall(
+                acp_v1::ToolCall::new("error", "render_code_graph")
+                    .status(acp_v1::ToolCallStatus::Completed)
+                    .raw_output(json!({"isError":true}))
+                    .content(vec![output.clone().into()]),
+            ),
+            tool(
+                "failed",
+                "render_code_graph",
+                acp_v1::ToolCallStatus::Failed,
+            ),
+        ]);
+        let (conversation, cx) =
+            setup_full_size_conversation_and_send(connection, "Show the graph", cx).await;
+        assert!(cx.debug_bounds("code-graph").is_none());
+        let thread = active_thread(&conversation, cx).read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .handle_session_update(
+                    tool(
+                        "graph",
+                        "mcp__zed-code-graph__render_code_graph",
+                        acp_v1::ToolCallStatus::Completed,
+                    ),
+                    cx,
+                )
+                .expect("ACP graph result");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-node-0").is_some());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("chart")
+                        .name("mcp:zed-code-graph:render_code_graph")
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .raw_input(json!({
+                            "kind": "bar",
+                            "nodes": [{"id":"one", "label":"One", "value":1}]
+                        }))
+                        .raw_output(json!("ok")),
+                    cx,
+                )
+                .expect("ACP graph arguments");
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code-graph-bars").is_some());
+    }
+
+    #[gpui::test]
     async fn test_code_graph_opens_existing_files_at_the_requested_line(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update_global::<SettingsStore, _>(|store, cx| {

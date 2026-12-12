@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) type Position = (usize, usize, usize);
+pub type Position = (usize, usize, usize);
 
 const MAX_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_HISTORY_BYTES: usize = 256 * 1024;
@@ -12,7 +12,7 @@ const MAX_MESSAGES: usize = 64;
 const MAX_DEPTH: usize = 16;
 const MAX_TEXT_BYTES: usize = 4096;
 
-pub(super) fn fenced_payload(source: &str) -> Option<&str> {
+pub fn fenced_payload(source: &str) -> Option<&str> {
     let body = source.strip_prefix("```a2ui")?;
     let body = body
         .strip_prefix("\n")
@@ -23,11 +23,10 @@ pub(super) fn fenced_payload(source: &str) -> Option<&str> {
 
 #[derive(Default)]
 pub struct Transcript {
-    pub(super) entry_count: usize,
     session: Session,
     budget: HistoryBudget,
-    pub(super) records: BTreeMap<Position, Record>,
-    pub(super) views: BTreeMap<String, View>,
+    pub records: BTreeMap<Position, Record>,
+    pub views: BTreeMap<String, View>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -50,21 +49,21 @@ impl HistoryBudget {
     }
 }
 
-pub(super) struct Record {
+pub struct Record {
     source: String,
     budget_before: HistoryBudget,
     pub error: Option<String>,
     pub deleted: bool,
 }
 
-pub(super) struct View {
+pub struct View {
     pub position: Position,
     history: Vec<Position>,
     pub root: Node,
     pub error: Option<String>,
 }
 
-pub(super) enum Node {
+pub enum Node {
     Pending,
     Container {
         row: bool,
@@ -72,6 +71,10 @@ pub(super) enum Node {
         children: Vec<Node>,
     },
     Divider,
+    Graph {
+        id: String,
+        source: std::sync::Arc<str>,
+    },
     Text {
         text: String,
         variant: String,
@@ -97,7 +100,7 @@ pub(super) enum Node {
 }
 
 impl Transcript {
-    pub(super) fn restore_unchanged_views(&mut self, previous: &mut Self) {
+    pub fn restore_unchanged_views(&mut self, previous: &mut Self) {
         // Trailing prose can turn a previously complete fence back into ordinary
         // Markdown. Never carry local input into a different revision of a form.
         for (id, view) in &mut self.views {
@@ -117,7 +120,7 @@ impl Transcript {
 
     // Virtualized rows can be measured repeatedly. Replay only if an earlier payload was
     // replaced or removed, so a later response doesn't reset edits in the current form.
-    pub(super) fn sync_entry<'a>(
+    pub fn sync_entry<'a>(
         &mut self,
         index: usize,
         current: impl Iterator<Item = (Position, &'a str)>,
@@ -158,7 +161,7 @@ impl Transcript {
         Some(stale)
     }
 
-    pub(super) fn append(&mut self, position: Position, source: &str) {
+    pub fn append(&mut self, position: Position, source: &str) {
         let budget_before = self.budget;
         if !self.budget.accept(source) {
             return;
@@ -225,7 +228,7 @@ impl Transcript {
         Ok(deleted)
     }
 
-    pub(super) fn edit(&mut self, surface_id: &str, position: Position, path: &str, value: Value) {
+    pub fn edit(&mut self, surface_id: &str, position: Position, path: &str, value: Value) {
         let Some(view) = self
             .views
             .get_mut(surface_id)
@@ -253,7 +256,7 @@ impl Transcript {
         }
     }
 
-    pub(super) fn action(
+    pub fn action(
         &self,
         surface_id: &str,
         position: Position,
@@ -286,6 +289,18 @@ impl Node {
                 .count()
                 <= 8,
             "Too many text fields"
+        );
+        // Many charts can bind to the same large data model and multiply layout work.
+        ensure!(
+            surface
+                .components
+                .values()
+                .filter(|component| {
+                    matches!(component["component"].as_str(), Some("Chart" | "Table"))
+                })
+                .count()
+                <= 4,
+            "Too many charts or tables"
         );
         Self::component(surface, "root", 0, &mut BTreeSet::new())
     }
@@ -357,6 +372,26 @@ impl Node {
                 children: vec![Self::component(surface, child()?, depth + 1, seen)?],
             }),
             "Divider" => Ok(Self::Divider),
+            "Chart" | "Table" => {
+                let data = component.get("data").context("Missing chart data")?;
+                let Some(data) = surface.resolve(data) else {
+                    ensure!(
+                        surface.binding_path(data).is_some(),
+                        "Invalid chart binding"
+                    );
+                    return Ok(Self::Pending);
+                };
+                let source = serde_json::to_string(data)?;
+                let graph = crate::code_graph::Graph::parse(&source)?;
+                ensure!(
+                    (kind == "Table") == (graph.kind == crate::code_graph::Kind::Table),
+                    "Chart kind does not match the component"
+                );
+                Ok(Self::Graph {
+                    id: id.to_owned(),
+                    source: source.into(),
+                })
+            }
             "Text" => Ok(Self::Text {
                 text: string(&component["text"])?,
                 variant: component["variant"].as_str().unwrap_or_default().to_owned(),
@@ -422,6 +457,60 @@ impl Node {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn bound_chart_rejects_bad_data_without_replacing_the_visible_series() -> Result<()> {
+        let mut state = Transcript::default();
+        let initial = json!({"version":"1.0","createSurface":{
+            "surfaceId":"timings",
+            "components":[{"id":"root","component":"Chart","data":{"@path":"/series"}}]
+        }});
+        state.append((0, 0, 0), &initial.to_string());
+        assert!(matches!(state.views["timings"].root, Node::Pending));
+        let update = |filename: &str| {
+            json!({"version":"1.0","updateDataModel":{
+            "surfaceId":"timings","path":"/series",
+            "value":{"kind":"line","nodes":[{"id":"run","label":"Build","x":1,"value":3,"file":filename}]}
+        }}).to_string()
+        };
+        state.append((1, 0, 0), &update("src/build.rs"));
+        state.append((2, 0, 0), &update("../build.rs"));
+        assert!(state.records[&(2, 0, 0)].error.is_some());
+        let view = &state.views["timings"];
+        assert_eq!(view.position, (1, 0, 0));
+        let Node::Graph { source, .. } = &view.root else {
+            bail!("Expected bound chart");
+        };
+        let graph = crate::code_graph::Graph::parse(source)?;
+        assert_eq!(
+            graph.nodes.first().and_then(|node| node.file.as_deref()),
+            Some("src/build.rs")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_chart_bindings_are_bounded() {
+        let mut state = Transcript::default();
+        let create = |count: usize| {
+            let children = (0..count)
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>();
+            let mut components =
+                vec![json!({"id":"root","component":"Column","children":children})];
+            components.extend(
+                children
+                    .into_iter()
+                    .map(|id| json!({"id":id,"component":"Chart","data":{"@path":"/series"}})),
+            );
+            json!({"version":"1.0","createSurface":{"surfaceId":"sample","components":components}})
+                .to_string()
+        };
+        state.append((0, 0, 0), &create(5));
+        assert!(state.records[&(0, 0, 0)].error.is_some());
+        state.append((1, 0, 0), &create(4));
+        assert!(state.records[&(1, 0, 0)].error.is_none());
+    }
 
     #[test]
     fn fences_are_explicit_and_complete() {

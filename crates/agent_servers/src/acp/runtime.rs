@@ -218,6 +218,7 @@ mod tests {
         let (sender, received) = oneshot::channel();
         runtime.start_io(
             connect_client_future(
+                Default::default(),
                 "runtime-test",
                 transport,
                 runtime.sender(),
