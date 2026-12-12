@@ -1902,3 +1902,156 @@ impl EditPredictionDelegate for FakeNonZedEditPredictionDelegate {
         self.completion.clone()
     }
 }
+
+#[gpui::test]
+async fn test_lsp_inline_completion_accepts_snippet_and_runs_command(
+    cx: &mut gpui::TestAppContext,
+) {
+    use project::lsp_store::inline_completion::InlineCompletionRequest;
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            inline_completion_provider: Some(lsp::OneOf::Right(Default::default())),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["accepted".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("🦀prˇ");
+    cx.run_until_parked();
+    let requests = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<InlineCompletionRequest, _, _>({
+        let requests = requests.clone();
+        move |uri, params, _| {
+            let index = requests.fetch_add(1, atomic::Ordering::SeqCst);
+            async move {
+                assert_eq!(params.text_document_position.text_document.uri, uri);
+                assert_eq!(params.text_document_position.position, lsp::Position::new(0, 4));
+                if index == 0 {
+                    assert_eq!(params.context.trigger_kind, lsp::InlineCompletionTriggerKind::Automatic);
+                    return Ok(None);
+                }
+                assert_eq!(params.context.trigger_kind, lsp::InlineCompletionTriggerKind::Invoked);
+                let range = lsp::Range::new(lsp::Position::new(0, 2), lsp::Position::new(0, 4));
+                Ok(Some(serde_json::from_value(serde_json::json!({
+                    "items": [
+                        {"insertText": "invalid", "range": {"start": {"line": 0, "character": 1}, "end": range.end}},
+                        {"insertText": "private", "filterText": "other", "range": range},
+                        {"insertText": {"kind": "snippet", "value": "print(${1:value})$0"},
+                         "range": range, "command": {"title": "Accepted", "command": "accepted", "arguments": [42]}}
+                    ]
+                }))?))
+            }
+        }
+    });
+    let commands = Arc::new(AtomicUsize::new(0));
+    cx.set_request_handler::<lsp::request::ExecuteCommand, _, _>({
+        let commands = commands.clone();
+        move |_, params, _| {
+            assert_eq!(params.command, "accepted");
+            assert_eq!(params.arguments, vec![serde_json::json!(42)]);
+            commands.fetch_add(1, atomic::Ordering::SeqCst);
+            async { Ok(None) }
+        }
+    });
+    cx.update_editor(|editor, window, cx| {
+        let store = editor.project().expect("test project").read(cx).lsp_store();
+        let provider = cx.new(|_| crate::LspEditPredictionDelegate::new(store));
+        editor.set_edit_prediction_provider(
+            Some(provider),
+            EditPredictionRequestTrigger::EditorCreated,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+    cx.update_editor(|editor, window, cx| {
+        assert!(!editor.has_active_edit_prediction());
+        editor.show_edit_prediction(&crate::ShowEditPrediction, window, cx);
+    });
+    cx.run_until_parked();
+    assert_editor_active_edit_completion(&mut cx, |_, edits| {
+        assert_eq!(
+            edits.first().map(|(_, text)| text.as_ref()),
+            Some("int(value)")
+        );
+    });
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 0);
+    accept_completion(&mut cx);
+    cx.run_until_parked();
+    cx.assert_editor_state("🦀print(«valueˇ»)");
+    assert_eq!(commands.load(atomic::Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+async fn test_lsp_inline_completion_requires_matching_provider(cx: &mut gpui::TestAppContext) {
+    use project::lsp_store::inline_completion::InlineCompletionRequest;
+
+    init_test(cx, |_| {});
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            inline_completion_provider: Some(lsp::OneOf::Left(false)),
+            ..Default::default()
+        },
+        cx,
+    )
+    .await;
+    cx.set_state("let x = ˇ");
+    cx.set_request_handler::<InlineCompletionRequest, _, _>(|_, _, _| async {
+        Ok(Some(serde_json::from_value(
+            serde_json::json!([{"insertText": "42;"}]),
+        )?))
+    });
+    cx.update_editor(|editor, window, cx| {
+        let store = editor.project().expect("test project").read(cx).lsp_store();
+        let provider = cx.new(|_| crate::LspEditPredictionDelegate::new(store));
+        editor.set_edit_prediction_provider(
+            Some(provider.clone()),
+            EditPredictionRequestTrigger::EditorCreated,
+            window,
+            cx,
+        );
+        assert!(!provider.read(cx).is_refreshing(cx));
+    });
+    for scheme in ["untitled", "file"] {
+        cx.lsp
+            .request::<lsp::request::RegisterCapability>(
+                lsp::RegistrationParams {
+                    registrations: vec![lsp::Registration {
+                        method: "textDocument/inlineCompletion".into(),
+                        id: scheme.into(),
+                        register_options: Some(
+                            serde_json::json!({"documentSelector": [{"scheme": scheme}]}),
+                        ),
+                    }],
+                },
+                lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+            )
+            .await
+            .into_response()
+            .expect("register inline completions");
+        cx.update_editor(|editor, window, cx| {
+            assert_eq!(
+                editor.edit_predictions_enabled_at_cursor(cx),
+                scheme == "file"
+            );
+            editor.show_edit_prediction(&crate::ShowEditPrediction, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.editor(|editor, _, _| editor.has_active_edit_prediction()),
+            scheme == "file"
+        );
+    }
+    cx.set_selections_state("let xˇ = ");
+    cx.update_editor(|editor, window, cx| {
+        editor.update_visible_edit_prediction(window, cx);
+        assert!(!editor.has_active_edit_prediction());
+    });
+}

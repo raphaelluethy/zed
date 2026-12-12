@@ -1,4 +1,7 @@
+mod lsp_provider;
+
 use super::*;
+pub use lsp_provider::LspEditPredictionDelegate;
 
 pub fn make_suggestion_styles(cx: &App) -> EditPredictionStyles {
     EditPredictionStyles {
@@ -456,11 +459,20 @@ impl Editor {
                             last_edit_range.end.bias_right(&snapshot)
                         };
 
+                        let provider = self.edit_prediction_provider();
+                        let snippet = provider.as_ref().and_then(|provider| {
+                            let [(range, _)] = edits.as_slice() else {
+                                return None;
+                            };
+                            let snippet = provider.snippet(cx)?;
+                            Some((range.to_offset(&self.buffer.read(cx).snapshot(cx)), snippet))
+                        });
+
                         self.buffer.update(cx, |buffer, cx| {
                             buffer.edit(edits.iter().cloned(), None, cx)
                         });
 
-                        if let Some(provider) = self.edit_prediction_provider() {
+                        if let Some(provider) = provider {
                             provider.accept(cx);
                         }
 
@@ -476,9 +488,18 @@ impl Editor {
                             fallback_cursor_target
                         };
 
-                        self.change_selections(SelectionEffects::no_scroll(), window, cx, |s| {
-                            s.select_anchor_ranges([cursor_target..cursor_target]);
-                        });
+                        if let Some((range, snippet)) = snippet {
+                            self.activate_snippet(&[range], &snippet, window, cx);
+                        } else {
+                            self.change_selections(
+                                SelectionEffects::no_scroll(),
+                                window,
+                                cx,
+                                |s| {
+                                    s.select_anchor_ranges([cursor_target..cursor_target]);
+                                },
+                            );
+                        }
 
                         let selections = self.selections.disjoint_anchors_arc();
                         if let Some(transaction_id_now) =

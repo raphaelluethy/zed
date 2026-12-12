@@ -573,6 +573,7 @@ impl EditPredictionSettings {
                 .map_or_else(DelayMs::default, |settings| settings.prediction_debounce),
             settings::EditPredictionProvider::Zed => self.zed.prediction_debounce,
             settings::EditPredictionProvider::Mercury => self.mercury.prediction_debounce,
+            settings::EditPredictionProvider::Lsp => DelayMs(75),
             settings::EditPredictionProvider::None => DelayMs::default(),
         };
         Duration::from_millis(delay.0)
@@ -588,6 +589,7 @@ impl EditPredictionSettings {
             "copilot" => Duration::from_millis(self.copilot.prediction_debounce.0),
             "codestral" => Duration::from_millis(self.codestral.prediction_debounce.0),
             "zed-predict" => self.debounce_for(self.provider),
+            "lsp" => self.debounce_for(settings::EditPredictionProvider::Lsp),
             _ => Duration::ZERO,
         }
     }

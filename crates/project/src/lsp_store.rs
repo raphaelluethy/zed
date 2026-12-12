@@ -18,6 +18,8 @@ mod dynamic_registration;
 pub mod emmet_ext;
 mod folding_ranges;
 mod inlay_hints;
+pub mod inline_completion;
+mod inline_values;
 pub mod json_language_server_ext;
 pub mod log_store;
 pub mod lsp_ext_command;
@@ -1180,6 +1182,18 @@ impl LocalLspStore {
                         )
                         .await
                     }
+                }
+            })
+            .detach();
+
+        language_server
+            .on_request::<lsp::request::InlineValueRefreshRequest, _, _>({
+                let lsp_store = lsp_store.clone();
+                move |(), cx| {
+                    let result = lsp_store.update(cx, |_, cx| {
+                        cx.emit(LspStoreEvent::RefreshInlineValues);
+                    });
+                    async move { result }
                 }
             })
             .detach();
@@ -4733,6 +4747,7 @@ pub enum LspStoreEvent {
     },
     Notification(String),
     LanguageServerShowDocument(LanguageServerShowDocumentRequest),
+    RefreshInlineValues,
     RefreshInlayHints {
         server_id: LanguageServerId,
     },
