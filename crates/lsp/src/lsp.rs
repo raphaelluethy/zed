@@ -1272,6 +1272,8 @@ impl LanguageServer {
     }
 
     fn extend_document_capabilities(&self, params: &mut Value) {
+        use request::Request as _;
+
         let handlers = self.notification_handlers.lock();
         if handlers.contains_key(TextDocumentContentRefresh::METHOD)
             && let Some(workspace) = params
