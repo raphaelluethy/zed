@@ -1,4 +1,42 @@
 use super::*;
+use git::repository::GitOperation;
+
+#[gpui::test]
+async fn external_rebase_stops_notify_without_conflicted_paths(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    cx.run_until_parked();
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _subscription = cx.update(|cx| {
+        let changed = changed.clone();
+        cx.subscribe(&repository, move |_, event, _| {
+            if matches!(event, RepositoryEvent::StatusesChanged) {
+                changed.set(true);
+            }
+        })
+    });
+    for head in [Some("first"), Some("second"), None] {
+        fs.with_git_state(Path::new(util::path!("/project/.git")), true, |state| {
+            state.fork_operations.operation_in_progress = head.map(|_| GitOperation::Rebase);
+            if let Some(head) = head {
+                state.refs.insert("REBASE_HEAD".into(), head.into());
+            } else {
+                state.refs.remove("REBASE_HEAD");
+            }
+        })
+        .expect("simulate external rebase");
+        cx.run_until_parked();
+        assert!(changed.replace(false));
+        repository.read_with(cx, |repository, _| {
+            assert_eq!(
+                repository.merge.operation,
+                head.map(|_| GitOperation::Rebase)
+            );
+            assert_eq!(repository.merge.operation_head.as_deref(), head);
+            assert!(repository.merge.merge_heads_by_conflicted_path.is_empty());
+        });
+    }
+}
 
 #[gpui::test]
 async fn hard_reset_restores_tracked_files_and_preserves_untracked_files(cx: &mut TestAppContext) {

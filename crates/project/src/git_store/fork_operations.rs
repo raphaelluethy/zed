@@ -1,6 +1,34 @@
 use super::*;
+use git::repository::GitOperation;
 
 const REMOTE_UNSUPPORTED: &str = "Not supported in remote projects";
+
+impl MergeDetails {
+    pub(super) async fn update_operation(
+        &mut self,
+        backend: &Arc<dyn GitRepository>,
+        heads: &[Option<SharedString>],
+    ) -> bool {
+        let Some(operation) = backend.operation_in_progress().await.log_err() else {
+            return false;
+        };
+        // Reuse MergeDetails::update's revparse_batch order. Two consecutive
+        // rebase edits can have identical (empty) sets of conflicted paths.
+        let head = operation.and_then(|operation| {
+            let index = match operation {
+                GitOperation::Merge => 0,
+                GitOperation::CherryPick => 1,
+                GitOperation::Rebase => 2,
+                GitOperation::Revert => 3,
+            };
+            heads.get(index).cloned().flatten()
+        });
+        let changed = self.operation != operation || self.operation_head != head;
+        self.operation = operation;
+        self.operation_head = head;
+        changed
+    }
+}
 
 impl RepositoryState {
     fn into_local(self) -> Result<LocalRepositoryState> {

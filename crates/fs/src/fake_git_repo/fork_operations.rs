@@ -1,8 +1,19 @@
 use super::*;
-use git::repository::{CommitDiff, CommitFile, ForkGitOperations, is_binary_content};
+use git::repository::{CommitDiff, CommitFile, ForkGitOperations, GitOperation, is_binary_content};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Debug, Default)]
+pub struct FakeGitOperationsState {
+    pub operation_in_progress: Option<GitOperation>,
+}
+
 impl ForkGitOperations for FakeGitRepository {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>> {
+        self.with_state_async(false, |state| {
+            Ok(state.fork_operations.operation_in_progress)
+        })
+    }
+
     fn hard_reset(
         &self,
         commit: String,

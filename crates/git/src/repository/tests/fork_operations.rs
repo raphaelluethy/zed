@@ -14,6 +14,58 @@ fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepos
     (directory, repository)
 }
 
+#[gpui::test]
+async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    git_command(
+        directory.path(),
+        ["worktree", "add", "-b", "topic", "other"],
+    );
+    let other = RealGitRepository::new(
+        &directory.path().join("other/.git"),
+        None,
+        Some("git".into()),
+        cx.executor(),
+    )
+    .expect("open linked worktree");
+    for (marker, operation) in [
+        ("REVERT_HEAD", GitOperation::Revert),
+        ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+        ("MERGE_HEAD", GitOperation::Merge),
+        (crate::REBASE_APPLY_DIR, GitOperation::Rebase),
+        (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
+    ] {
+        let path = other.git_dir.join(marker);
+        if operation == GitOperation::Rebase {
+            fs::create_dir(&path).expect("create rebase directory");
+        } else {
+            fs::write(&path, "HEAD").expect("write marker");
+        }
+        assert_eq!(
+            other.operation_in_progress().await.expect("operation"),
+            Some(operation)
+        );
+        if marker == crate::REBASE_APPLY_DIR {
+            fs::write(path.join("applying"), "").expect("mark git am");
+            assert_eq!(
+                other.operation_in_progress().await.expect("git am"),
+                Some(GitOperation::Merge)
+            );
+            fs::remove_file(path.join("applying")).expect("remove git am marker");
+        }
+        if operation == GitOperation::Rebase {
+            fs::remove_dir(path).expect("remove rebase directory");
+        }
+    }
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("main worktree"),
+        None
+    );
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,

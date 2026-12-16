@@ -741,6 +741,8 @@ pub struct RepositoryId(pub u64);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MergeDetails {
+    pub operation: Option<git::repository::GitOperation>,
+    pub operation_head: Option<SharedString>,
     pub merge_heads_by_conflicted_path: TreeMap<RepoPath, Vec<Option<SharedString>>>,
     pub message: Option<SharedString>,
 }
@@ -6618,7 +6620,7 @@ impl MergeDetails {
             .map(|opt| opt.map(SharedString::from))
             .collect::<Vec<_>>();
 
-        let mut conflicts_changed = false;
+        let mut conflicts_changed = self.update_operation(backend, &heads).await;
 
         // Record the merge state for newly conflicted paths
         for path in &current_conflicted_paths {

@@ -2,6 +2,43 @@ use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitOperation {
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+}
+
+fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
+    // A stopped rebase can also leave the marker for an individual pick.
+    for (entry, operation) in [
+        (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
+        (crate::REBASE_APPLY_DIR, GitOperation::Rebase),
+        ("MERGE_HEAD", GitOperation::Merge),
+        ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+        ("REVERT_HEAD", GitOperation::Revert),
+    ] {
+        let path = git_dir.join(entry);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("checking {entry}")),
+        };
+        if operation == GitOperation::Rebase {
+            // `git am` shares rebase-apply but sets its own marker.
+            if metadata.is_dir()
+                && !(entry == crate::REBASE_APPLY_DIR && path.join("applying").try_exists()?)
+            {
+                return Ok(Some(operation));
+            }
+        } else if metadata.is_file() {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Error)]
 #[error("Range too large to compare: at least {total_bytes} bytes (limit: {limit_bytes} bytes)")]
 pub struct RangeDiffTooLarge {
@@ -30,6 +67,8 @@ impl RangeDiffBudget {
 }
 
 pub trait ForkGitOperations {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -49,6 +88,13 @@ pub trait ForkGitOperations {
 }
 
 impl ForkGitOperations for RealGitRepository {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>> {
+        let git_dir = self.path();
+        self.executor
+            .spawn(async move { operation_in_progress(&git_dir) })
+            .boxed()
+    }
+
     fn hard_reset(
         &self,
         commit: String,
