@@ -3,6 +3,7 @@ mod imports;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
 
@@ -92,7 +93,7 @@ pub fn declared_capabilities(manifest: &str) -> Result<BTreeSet<Capability>> {
 pub trait Hooks: Send + Sync {
     fn grants(&self) -> &Grants;
 
-    fn load_grants(&self, _extension_id: &Arc<str>) -> Result<()> {
+    fn load_grants(&self, _extension_id: &Arc<str>, _source: &Path) -> Result<()> {
         Ok(())
     }
 
@@ -141,6 +142,7 @@ pub struct Contributions {
 pub struct State {
     version: ApiVersion,
     extension_id: Arc<str>,
+    source: Option<PathBuf>,
     declared: BTreeSet<Capability>,
     logged_denials: BTreeSet<Capability>,
     commands: Option<BTreeMap<Arc<str>, Arc<str>>>,
@@ -153,12 +155,14 @@ impl State {
     pub fn new(
         version: ApiVersion,
         extension_id: Arc<str>,
+        source: Option<PathBuf>,
         manifest: &str,
         hooks: HookHandle,
     ) -> Result<Box<Self>> {
         Ok(Box::new(Self {
             version,
             extension_id,
+            source,
             declared: declared_capabilities(manifest)?,
             logged_denials: BTreeSet::new(),
             commands: Some(BTreeMap::new()),
@@ -177,9 +181,10 @@ impl State {
 
     pub fn load_grants(&self) -> Result<()> {
         if !self.declared.is_empty()
+            && let Some(source) = &self.source
             && let Some(hooks) = self.hooks.get()
         {
-            hooks.load_grants(&self.extension_id)?;
+            hooks.load_grants(&self.extension_id, source)?;
         }
         Ok(())
     }
@@ -239,7 +244,13 @@ mod tests {
 
         let hooks = HookHandle::default();
         let grants = Arc::new(Grants::default());
-        let mut state = State::new(ApiVersion::V0_2, "sample".into(), manifest, hooks.clone())?;
+        let mut state = State::new(
+            ApiVersion::V0_2,
+            "sample".into(),
+            Some("sample".into()),
+            manifest,
+            hooks.clone(),
+        )?;
         assert!(state.require(BufferRead).is_err());
         assert!(hooks.set(grants.clone()).is_ok());
         grants.set("other".into(), [BufferRead].into());
@@ -256,6 +267,7 @@ mod tests {
         let mut headless = State::new(
             ApiVersion::V0_2,
             "sample".into(),
+            Some("sample".into()),
             manifest,
             HookHandle::default(),
         )?;

@@ -52,24 +52,28 @@ commands from additive providers alongside window actions. Vim keeps its
 single interceptor. The palette still filters, ranks and records usage.
 
 At launch `lathe_extensions::init` registers workspace actions, stores one
-inert initializer function pointer and subscribes to extension removals and
-dev replacements. An extension can be uninstalled without ever loading, for
+inert initializer function pointer and subscribes to extension removals.
+An extension can be uninstalled without ever loading, for
 example when `disabled_extensions` excludes it. Uninstall clears decisions
-immediately and queues one background KV delete by ID. Replacing a dev
-extension with a published build or a different source directory does the
-same. Disabling, rebuilding or upgrading preserves decisions. A read that
-started before removal cannot restore a grant after deletion. If a KV read
-fails, Zed logs the error and loads the extension without grants.
+immediately and queues one background KV delete by ID. A read that started
+before removal cannot restore a grant after deletion.
 
 The first marked load installs the hooks and command provider. Before guest
-initialization, the host loads any saved decisions for the ID off the UI thread
-if the manifest declares supported capabilities. Guest calls run on the host's
-Tokio queue through `with_bindings`. Dropping a temporary clone during
-registration must not close that queue. On unload the registry closes the old
-instance even if another caller still holds a clone.
+initialization, the host resolves the extension directory and loads decisions
+off the UI thread if the manifest declares supported capabilities. Each KV row
+stores the canonical source directory and decisions for one extension ID. If
+the directory changes, Zed clears both Allow and Deny and rewrites the row.
+This covers switching dev folders or moving to a registry build, even while
+Zed was closed. Rebuilds, upgrades in place and symlinks to the same directory
+preserve decisions. If a KV read fails, Zed logs the error and loads the
+extension without grants.
+
+Guest calls run on the host's Tokio queue through `with_bindings`. Dropping a
+temporary clone during registration must not close that queue. On unload the
+registry closes the old instance even if another caller still holds a clone.
 
 Only {#action extension::RunCommand} can prompt. Initialization and background
-callbacks log denied requests without prompting. The first undecided request
+callbacks log each denied capability once per load. The first undecided request
 fails immediately so a user decision cannot block the extension's other
 calls. The notification names the extension and the capabilities it requested.
 Allow or Deny applies only to those shown. Run the command again after
@@ -89,8 +93,6 @@ Upstream files to check when syncing EA1b:
   the provider API in `crates/command_palette_hooks/src/providers.rs` (new,
   +31/−0). `crates/command_palette/src/command_palette.rs` (+7/−0)
   includes providers in `available_commands` for both palette modes.
-- `crates/extension_host/src/extension_host.rs` (+14/−0) emits
-  `DevExtensionReplaced` before reloading a replacement dev or registry build.
 - `crates/extension_host/src/wasm_host.rs` (+19/−2) prepares marked loads,
   retains their declarations and commands, and leaves their channel open until
   unload. Ordinary Zed extensions keep the upstream drop behavior.

@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -14,6 +15,7 @@ use gpui::{App, AppContext as _, Context, Global, Subscription, Task, Window};
 use lathe_extension_host::{Capability, Grants, Hooks};
 use parking_lot::Mutex;
 use picker::{Picker, PickerDelegate};
+use serde::{Deserialize, Serialize};
 use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
 use util::ResultExt as _;
 use workspace::notifications::{
@@ -23,9 +25,24 @@ use workspace::notifications::{
 
 use super::{LatheExtensions, installed, single_line};
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct SavedPermissions {
+    source: PathBuf,
+    decisions: BTreeMap<Capability, bool>,
+}
+
+enum PermissionRequest {
+    Refresh,
+    SourceChanged {
+        id: Arc<str>,
+        prompt: Option<NotificationId>,
+    },
+}
+
 #[derive(Default)]
 struct Entry {
-    uninstall_generation: u64,
+    generation: u64,
+    source: Option<PathBuf>,
     decisions: BTreeMap<Capability, bool>,
     pending: BTreeSet<Capability>,
     prompt: Option<NotificationId>,
@@ -47,7 +64,7 @@ impl Global for PermissionStore {}
 pub(super) struct Permissions {
     grants: Grants,
     entries: Mutex<BTreeMap<Arc<str>, Entry>>,
-    requests: mpsc::UnboundedSender<Result<()>>,
+    requests: mpsc::UnboundedSender<Result<PermissionRequest>>,
     database: KeyValueStore,
 }
 
@@ -80,27 +97,31 @@ impl Hooks for Permissions {
         &self.grants
     }
 
-    fn load_grants(&self, id: &Arc<str>) -> Result<()> {
-        // A reload may race a queued write. Keep the newer in-memory decisions.
+    fn load_grants(&self, id: &Arc<str>, source: &Path) -> Result<()> {
         let generation = {
             let mut entries = self.entries.lock();
             let entry = entries.entry(id.clone()).or_default();
+            if entry.source.get_or_insert_with(|| source.to_owned()) != source {
+                entry.source = Some(source.to_owned());
+                self.source_changed(id, entry);
+                return Ok(());
+            }
+            // A reload may race a queued write. Keep the newer in-memory decisions.
             if entry.loaded || entry.writing || entry.dirty || entry.delete {
                 entry.loaded = true;
                 self.publish(id, entry);
                 return Ok(());
             }
-            entry.uninstall_generation
+            entry.generation
         };
-        let decisions = self
+        let saved = self
             .database
             .read_kvp(&key(id))
             .and_then(|value| Ok(value.as_deref().map(serde_json::from_str).transpose()?))
             .with_context(|| format!("reading permissions for {id}"))
             .log_err()
-            .flatten()
-            .unwrap_or_default();
-        self.finish_load(id, generation, decisions);
+            .flatten();
+        self.finish_load(id, generation, saved);
         Ok(())
     }
 
@@ -113,7 +134,12 @@ impl Hooks for Permissions {
             && !entry.decisions.contains_key(&capability)
             && entry.pending.insert(capability);
         drop(entries);
-        if notify && self.requests.unbounded_send(Ok(())).is_err() {
+        if notify
+            && self
+                .requests
+                .unbounded_send(Ok(PermissionRequest::Refresh))
+                .is_err()
+        {
             log::debug!("extension permissions UI closed");
         }
     }
@@ -159,13 +185,18 @@ impl Permissions {
     }
 
     pub(super) fn new(cx: &App) -> (Arc<Self>, Task<()>) {
-        let (requests, mut receiver) = mpsc::unbounded::<Result<()>>();
+        let (requests, mut receiver) = mpsc::unbounded::<Result<PermissionRequest>>();
         let task = cx.spawn(async move |cx| {
             while let Some(request) = receiver.next().await {
-                cx.update(|cx| {
-                    if request.notify_app_err(cx).is_some() {
-                        Self::refresh(cx);
+                cx.update(|cx| match request.notify_app_err(cx) {
+                    Some(PermissionRequest::Refresh) => Self::refresh(cx),
+                    Some(PermissionRequest::SourceChanged { id, prompt }) => {
+                        if let Some(prompt) = prompt {
+                            dismiss_app_notification(&prompt, cx);
+                        }
+                        Self::global(cx).persist(&id, cx);
                     }
+                    None => {}
                 });
             }
         });
@@ -199,16 +230,40 @@ impl Permissions {
         &self,
         id: &Arc<str>,
         generation: u64,
-        decisions: BTreeMap<Capability, bool>,
+        saved: Option<SavedPermissions>,
     ) {
         let mut entries = self.entries.lock();
         let entry = entries.entry(id.clone()).or_default();
-        if entry.uninstall_generation != generation || entry.loaded {
+        if entry.generation != generation || entry.loaded {
             return;
         }
-        entry.decisions = decisions;
+        if let Some(saved) = saved {
+            if entry.source.as_ref() != Some(&saved.source) {
+                self.source_changed(id, entry);
+                return;
+            }
+            entry.decisions = saved.decisions;
+        } else {
+            entry.decisions.clear();
+        }
         entry.loaded = true;
         self.publish(id, entry);
+    }
+
+    fn source_changed(&self, id: &Arc<str>, entry: &mut Entry) {
+        entry.generation += 1;
+        entry.decisions.clear();
+        entry.pending.clear();
+        entry.loaded = true;
+        entry.dirty = true;
+        self.publish(id, entry);
+        let request = PermissionRequest::SourceChanged {
+            id: id.clone(),
+            prompt: entry.prompt.take(),
+        };
+        if self.requests.unbounded_send(Ok(request)).is_err() {
+            log::debug!("extension permissions UI closed");
+        }
     }
 
     fn publish(&self, id: &Arc<str>, entry: &Entry) {
@@ -239,7 +294,7 @@ impl Permissions {
         let entry = entries.entry(id.clone()).or_default();
         let prompt = entry.prompt.take();
         *entry = Entry {
-            uninstall_generation: entry.uninstall_generation + 1,
+            generation: entry.generation + 1,
             delete: true,
             writing: entry.writing,
             ..Entry::default()
@@ -372,11 +427,14 @@ impl Permissions {
                 if std::mem::take(&mut entry.delete) {
                     None
                 } else if std::mem::take(&mut entry.dirty) {
-                    Some(entry.decisions.clone())
+                    entry.source.clone().map(|source| SavedPermissions {
+                        source,
+                        decisions: entry.decisions.clone(),
+                    })
                 } else {
                     entry.writing = false;
                     // A KV read that started before uninstall can still finish after this delete.
-                    if !entry.loaded && entry.uninstall_generation == 0 {
+                    if !entry.loaded && entry.generation == 0 {
                         entries.remove(id);
                     }
                     return;

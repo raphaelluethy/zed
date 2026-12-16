@@ -143,6 +143,12 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let bytes_only = host
         .load_extension(bytes.clone(), &extension.manifest, &cx)
         .await?;
+    assert!(
+        bytes_only
+            .lathe
+            .as_ref()
+            .is_some_and(|guest| guest.declared.is_empty())
+    );
     assert_eq!(probe(&bytes_only, "read").await?, denied);
     grants.set(extension.manifest.id.clone(), Default::default());
     assert_eq!(probe(&extension, "read").await?, denied);

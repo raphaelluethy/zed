@@ -284,6 +284,7 @@ fn imports_without_grants() -> anyhow::Result<()> {
     let mut slot = Some(State::new(
         ApiVersion::V0_2,
         "test".into(),
+        Some("test".into()),
         manifest,
         hooks,
     )?);

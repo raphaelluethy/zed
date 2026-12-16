@@ -1,3 +1,5 @@
+use std::path::{Path, PathBuf};
+
 use super::*;
 use anyhow::{Context as _, Result};
 use command_palette::CommandPalette;
@@ -7,7 +9,7 @@ use command_palette_hooks::{
 use db::kvp::KeyValueStore;
 use extension::{ExtensionHostProxy, ExtensionManifest};
 use extension_host::wasm_host::WasmHost;
-use fs::RealFs;
+use fs::{Fs as _, RealFs};
 use gpui::{Entity, TestAppContext, UpdateGlobal as _, VisualTestContext, point, px};
 use lathe_extension_host::{ApiVersion, Capability::*, Hooks as _, State};
 use permissions::{PermissionStore, key};
@@ -18,6 +20,7 @@ use workspace::{AppState, MultiWorkspace};
 
 const ID: &str = "test-lathe-extension";
 const MANIFEST: &str = include_str!("../../../extensions/test-lathe-extension/extension.toml");
+const SAVED: &str = r#"{"source":"first","decisions":{"buffer:read":true,"ui:status":false}}"#;
 
 #[test]
 fn extension_text_stays_on_one_line() {
@@ -82,38 +85,93 @@ async fn uninstall_without_loading(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn replacing_dev_extension_clears_grants(cx: &mut TestAppContext) {
+    reinstall_dev_extension("second", cx)
+        .await
+        .expect("different source");
+}
+
+#[gpui::test]
+async fn dev_reinstall_through_symlinked_path_keeps_grants(cx: &mut TestAppContext) {
+    reinstall_dev_extension("alias", cx)
+        .await
+        .expect("same source");
+}
+
+async fn reinstall_dev_extension(parent: &str, cx: &mut TestAppContext) -> Result<()> {
     let (app, store) = setup(cx);
-    let database = cx.update(|cx| KeyValueStore::global(cx));
-    let root = paths::extensions_dir();
-    app.fs
-        .as_fake()
-        .insert_tree(
-            root,
-            serde_json::json!({
-                "installed": {}, "work": {},
-                "first": {"extension.toml": MANIFEST},
-                "second": {"extension.toml": MANIFEST},
-            }),
-        )
-        .await;
-    for source in ["first", "first", "second"] {
-        let task = store.update(cx, |store, cx| {
-            store.install_dev_extension(root.join(source), cx)
-        });
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(extension_host::RELOAD_DEBOUNCE_DURATION);
-        task.await.expect("install dev extension");
-        cx.run_until_parked();
-        if source == "first" {
-            assert!(!cx.update(|cx| cx.has_global::<PermissionStore>()));
-            database
-                .write_kvp(key(ID), r#"{"buffer:read":true}"#.into())
-                .await
-                .expect("seed grant");
-        }
+    let fs = RealFs::new(None, cx.executor());
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let host = test_host(&app, &store, &fs, root, cx);
+    let binary = build_fixtures().await?.join("test_lathe_extension.wasm");
+    for folder in ["first", "second"] {
+        let source = root.join(folder).join(ID);
+        std::fs::create_dir_all(&source)?;
+        std::fs::write(source.join("extension.toml"), MANIFEST)?;
+        std::fs::copy(&binary, source.join("extension.wasm"))?;
     }
-    assert_eq!(database.read_kvp(&key(ID)).expect("query grants"), None);
+    fs.create_symlink(&root.join("alias"), root.join("first"))
+        .await?;
+    let first = fs.canonicalize(&root.join("first").join(ID)).await?;
+    let database = cx.update(|cx| KeyValueStore::global(cx));
+    let saved = serde_json::json!({"source": first, "decisions": {"buffer:read": true, "ui:status": false}});
+    database.write_kvp(key(ID), saved.to_string()).await?;
+    let async_cx = cx.to_async();
+    let load = async |path: &Path| {
+        let manifest = ExtensionManifest::load(fs.clone(), path).await?;
+        WasmExtension::load(path, &Arc::new(manifest), host.clone(), &async_cx).await
+    };
+    let installed = root.join("installed");
+    fs.create_symlink(&installed, first).await?;
+    let original = load(&installed).await?;
+    let permissions = cx.update(Permissions::global);
+    assert!(permissions.grants().allows(ID, BufferRead));
+    original.unload_lathe();
+    cx.update(|cx| Permissions::unload(&ID.into(), cx));
+    fs.remove_file(&installed, Default::default()).await?;
+    fs.create_symlink(&installed, root.join(parent).join(ID))
+        .await?;
+    let replacement = load(&installed).await?;
+    cx.run_until_parked();
+    let stored: serde_json::Value =
+        serde_json::from_str(&database.read_kvp(&key(ID))?.context("saved permissions")?)?;
+    if parent == "alias" {
+        assert!(permissions.grants().allows(ID, BufferRead));
+        assert_eq!(stored, saved);
+    } else {
+        assert!(!permissions.grants().allows(ID, BufferRead));
+        let second = fs.canonicalize(&root.join("second").join(ID)).await?;
+        assert_eq!(
+            stored,
+            serde_json::json!({"source": second, "decisions": {}})
+        );
+    }
+    replacement.unload_lathe();
+    Ok(())
+}
+
+#[gpui::test]
+async fn replacement_while_closed_clears_grants(cx: &mut TestAppContext) {
+    let (_app, _store) = setup(cx);
+    let database = cx.update(|cx| KeyValueStore::global(cx));
+    database
+        .write_kvp(key(ID), SAVED.into())
+        .await
+        .expect("seed grants");
+    let permissions = cx.update(Permissions::global);
+    permissions
+        .load_grants(&ID.into(), Path::new("second"))
+        .expect("load replacement");
+    assert!(!permissions.grants().allows(ID, BufferRead));
+    cx.run_until_parked();
+    let row = database
+        .read_kvp(&key(ID))
+        .expect("query grants")
+        .expect("rewritten row");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&row).expect("permissions"),
+        serde_json::json!({"source": "second", "decisions": {}})
+    );
 }
 
 #[gpui::test]
@@ -160,7 +218,7 @@ async fn uninstall_disabled_extension(cx: &mut TestAppContext) {
 async fn check_uninstall(store: &Entity<ExtensionStore>, cx: &mut TestAppContext) {
     let database = cx.update(|cx| KeyValueStore::global(cx));
     database
-        .write_kvp(key(ID), r#"{"buffer:read":true,"ui:status":false}"#.into())
+        .write_kvp(key(ID), SAVED.into())
         .await
         .expect("seed grants");
     let task = store.update(cx, |store, cx| store.uninstall_extension(ID.into(), cx));
@@ -171,7 +229,11 @@ async fn check_uninstall(store: &Entity<ExtensionStore>, cx: &mut TestAppContext
     assert_eq!(database.read_kvp(&key(ID)).expect("query grants"), None);
     // Complete a read from before uninstall after the background delete has finished.
     let permissions = cx.update(Permissions::global);
-    permissions.finish_load(&ID.into(), 0, [(BufferRead, true)].into());
+    permissions.finish_load(
+        &ID.into(),
+        0,
+        Some(serde_json::from_str(SAVED).expect("saved grants")),
+    );
     assert!(!permissions.grants().allows(ID, BufferRead));
     store.read_with(cx, |store, cx| {
         assert!(cx.has_global::<PermissionStore>());
@@ -186,23 +248,52 @@ async fn command_and_permissions(cx: &mut TestAppContext) {
     exercise_extension(cx).await.expect("Lathe integration");
 }
 
+fn test_host(
+    app: &AppState,
+    store: &Entity<ExtensionStore>,
+    fs: &Arc<RealFs>,
+    root: &Path,
+    cx: &mut TestAppContext,
+) -> Arc<WasmHost> {
+    store.update(cx, |store, cx| {
+        store.wasm_host = WasmHost::new(
+            fs.clone(),
+            app.client.http_client(),
+            app.managed_resources.clone(),
+            ExtensionHostProxy::global(cx),
+            root.join("work"),
+            cx,
+        );
+        store.wasm_host.clone()
+    })
+}
+
+async fn build_fixtures() -> Result<PathBuf> {
+    let repo = util::dev_repo_root().context("test requires a checkout")?;
+    let target = repo.join("extensions/test-lathe-extension/target");
+    let output = util::command::new_command("cargo")
+        .current_dir(&repo)
+        .args(["build", "--target", "wasm32-wasip2", "--target-dir"])
+        .arg(&target)
+        .args(["-p", "test_lathe_extension", "-p", "zed_test_extension"])
+        .env("RUSTC_WRAPPER", "")
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(target.join("wasm32-wasip2/debug"))
+}
+
 async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     let (app, store) = setup(cx);
     thread_local! { static INITIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
     INITIALIZATIONS.set(0);
     let fs = RealFs::new(None, cx.executor());
     let work = tempfile::tempdir()?;
-    let host = store.update(cx, |store, cx| {
-        store.wasm_host = WasmHost::new(
-            fs.clone(),
-            app.client.http_client(),
-            app.managed_resources.clone(),
-            ExtensionHostProxy::global(cx),
-            work.path().join("work"),
-            cx,
-        );
-        store.wasm_host.clone()
-    });
+    let host = test_host(&app, &store, &fs, work.path(), cx);
     cx.update(|cx| {
         cx.set_global(LatheInitializer(|handle, cx| {
             INITIALIZATIONS.set(INITIALIZATIONS.get() + 1);
@@ -226,20 +317,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     assert_eq!(before.results.len(), 1);
 
     let repo = util::dev_repo_root().context("test requires a checkout")?;
-    let target = repo.join("extensions/test-lathe-extension/target");
-    let output = util::command::new_command("cargo")
-        .current_dir(&repo)
-        .args(["build", "--target", "wasm32-wasip2", "--target-dir"])
-        .arg(&target)
-        .args(["-p", "test_lathe_extension", "-p", "zed_test_extension"])
-        .env("RUSTC_WRAPPER", "")
-        .output()
-        .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let target = build_fixtures().await?;
     let async_cx = cx.to_async();
     let load = async |directory: &str, binary: &str| {
         let source = repo.join("extensions").join(directory);
@@ -249,10 +327,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
             source.join("extension.toml"),
             destination.join("extension.toml"),
         )?;
-        std::fs::copy(
-            target.join("wasm32-wasip2/debug").join(binary),
-            destination.join("extension.wasm"),
-        )?;
+        std::fs::copy(target.join(binary), destination.join("extension.wasm"))?;
         let manifest = ExtensionManifest::load(fs.clone(), &destination).await?;
         WasmExtension::load(&destination, &Arc::new(manifest), host.clone(), &async_cx).await
     };
@@ -312,9 +387,11 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
         assert!(left.action.partial_eq(&*right.action));
     }
     cx.simulate_accessibility_activation();
+    let source = fs.canonicalize(&work.path().join(ID)).await?;
     let mut state = State::new(
         ApiVersion::V0_1,
         ID.into(),
+        Some(source.clone()),
         MANIFEST,
         host.lathe_hooks.clone(),
     )?;
@@ -413,7 +490,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     assert!(prompts(cx).is_empty());
 
     let (restarted, _requests) = cx.update(|_, cx| Permissions::new(cx));
-    restarted.load_grants(&ID.into())?;
+    restarted.load_grants(&ID.into(), &source)?;
     assert!(restarted.grants().allows(ID, BufferRead));
     assert!(!restarted.grants().allows(ID, UiStatus));
 

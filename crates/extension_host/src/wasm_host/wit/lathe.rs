@@ -97,16 +97,30 @@ pub(in crate::wasm_host) async fn load_state(
     wasm_path: Option<PathBuf>,
 ) -> Result<Box<State>> {
     // The bytes-only loader has no source for declarations, so it gets none.
-    let manifest = if let Some(mut path) = wasm_path {
-        path.set_file_name("extension.toml");
-        host.fs
+    let (source, manifest) = if let Some(path) = wasm_path {
+        let directory = path.parent().context("missing extension directory")?;
+        let source = host
+            .fs
+            .canonicalize(directory)
+            .await
+            .with_context(|| format!("resolving {directory:?}"))?;
+        let path = source.join("extension.toml");
+        let manifest = host
+            .fs
             .load(&path)
             .await
-            .with_context(|| format!("loading {path:?}"))?
+            .with_context(|| format!("loading {path:?}"))?;
+        (Some(source), manifest)
     } else {
-        String::new()
+        (None, String::new())
     };
-    State::new(version, extension_id, &manifest, host.lathe_hooks.clone())
+    State::new(
+        version,
+        extension_id,
+        source,
+        &manifest,
+        host.lathe_hooks.clone(),
+    )
 }
 
 pub(super) async fn instantiate(

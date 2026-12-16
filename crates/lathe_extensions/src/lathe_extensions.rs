@@ -51,9 +51,7 @@ pub fn init(cx: &mut App) {
     cx.set_global(LatheInitializer(install));
     // An extension may be uninstalled without ever loading in this session.
     cx.subscribe(&ExtensionStore::global(cx), |_, event, cx| {
-        if let extension_host::Event::ExtensionUninstalled(id)
-        | extension_host::Event::DevExtensionReplaced(id) = event
-        {
+        if let extension_host::Event::ExtensionUninstalled(id) = event {
             Permissions::uninstall(id, cx);
         }
     })
