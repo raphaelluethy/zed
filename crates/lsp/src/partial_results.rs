@@ -75,8 +75,12 @@ impl PartialResults {
         if suffix != id.to_string() {
             return None;
         }
-        let items = params.get_mut("value")?.as_array_mut()?;
-        Some((RequestId::Int(id), std::mem::take(items)))
+        // Consume malformed chunks too, so they don't reach the work-done progress handler.
+        let items = match params.get_mut("value") {
+            Some(Value::Array(items)) => std::mem::take(items),
+            _ => Vec::new(),
+        };
+        Some((RequestId::Int(id), items))
     }
 
     pub(super) fn append(&mut self, items: Vec<Value>, message_bytes: usize) {
@@ -200,6 +204,19 @@ mod tests {
                 .finish::<Value>(r#"[{"name":"Car"},{"name":"Bus"}]"#)
                 .expect("complete response"),
             json!([{"name": "Car"}, {"name": "Bus"}]),
+        );
+    }
+
+    #[test]
+    fn partial_results_consume_non_array_chunks() {
+        let mut message = NotificationOrRequest {
+            id: None,
+            method: Progress::METHOD.into(),
+            params: Some(json!({"token": "zed/partial/3", "value": null})),
+        };
+        assert_eq!(
+            PartialResults::chunk(&mut message),
+            Some((RequestId::Int(3), Vec::new()))
         );
     }
 
