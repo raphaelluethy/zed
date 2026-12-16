@@ -81,6 +81,10 @@ pub struct ProjectSettingsContent {
     /// The list of custom Git hosting providers.
     pub git_hosting_providers: Option<ExtendingVec<GitHostingProviderConfig>>,
 
+    /// Extension IDs to suggest when opening this trusted project.
+    /// Only the worktree root's .zed/settings.json can recommend extensions.
+    pub recommended_extensions: Option<Vec<Arc<str>>>,
+
     /// Whether to disable all AI features in Zed.
     ///
     /// Default: false
@@ -91,6 +95,7 @@ crate::fallible_options::flattened_deserialize!(ProjectSettingsContent {
     sections: { all_languages, worktree },
     options: {
         terminal, context_server_timeout, load_direnv, git_hosting_providers, disable_ai,
+        recommended_extensions,
     },
     defaults: { lsp, dap, context_servers },
 });
