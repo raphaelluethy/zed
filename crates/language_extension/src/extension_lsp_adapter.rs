@@ -81,7 +81,7 @@ impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
         match &self.lsp_access {
             LspAccess::ViaLspStore(lsp_store) => {
                 if let Ok(stop_task) = lsp_store.update(cx, |lsp_store, cx| {
-                    lsp_store.stop_language_servers_for_buffers(
+                    lsp_store.shutdown_local_language_servers_for_buffers(
                         Vec::new(),
                         HashSet::from_iter([LanguageServerSelector::Name(
                             language_server_name.clone(),
@@ -96,7 +96,7 @@ impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
                 if let Ok(lsp_stores) = lsp_store_provider(cx) {
                     for lsp_store in lsp_stores {
                         lsp_store.update(cx, |lsp_store, cx| {
-                            let stop_task = lsp_store.stop_language_servers_for_buffers(
+                            let stop_task = lsp_store.shutdown_local_language_servers_for_buffers(
                                 Vec::new(),
                                 HashSet::from_iter([LanguageServerSelector::Name(
                                     language_server_name.clone(),

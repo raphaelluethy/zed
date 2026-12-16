@@ -47,3 +47,13 @@ The notification and KV store share a key made from the root path and explicit l
 A per-project guard prevents overlapping Install All runs across windows. Serial installs wait for each index reload, so N successful installs cost N index rebuilds.
 
 `extension_management.rs` limits lists to 100 entries. The gallery API doesn't search multiple exact IDs in one query, so for multiple IDs View Extensions fetches versions in batches of four and shows each ID's latest compatible release. Single IDs still use upstream's search. Neither path runs an update check.
+
+## EM1: Restart language servers after re-enabling an extension {#em1-lsp-reenable}
+
+Unloading an extension now shuts down its local servers without changing the user's start preferences. This also fixes an upstream bug: after an upgrade or reinstall, open buffers could not restart the server until the user restarted it manually. An explicit Stop Language Server still holds across reloads.
+
+- `crates/project/src/lsp_store.rs` (+1/−0) includes the fork's `lsp_store/extension_shutdown.rs` (+22/−0). It reuses local shutdown without writing an override.
+- `crates/language_extension/src/extension_lsp_adapter.rs` (+2/−2) uses that path for both workspace and headless unloads.
+- `crates/extension_host/src/extension_store_test.rs` (+123/−35) checks Gleam registration for open and new buffers, a development extension upgrade and an explicit stop.
+
+Clients no longer send `StopLanguageServers` to remote or collaboration hosts on unload. The host owns the server. A guest's settings should not stop it for everyone. A remote host removes the adapter when it syncs the active extension list, so shutdown waits for sync. Upstream's remote server still records its own stop override during removal. Re-enabling on that host still requires a manual restart.
