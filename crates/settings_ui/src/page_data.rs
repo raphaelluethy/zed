@@ -1,3 +1,5 @@
+mod pull_request_panel;
+
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
 use settings::{
@@ -7272,6 +7274,7 @@ fn panels_page() -> SettingsPage {
             terminal_panel_section(),
             outline_panel_section(),
             git_panel_section(),
+            pull_request_panel::section(),
             debugger_panel_section(),
             collaboration_panel_section(),
             agent_panel_section(),
