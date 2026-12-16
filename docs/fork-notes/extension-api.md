@@ -5,7 +5,10 @@
 Only a `lathe:api-version` custom section opts an extension into the Lathe
 host. The host requires Zed API 0.6 or later. It binds the 0.1 world for
 0.1.x and the full 0.2.0-alpha.5 `guest` world for 0.2.0. The marker does not
-encode prerelease labels, so the host checks the guest exports. See the
+encode prerelease labels. The host accepts an earlier alpha if its imports
+and exports are structurally compatible with alpha.5. It instantiates the
+component before rejecting an alpha with missing guest exports, but does not
+call the extension's initializer in that case. See the
 [WIT source and revision](../../crates/lathe_extension_host/wit/PROVENANCE.md).
 
 The host reads `lathe_capabilities` from the marked extension's `extension.toml`.
@@ -27,7 +30,7 @@ Check these upstream files when syncing:
 - `crates/extension/src/extension_builder.rs` preserves `lathe:api-version`
   when stripping custom sections. Upstream strips unknown markers by design.
 - `crates/extension_host/src/wasm_host.rs` checks both markers in one pass,
-  forwards the Wasm path for marked loads and holds the lazy hook and optional
+  forwards the Wasm path for marked loads and holds the hook handle and optional
   store state. Keep its loader in sync with the public Zed version parser
   re-exported from `extension`.
 - `crates/extension_host/src/wasm_host/wit.rs` routes marked components to

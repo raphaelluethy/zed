@@ -47,7 +47,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wit::Extension;
 
 pub struct WasmHost {
-    pub lathe_hooks: LazyLock<HookHandle>,
+    pub lathe_hooks: HookHandle,
     engine: Engine,
     release_channel: ReleaseChannel,
     http_client: Arc<dyn HttpClient>,
@@ -584,7 +584,7 @@ impl WasmHost {
         let extension_settings = ExtensionSettings::get_global(cx);
 
         Arc::new(Self {
-            lathe_hooks: LazyLock::new(HookHandle::default),
+            lathe_hooks: HookHandle::default(),
             engine: wasm_engine(cx.background_executor()),
             fs,
             work_dir,
