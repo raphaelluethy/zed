@@ -65,7 +65,11 @@ impl PartialResults {
         })
     }
 
-    pub(super) fn chunk(message: &mut NotificationOrRequest) -> Option<(RequestId, Vec<Value>)> {
+    /// Returns the request a `$/progress` message streams results for, with its items
+    /// unless the chunk is malformed. Callers consume both kinds.
+    pub(super) fn chunk(
+        message: &mut NotificationOrRequest,
+    ) -> Option<(RequestId, Option<Vec<Value>>)> {
         if message.id.is_some() || message.method != Progress::METHOD {
             return None;
         }
@@ -75,11 +79,10 @@ impl PartialResults {
         if suffix != id.to_string() {
             return None;
         }
-        // Consume malformed chunks too, so they don't reach the work-done progress handler.
-        let items = match params.get_mut("value") {
-            Some(Value::Array(items)) => std::mem::take(items),
-            _ => Vec::new(),
-        };
+        let items = params
+            .get_mut("value")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take);
         Some((RequestId::Int(id), items))
     }
 
@@ -216,7 +219,7 @@ mod tests {
         };
         assert_eq!(
             PartialResults::chunk(&mut message),
-            Some((RequestId::Int(3), Vec::new()))
+            Some((RequestId::Int(3), None))
         );
     }
 

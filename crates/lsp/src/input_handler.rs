@@ -252,11 +252,13 @@ impl LspStdoutHandler {
                     if let Ok(message) = &mut request
                         && let Some((id, items)) = PartialResults::chunk(message)
                     {
-                        if let Some(partial_results) = response_handlers
-                            .lock()
-                            .as_mut()
-                            .and_then(|handlers| handlers.get_mut(&id))
-                            .and_then(|handler| handler.partial_results.as_mut())
+                        // Malformed chunks are consumed without counting as results.
+                        if let Some(items) = items
+                            && let Some(partial_results) = response_handlers
+                                .lock()
+                                .as_mut()
+                                .and_then(|handlers| handlers.get_mut(&id))
+                                .and_then(|handler| handler.partial_results.as_mut())
                         {
                             partial_results.append(items, message_len);
                         }
