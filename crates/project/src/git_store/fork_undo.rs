@@ -323,10 +323,8 @@ impl Repository {
             let backend = local.backend.clone();
             let current = Stop::read(&*backend).await?;
             let head = backend.undo_head().await?;
-            // Continue can apply more commits after a manual resolution. Undo only
-            // what Zed applies after that commit, never the manual commit itself.
-            let manual_commit = head.reference == recorded_head.reference
-                && head.oid != recorded_head.oid
+            // A reset or manual commit can clear the marker but leave the sequencer.
+            let sequencer_resume = head.reference == recorded_head.reference
                 && matches!(
                     stop.operation,
                     GitOperation::CherryPick | GitOperation::Revert
@@ -334,13 +332,14 @@ impl Repository {
                 && current.as_ref().is_some_and(|current| {
                     current.operation == stop.operation && current.marker.is_none()
                 });
-            if !manual_commit && (current != Some(stop) || head != recorded_head) {
+            if !sequencer_resume && (current != Some(stop) || head != recorded_head) {
                 log.borrow_mut().pop_back();
                 return job(local).await;
             }
+            let manual_commit = sequencer_resume && head.oid != recorded_head.oid;
             let outcome = job(local).await;
             let after = backend.undo_head().await?;
-            if outcome.is_err() && after == recorded_head {
+            if outcome.is_err() && after == head {
                 return outcome;
             }
             let entry = log

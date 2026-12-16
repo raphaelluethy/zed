@@ -18,8 +18,12 @@ A failed undo keeps the entry for retry.
 A failed pick or revert keeps one entry while Git's sequencer is active,
 even if the first commit failed. If Git could not apply a commit, Continue
 refuses to drop it. Skip explicitly drops that commit and updates the entry.
-After a manual resolution commit, Continue can resume, and undo preserves
-that commit. Abort in Zed removes the entry. An external `--quit` keeps only
+If you commit a resolution manually and then use Continue, undo returns to
+your manual commit. You can no longer undo earlier picks in that sequence
+through Zed. If `git reset --merge` clears the conflict without moving HEAD,
+Skip keeps one undo entry for the entire sequence.
+
+Abort in Zed removes the entry. An external `--quit` keeps only
 applied changes, and an external abort after partial progress fails the
 expected-tip check. Errors never trigger a success toast.
 
