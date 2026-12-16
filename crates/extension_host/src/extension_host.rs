@@ -1419,22 +1419,20 @@ impl ExtensionStore {
                 continue;
             };
             grammars_to_remove.extend(extension.manifest.grammars.keys().cloned());
-            let disabled = new_index
-                .extensions
-                .get(extension_id)
-                .is_some_and(|entry| entry.disabled);
+            let remove = match new_index.extensions.get(extension_id) {
+                Some(entry) if entry.disabled => {
+                    ExtensionHostProxy::remove_disabled_language_server
+                }
+                _ => ExtensionHostProxy::remove_language_server,
+            };
             for (language_server_name, config) in &extension.manifest.language_servers {
                 for language in config.languages() {
-                    server_removal_tasks.push(if disabled {
-                        self.proxy.remove_disabled_language_server(
-                            &language,
-                            language_server_name,
-                            cx,
-                        )
-                    } else {
-                        self.proxy
-                            .remove_language_server(&language, language_server_name, cx)
-                    });
+                    server_removal_tasks.push(remove(
+                        &self.proxy,
+                        &language,
+                        language_server_name,
+                        cx,
+                    ));
                 }
             }
 

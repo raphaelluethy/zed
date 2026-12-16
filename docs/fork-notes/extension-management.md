@@ -56,8 +56,8 @@ Upgrades and uninstalls send `StopLanguageServers` to remote and collaboration h
 
 On SSH remotes running upstream's pinned remote server, the server's own extension sync still records that override when it removes the adapter. Re-enabling the extension there requires a manual language server restart.
 
-- `crates/extension_host/src/extension_host.rs` (+14/−5) selects the disable path only for an extension that remains installed but inactive.
+- `crates/extension_host/src/extension_host.rs` (+8/−1) selects the disable path only for an extension that remains installed but inactive.
 - `crates/extension/src/extension_host_proxy.rs` (+22/−0) adds and forwards `remove_disabled_language_server`. Its default delegates to ordinary removal.
-- `crates/language_extension/src/extension_lsp_adapter.rs` (+47/−40) shares adapter removal between both paths and tells each store whether to forward the stop.
-- `crates/project/src/lsp_store.rs` (+1/−0) includes the fork's `lsp_store/extension_shutdown.rs` (+29/−0). It shuts down local servers without writing an override and reuses upstream's remote stop request.
+- `crates/language_extension/src/extension_lsp_adapter.rs` (+15/−2) keeps the existing workspace and headless removal paths and delegates disable to the fork's `extension_lsp_adapter/disabled.rs`.
+- `crates/project/src/lsp_store.rs` (+1/−0) includes the fork's `lsp_store/extension_shutdown.rs` (+30/−0). It shuts down local servers without writing an override and reuses upstream's remote stop request.
 - `crates/extension_host/src/extension_store_test.rs` (+5/−2) appends the local checks after upstream's reload and explicit restart. The fork's `extension_store_test/activation/language_servers.rs` checks registration for open and new Gleam buffers, an explicit stop and the requests a mock host receives.
