@@ -1,20 +1,19 @@
 use super::*;
-use crate::commit_context_menu::{CommitContextMenuData, CommitContextMenuSource};
+use crate::commit_context_menu::CommitContextMenuSource;
 use git::{Oid, repository::RangeDiffTooLarge};
 use ui::{ContextMenuEntry, DocumentationSide};
 
-impl CommitContextMenuData {
+impl CommitContextMenuSource {
     pub(crate) fn add_compare_entry(
-        &self,
+        self,
         menu: ContextMenu,
-        source: CommitContextMenuSource,
         repository: Option<&WeakEntity<Repository>>,
         workspace: &WeakEntity<Workspace>,
         cx: &App,
     ) -> ContextMenu {
-        if source != CommitContextMenuSource::GitGraph {
+        let Self::GitGraph(pair) = self else {
             return menu;
-        }
+        };
         let entry = ContextMenuEntry::new("Compare Commits");
         let local_repository = repository.filter(|repository| {
             repository
@@ -22,7 +21,7 @@ impl CommitContextMenuData {
                 .and_then(|repository| repository.read(cx).git_store())
                 .is_some_and(|store| store.read(cx).is_local())
         });
-        let Some((repository, pair)) = local_repository.zip(self.comparison_pair) else {
+        let Some((repository, pair)) = local_repository.zip(pair) else {
             let hint = if local_repository.is_none() {
                 "Comparing commits is only available in local repositories."
             } else if cx.platform_info().is_mac() {
@@ -132,6 +131,16 @@ impl CommitView {
                 pane.add_item(Box::new(view), true, true, None, window, cx);
             }
         });
+    }
+
+    pub(super) fn multibuffer_for_split(&self, cx: &mut App) -> Entity<MultiBuffer> {
+        if self.comparison.is_some() {
+            // Swap clears excerpts, so only the underlying buffers and diffs can be shared.
+            self.multibuffer
+                .update(cx, |buffer, cx| cx.new(|cx| buffer.clone(cx)))
+        } else {
+            self.multibuffer.clone()
+        }
     }
 
     pub(super) fn split_loading_comparison(
@@ -283,6 +292,47 @@ mod tests {
     use super::*;
     use crate::commit_view::tests::{init_test, open_test_commit_view};
     use gpui::TestAppContext;
+    use url::Url;
+
+    struct TestProvider;
+
+    impl git::GitHostingProvider for TestProvider {
+        fn name(&self) -> String {
+            "GitHub".into()
+        }
+
+        fn base_url(&self) -> Url {
+            Url::parse("https://example.org").expect("test URL")
+        }
+
+        fn build_commit_permalink(
+            &self,
+            _: &ParsedGitRemote,
+            _: BuildCommitPermalinkParams,
+        ) -> Url {
+            self.base_url()
+        }
+
+        fn build_permalink(&self, _: ParsedGitRemote, _: git::BuildPermalinkParams) -> Url {
+            self.base_url()
+        }
+
+        fn supports_avatars(&self) -> bool {
+            false
+        }
+
+        fn format_line_number(&self, line: u32) -> String {
+            line.to_string()
+        }
+
+        fn format_line_numbers(&self, start: u32, end: u32) -> String {
+            format!("{start}-{end}")
+        }
+
+        fn parse_remote_url(&self, _: &str) -> Option<ParsedGitRemote> {
+            None
+        }
+    }
 
     #[gpui::test]
     async fn comparison_toolbar_hides_single_commit_actions(cx: &mut TestAppContext) {
@@ -290,7 +340,7 @@ mod tests {
         let (view, cx) = open_test_commit_view(None, cx).await;
         view.update(cx, |view, _| {
             view.remote = Some(GitRemote {
-                host: Arc::new(git_hosting_providers::Github::public_instance()),
+                host: Arc::new(TestProvider),
                 owner: "owner".into(),
                 repo: "repo".into(),
             });
@@ -347,21 +397,10 @@ mod tests {
             store.active_repository().expect("remote repository")
         });
         let pair = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("commit ID"));
-        let commit = CommitContextMenuData {
-            sha: pair[1],
-            comparison_pair: Some(pair),
-            tag_names: Vec::new(),
-        };
         let menu = cx.update(|window, cx| {
             ContextMenu::build(window, cx, |menu, _, cx| {
-                commit
-                    .add_compare_entry(
-                        menu,
-                        CommitContextMenuSource::GitGraph,
-                        Some(&repository.downgrade()),
-                        &workspace,
-                        cx,
-                    )
+                CommitContextMenuSource::GitGraph(Some(pair))
+                    .add_compare_entry(menu, Some(&repository.downgrade()), &workspace, cx)
                     .entry("Copy SHA", None, |_, _| {})
             })
         });

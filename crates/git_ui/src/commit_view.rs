@@ -1481,13 +1481,7 @@ impl Item for CommitView {
         };
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
-        let multibuffer = if self.comparison.is_some() {
-            // Swap clears excerpts, so only the underlying buffers and diffs can be shared.
-            self.multibuffer
-                .update(cx, |buffer, cx| cx.new(|cx| buffer.clone(cx)))
-        } else {
-            self.multibuffer.clone()
-        };
+        let multibuffer = self.multibuffer_for_split(cx);
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
             let editor = cx.new({

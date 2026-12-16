@@ -58,14 +58,20 @@ impl GitGraph {
         })
     }
 
-    pub(super) fn mark_color(&self, index: usize, cx: &App) -> Option<Hsla> {
-        if self.marked_commits.is_empty() {
-            return None;
-        }
-        let commit = self.graph_data.commits.get(index)?;
-        self.marked_commits
-            .contains(&commit.data.sha)
-            .then(|| cx.theme().colors().element_selection_background)
+    pub(super) fn rows_with_marks(&self, range: Range<usize>) -> Vec<(Rc<CommitEntry>, bool)> {
+        self.graph_data.commits[range]
+            .iter()
+            .map(|row| (row.clone(), self.marked_commits.contains(&row.data.sha)))
+            .collect()
+    }
+
+    pub(super) fn is_marked(&self, index: usize) -> bool {
+        !self.marked_commits.is_empty()
+            && self
+                .graph_data
+                .commits
+                .get(index)
+                .is_some_and(|row| self.marked_commits.contains(&row.data.sha))
     }
 
     pub(super) fn marked_graph(&self, cx: &Context<Self>) -> Option<Entity<Self>> {

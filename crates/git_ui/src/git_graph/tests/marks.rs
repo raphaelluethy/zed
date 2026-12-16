@@ -41,15 +41,15 @@ async fn marks_follow_commits_when_head_moves(cx: &mut TestAppContext) {
     click_row(&graph, 0, secondary, cx);
     set_linear_history(&fs, &[fourth, third, second, first]);
     reload_git_graph(&project, &graph, cx).await;
-    graph.read_with(cx, |graph, cx| {
+    graph.read_with(cx, |graph, _| {
         assert_eq!(
             graph.selected_commits(),
             &HashSet::from_iter([first, third])
         );
-        assert!(graph.mark_color(0, cx).is_none());
-        assert!(graph.mark_color(1, cx).is_some());
-        assert!(graph.mark_color(2, cx).is_none());
-        assert!(graph.mark_color(3, cx).is_some());
+        assert!(!graph.is_marked(0));
+        assert!(graph.is_marked(1));
+        assert!(!graph.is_marked(2));
+        assert!(graph.is_marked(3));
     });
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
@@ -176,18 +176,31 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
                 .menu
                 .clone()
         });
-        context_menu.update_in(cx, |menu, window, cx| {
+        let pending_split = context_menu.update_in(cx, |menu, window, cx| {
             menu.select_first(&SelectFirst, window, cx);
             assert_eq!(menu.selected_index(), Some(1), "View Diff");
             menu.select_next(&SelectNext, window, cx);
             assert_eq!(menu.selected_index() == Some(2), enabled, "Compare Commits");
             if enabled && graph.read(cx).selected_commits().contains(&base) {
                 menu.confirm(&menu::Confirm, window, cx);
+                let item = pane.read(cx).active_item().expect("loading comparison");
+                Some(item.clone_on_split(None, window, cx))
             } else {
                 menu.cancel(&Cancel, window, cx);
+                None
             }
         });
         cx.run_until_parked();
+        if let Some(split) = pending_split {
+            let split = split.await.expect("split during load");
+            cx.update(|_, cx| {
+                let editor = split.act_as::<Editor>(cx).expect("split editor");
+                let buffer = editor.read(cx).buffer().read(cx);
+                assert_eq!(buffer.snapshot(cx).diff_hunks().count(), 1);
+                let file = buffer.all_buffers_iter().next().expect("loaded file");
+                assert_eq!(file.read(cx).text(), "after\n");
+            });
+        }
     }
 
     let (slot, item) = pane.read_with(cx, |pane, _| {
@@ -210,9 +223,18 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
                 view.read(cx).tab_content_text(0, cx).as_ref(),
                 format!("{} → {}", base.display_short(), head.display_short())
             );
-            let buffers = editor.read(cx).buffer().read(cx).all_buffers();
+            let editor = editor.read(cx);
+            let buffers = editor.buffer().read(cx).all_buffers();
             assert_eq!(buffers.len(), 1);
-            assert_eq!(buffers.iter().next().expect("file").read(cx).text(), text);
+            let file = buffers.iter().next().expect("file").read(cx);
+            assert_eq!(file.text(), text);
+            assert_eq!(
+                editor.status_for_buffer_id(file.remote_id(), cx),
+                Some(FileStatus::Tracked(TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Unmodified,
+                }))
+            );
         });
     };
     check(base, head, "after\n", cx);
@@ -261,8 +283,14 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
         let source = source.read(cx);
         let target = target.read(cx);
         assert_eq!(source.all_buffers(), target.all_buffers());
+        assert_eq!(source.snapshot(cx).diff_hunks().count(), 1);
+        assert_eq!(target.snapshot(cx).diff_hunks().count(), 1);
         let file = source.all_buffers_iter().next().expect("file");
         let id = file.read(cx).remote_id();
+        assert_eq!(
+            editor.read(cx).status_for_buffer_id(id, cx),
+            copy_editor.read(cx).status_for_buffer_id(id, cx)
+        );
         assert_eq!(
             source.diff_for(id).expect("source diff"),
             target.diff_for(id).expect("split diff")

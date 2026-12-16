@@ -28,13 +28,12 @@ pub(crate) const CUSTOM_GIT_COMMANDS_DOCS_SLUG: &str = "tasks#custom-git-command
 
 pub(crate) struct CommitContextMenuData {
     pub(crate) sha: Oid,
-    pub(crate) comparison_pair: Option<[Oid; 2]>,
     pub(crate) tag_names: Vec<SharedString>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitContextMenuSource {
-    GitGraph,
+    GitGraph(Option<[Oid; 2]>),
     GitPanel,
 }
 
@@ -85,7 +84,7 @@ pub(crate) fn commit_context_menu(
                     );
                 }
             })
-            .map(|menu| commit.add_compare_entry(menu, source, repository.as_ref(), &workspace, cx))
+            .map(|menu| source.add_compare_entry(menu, repository.as_ref(), &workspace, cx))
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
