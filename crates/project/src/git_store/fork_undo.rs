@@ -86,7 +86,13 @@ pub struct RecordedOutcome {
     pub undo: oneshot::Receiver<UndoId>,
 }
 
-pub(super) type UndoLog = Rc<RefCell<VecDeque<UndoEntry>>>;
+type Entries = Rc<RefCell<VecDeque<UndoEntry>>>;
+
+#[derive(Default)]
+pub(super) struct UndoLog {
+    entries: Entries,
+    quit: Option<Subscription>,
+}
 
 #[derive(Clone)]
 enum Restore {
@@ -222,7 +228,7 @@ impl RestoreTip {
 }
 
 impl UndoEntry {
-    fn discard_external_stop(log: &UndoLog) -> Result<()> {
+    fn discard_external_stop(log: &Entries) -> Result<()> {
         // An external continue or abort has no trustworthy post-operation SHA.
         let mut log = log.borrow_mut();
         if log.pop_back_if(|entry| entry.pending.is_some()).is_some() {
@@ -238,7 +244,7 @@ impl UndoEntry {
     }
 
     async fn record(
-        log: &UndoLog,
+        log: &Entries,
         id: UndoId,
         restore: Restore,
         backend: &dyn GitRepository,
@@ -301,10 +307,10 @@ impl Repository {
         if let Some(rejection) = self.reject_remote_mutation() {
             return rejection;
         }
-        let log = self.undo_log.get_or_insert_default().clone();
+        let log = self.undo_log.get_or_insert_default().entries.clone();
         let id = UndoId(self.job_id);
         let repository = cx.weak_entity();
-        let async_cx = cx.to_async();
+        let mut async_cx = cx.to_async();
         self.local_mutation(
             "run_recorded",
             operation.label().into(),
@@ -321,7 +327,7 @@ impl Repository {
                 }
                 let (ready, undo) = oneshot::channel();
                 if let RecordedOperation::Discard(paths) = operation {
-                    let backup = discard::run(local, paths, repository, &async_cx).await?;
+                    let backup = discard::run(local, paths, repository, &mut async_cx).await?;
                     let outcome = Ok(OperationOutcome::Completed);
                     UndoEntry::record(
                         &log,
@@ -404,7 +410,7 @@ impl Repository {
         cx: &mut Context<Self>,
         job: impl AsyncFnOnce(LocalRepositoryState) -> Result<OperationOutcome> + 'static,
     ) -> oneshot::Receiver<Result<OperationOutcome>> {
-        let log = self.undo_log.clone();
+        let log = self.undo_log.as_ref().map(|log| log.entries.clone());
         self.local_mutation(description, status, cx, async move |local| {
             let Some(log) = log else {
                 return job(local).await;
@@ -466,7 +472,7 @@ impl Repository {
         expected: Option<UndoId>,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
-        let log = self.undo_log.clone();
+        let log = self.undo_log.as_ref().map(|log| log.entries.clone());
         let repository = cx.weak_entity();
         let async_cx = cx.to_async();
         self.local_mutation(
@@ -531,7 +537,10 @@ impl Repository {
                         }
                     }
                 }
-                log.borrow_mut().remove(position);
+                let removed = log.borrow_mut().remove(position);
+                if let Some(Restore::Discard(backup)) = removed.map(|entry| entry.restore) {
+                    DiscardBackup::delete_refs([backup.as_ref()]).await;
+                }
                 Ok(())
             },
         )

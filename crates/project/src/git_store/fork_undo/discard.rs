@@ -19,9 +19,28 @@ impl std::fmt::Display for DiscardRefusal {
 
 impl std::error::Error for DiscardRefusal {}
 
+impl UndoLog {
+    fn release_backups(&self) -> Task<()> {
+        DiscardBackup::delete_refs(self.entries.borrow().iter().filter_map(|entry| {
+            match &entry.restore {
+                Restore::Discard(backup) if Arc::strong_count(backup) == 1 => Some(backup.as_ref()),
+                _ => None,
+            }
+        }))
+    }
+}
+
+impl Drop for UndoLog {
+    fn drop(&mut self) {
+        if self.quit.is_some() {
+            self.release_backups().detach();
+        }
+    }
+}
+
 impl Repository {
     pub fn drop_discard_undo(&mut self, id: UndoId, cx: &mut Context<Self>) {
-        let Some(log) = self.undo_log.clone() else {
+        let Some(log) = self.undo_log.as_ref().map(|log| log.entries.clone()) else {
             return;
         };
         let job = self.local_mutation(
@@ -68,19 +87,51 @@ pub(super) async fn run(
     local: LocalRepositoryState,
     paths: DiscardPaths,
     repository: WeakEntity<Repository>,
-    cx: &AsyncApp,
+    cx: &mut AsyncApp,
 ) -> Result<DiscardBackup> {
-    repository.read_with(cx, |repository, cx| {
-        repository.check_discard_buffers(paths.iter(), cx)
+    let first = repository.read_with(cx, |repository, cx| {
+        repository.check_discard_buffers(paths.iter(), cx)?;
+        anyhow::Ok(
+            repository
+                .undo_log
+                .as_ref()
+                .is_none_or(|log| log.quit.is_none()),
+        )
     })??;
     let backup = local.backend.backup_discard(paths).await?;
-    let reference = backup.reference().to_owned();
-    let result = async {
-        let root = repository.read_with(cx, |repository, cx| {
+    let preflight = async {
+        if first {
+            let mut lock = backup.start_session().await?;
+            repository.update(cx, |repository, cx| {
+                repository.undo_log.get_or_insert_default().quit =
+                    Some(cx.on_app_quit(move |repository, _| {
+                        let cleanup = repository.undo_log.as_ref().map(UndoLog::release_backups);
+                        let lock = lock.take();
+                        async move {
+                            if let Some(cleanup) = cleanup {
+                                cleanup.await;
+                            }
+                            drop(lock);
+                        }
+                    }));
+            })?;
+        }
+        repository.read_with(cx, |repository, cx| {
             repository.check_discard_buffers(backup.paths().iter(), cx)?;
             anyhow::Ok(repository.work_directory_abs_path.clone())
-        })??;
-        cx.background_spawn(async move {
+        })?
+    }
+    .await;
+    let root = match preflight {
+        Ok(root) => root,
+        Err(error) => {
+            DiscardBackup::delete_refs([&backup]).await;
+            return Err(error);
+        }
+    };
+    let reference = backup.reference().to_owned();
+    let result = cx
+        .background_spawn(async move {
             let LocalRepositoryState { backend, fs, .. } = local;
             let paths = backup.paths();
             // Use the same environment as the backup. Project overrides like
@@ -112,8 +163,6 @@ pub(super) async fn run(
             }
             backup.finish().await
         })
-        .await
-    }
-    .await;
+        .await;
     result.map_err(|error| anyhow!("Discard failed: {error:#}. Backup kept at {reference}"))
 }

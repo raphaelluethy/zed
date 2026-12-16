@@ -218,6 +218,30 @@ async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+async fn discard_failed_preflight_removes_backup(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(path.join("file"), "raw").expect("write");
+    std::fs::create_dir(path.join(".git/zed-discard.lock"))
+        .expect("block session setup after backup");
+    let discard = RecordedOperation::Discard(DiscardPaths {
+        untracked: vec![repo_path("file")],
+        ..Default::default()
+    });
+    repository
+        .update(cx, |repository, cx| repository.run_recorded(discard, cx))
+        .await
+        .expect("discard job")
+        .expect_err("blocked");
+    assert_eq!(std::fs::read(path.join("file")).expect("file"), b"raw");
+    assert!(
+        git(path, &["for-each-ref", "refs/zed/discard"])
+            .await
+            .is_empty()
+    );
+}
+
+#[gpui::test]
 async fn discard_bulk_trash_round_trip(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();

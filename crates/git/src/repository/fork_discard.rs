@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::sync::atomic::Ordering;
 use tempfile::{NamedTempFile, TempPath};
 use util::paths::PathExt as _;
@@ -161,7 +162,9 @@ impl DiscardBackup {
         if let Some(tip) = &head {
             ensure!(git.undo_head().await? == *tip, "HEAD changed during backup");
         }
-        let reference = format!("refs/zed/discard/{}", Uuid::new_v4());
+        let mut hash = DefaultHasher::new();
+        git.git_directory.canonicalize()?.hash(&mut hash);
+        let reference = format!("refs/zed/discard/{:016x}/{}", hash.finish(), Uuid::new_v4());
         ensure_revision_is_not_an_option(&commit)?;
         git.run(&["update-ref", "--no-deref", &reference, &commit, ""])
             .await?;
@@ -175,6 +178,57 @@ impl DiscardBackup {
             before,
             after: None,
             keep: AtomicBool::new(false),
+        })
+    }
+
+    pub fn start_session(&self) -> Task<Result<Option<fs::File>>> {
+        let git = self.git.clone();
+        let reference = self.reference.clone();
+        self.git.executor.spawn(async move {
+            // Other windows or processes may still own entries older than a week.
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(git.git_directory.join("zed-discard.lock"))?;
+            match file.try_lock() {
+                Ok(()) => {
+                    git.sweep_discard_refs(&reference).await.log_err();
+                    file.unlock()?;
+                }
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(error))
+                    if error.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            file.try_lock_shared()
+                .context("Another window is cleaning discard backups. Try again")?;
+            Ok(Some(file))
+        })
+    }
+
+    pub fn delete_refs<'a>(backups: impl IntoIterator<Item = &'a Self>) -> Task<()> {
+        let mut git = None;
+        let mut input = String::new();
+        for backup in backups {
+            if !backup.keep.swap(true, Ordering::AcqRel) {
+                git = Some(backup.git.clone());
+                input.push_str(&format!("delete {} {}\n", backup.reference, backup.commit));
+            }
+        }
+        let Some(git) = git else {
+            return Task::ready(());
+        };
+        git.executor.clone().spawn(async move {
+            if git.git_directory.exists() {
+                git.discard_input(&["update-ref", "--no-deref", "--stdin"], input.as_bytes())
+                    .await
+                    .log_err();
+            }
         })
     }
 
@@ -331,32 +385,45 @@ impl DiscardBackup {
 
 impl Drop for DiscardBackup {
     fn drop(&mut self) {
-        if self.after.is_none() || self.kept_for_recovery() {
-            return;
+        if self.after.is_some() && !self.kept_for_recovery() {
+            Self::delete_refs([&*self]).detach();
         }
-        let git = self.git.clone();
-        let reference = std::mem::take(&mut self.reference);
-        let commit = self.commit;
-        self.git
-            .executor
-            .spawn(async move {
-                if git.git_directory.exists() {
-                    git.run(&[
-                        "update-ref",
-                        "--no-deref",
-                        "-d",
-                        &reference,
-                        &commit.to_string(),
-                    ])
-                    .await
-                    .log_err();
-                }
-            })
-            .detach();
     }
 }
 
 impl GitBinary {
+    async fn sweep_discard_refs(&self, live: &str) -> Result<()> {
+        let (prefix, _) = live.rsplit_once('/').context("Invalid backup ref")?;
+        let cutoff = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs()
+            .saturating_sub(7 * 86400);
+        let refs = self
+            .run(&[
+                "for-each-ref",
+                "--format=%(committerdate:unix) %(refname) %(objectname)",
+                prefix,
+            ])
+            .await?;
+        let mut input = String::new();
+        for line in refs.lines() {
+            let Some((timestamp, name_and_oid)) = line.split_once(' ') else {
+                continue;
+            };
+            let Some((name, _)) = name_and_oid.split_once(' ') else {
+                continue;
+            };
+            if name != live && timestamp.parse::<u64>().is_ok_and(|time| time < cutoff) {
+                input.push_str(&format!("delete {name_and_oid}\n"));
+            }
+        }
+        if !input.is_empty() {
+            self.discard_input(&["update-ref", "--no-deref", "--stdin"], input.as_bytes())
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn discard_tree(&self, files: &Files) -> Result<String> {
         self.run(&["read-tree", "--empty"]).await?;
         let mut input = String::new();

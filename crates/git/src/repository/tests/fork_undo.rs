@@ -108,6 +108,59 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
 }
 
 #[gpui::test]
+async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git_init_repo(path);
+    fs::write(path.join("file"), "raw").expect("file");
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("repository");
+    let backup = repository
+        .backup_discard(DiscardPaths {
+            untracked: vec![repo_path("file")],
+            ..Default::default()
+        })
+        .await
+        .expect("backup");
+    let live = backup.reference();
+    let (prefix, _) = live.rsplit_once('/').expect("namespace");
+    let old = format!("{prefix}/old");
+    let recent = format!("{prefix}/recent");
+    let other = "refs/zed/discard/other/old";
+    let output = std::process::Command::new("git")
+        .current_dir(path)
+        .args(["commit-tree", &format!("{live}^{{tree}}"), "-m", "old"])
+        .envs(checkpoint_author_envs())
+        .env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+        .output()
+        .expect("create old commit");
+    assert!(output.status.success());
+    let oid = String::from_utf8(output.stdout).expect("oid");
+    for name in [old.as_str(), other] {
+        git_command(path, ["update-ref", name, oid.trim()]);
+    }
+    git_command(path, ["update-ref", &recent, live]);
+    let lock = fs::File::create(path.join(".git/zed-discard.lock")).expect("lock");
+    lock.try_lock_shared().expect("shared lock");
+    drop(backup.start_session().await.expect("second session"));
+    assert_eq!(git_command_output(path, ["rev-parse", &old]), oid.trim());
+    drop(lock);
+    let _session = backup.start_session().await.expect("first session");
+    let refs = git_command_output(
+        path,
+        ["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    );
+    assert_eq!(
+        refs.lines().collect::<HashSet<_>>(),
+        HashSet::from([live, recent.as_str(), other])
+    );
+    DiscardBackup::delete_refs([&backup]).await;
+    assert!(git_command_output(path, ["for-each-ref", live]).is_empty());
+}
+
+#[gpui::test]
 async fn discard_added_before_initial_commit(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("create repository");
