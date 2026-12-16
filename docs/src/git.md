@@ -268,9 +268,9 @@ To stash only tracked changes and leave untracked files in place, use the {#acti
 
 The Git Panel's overflow menu offers whichever of these matches the current **Group By** mode: **Stash Tracked** when grouping by Tracked & Untracked, and **Stash Staged** when grouping by Staged & Unstaged. **Stash All** is always available.
 
-To stash selected files, resolve any merge conflicts first. Mark files or folders in the Git Panel's Changes list, right-click a marked row, and choose **Stash Selected Files**. Git includes selected untracked files and both staged and unstaged changes to selected files. Git leaves other staged changes in place but also includes them in the stash.
+To stash selected files, resolve and stage any merge conflicts first. Mark files or folders in the Git Panel's Changes list, right-click a marked row, and choose **Stash Selected Files**. Git includes selected untracked files and both staged and unstaged changes to selected files. Git leaves other staged changes in place but also includes them in the stash.
 
-If a selected path starts with `:` or contains `*`, `?`, `[` or a literal backslash, Zed stops before stashing because Git could match other files.
+If a selected path starts with `:` or contains `*`, `?`, `[` or a literal backslash, Zed stops before stashing because Git could match other files. This includes Next.js paths such as `pages/[id].tsx` until Zed can pass paths literally to Git.
 
 Each of these actions first prompts for an optional stash name. Confirming with an empty prompt lets git generate its usual `WIP on ...` description.
 

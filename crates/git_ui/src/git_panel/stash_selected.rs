@@ -1,4 +1,7 @@
 use super::*;
+use workspace::workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError};
+
+const CONFLICT_MESSAGE: &str = "Resolve and stage all merge conflicts before stashing files.";
 
 actions!(
     git_panel,
@@ -15,7 +18,7 @@ pub(super) struct Selection {
 
 impl Selection {
     pub(super) fn stash(
-        self,
+        mut self,
         repository: &mut Repository,
         message: Option<String>,
         cx: &mut Context<Repository>,
@@ -25,20 +28,56 @@ impl Selection {
                 "The active repository changed. Select the files again."
             )));
         }
+        if repository.status_summary().conflict > 0 {
+            return Task::ready(Err(anyhow::anyhow!(CONFLICT_MESSAGE)));
+        }
+
+        // FileStatus::has_changes misses type changes, such as a file becoming a symlink.
+        const UNCHANGED: FileStatus = FileStatus::worktree(git::status::StatusCode::Unmodified);
+        self.paths.retain(|path| {
+            repository
+                .status_for_path(path)
+                .is_some_and(|entry| !matches!(entry.status, FileStatus::Ignored | UNCHANGED))
+        });
+        // Git treats an empty pathspec as a request to stash everything.
+        if self.paths.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "The selected files have no changes to stash."
+            )));
+        }
         repository.stash_entries(self.paths, message, cx)
     }
 }
 
+struct StashWarning(SharedString);
+
+impl WorkspaceError for StashWarning {
+    fn primary_message(&self) -> SharedString {
+        self.0.clone()
+    }
+
+    fn primary_action(&self) -> ErrorAction {
+        ErrorAction::dismiss()
+    }
+
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Warning
+    }
+}
+
 impl GitPanel {
-    fn show_stash_selection_error(
-        &self,
-        message: impl Into<std::borrow::Cow<'static, str>>,
-        cx: &mut App,
-    ) {
+    pub(super) fn can_stash_selected(&self, cx: &App) -> bool {
+        self.has_marks()
+            && !self.use_selected_entry()
+            && self.active_tab == GitPanelTab::Changes
+            && !self.is_branch_mode()
+            && self.has_write_access(cx)
+    }
+
+    fn show_stash_selection_error(&self, message: impl Into<SharedString>, cx: &mut App) {
         if let Some(workspace) = self.workspace.upgrade() {
-            let toast = workspace::Toast::new(NotificationId::unique::<StashSelected>(), message);
             workspace.update(cx, |workspace, cx| {
-                workspace.show_toast(toast.autohide(), cx)
+                workspace.show_error(StashWarning(message.into()), cx);
             });
         }
     }
@@ -49,21 +88,20 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_stash_selected(cx) {
+            return;
+        }
         let Some(repository) = &self.active_repository else {
             return;
         };
         let repository = repository.read(cx);
         if repository.status_summary().conflict > 0 {
-            self.show_stash_selection_error(
-                "Resolve all merge conflicts before stashing files.",
-                cx,
-            );
+            self.show_stash_selection_error(CONFLICT_MESSAGE, cx);
             return;
         }
 
         // Snapshot the marks before prompting: a refresh can change a directory's contents.
         let entries = self.marked_file_entries();
-        // Git treats an empty pathspec as a request to stash everything.
         if entries.is_empty() {
             return;
         }
@@ -79,10 +117,10 @@ impl GitPanel {
             }
             paths.push(entry.repo_path);
         }
-        let selection = Selection {
+        self.pending_stash_selection = Some(Selection {
             repository_id: repository.id,
             paths,
-        };
-        self.prompt_for_stash_message(StashKind::Selected(selection), window, cx);
+        });
+        self.prompt_for_stash_message(StashKind::Selected, window, cx);
     }
 }
