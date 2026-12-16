@@ -56,13 +56,19 @@ selection. Editing the query, switching tabs, moving the selection or closing
 the modal cancels that intent. File Finder's create suggestion never counts as
 a search result. The helpers in `crates/file_finder/src/detached.rs` and
 `crates/command_palette/src/detached.rs` expose readiness without changing the
-standalone pickers.
+standalone pickers (zero upstream lines for the getters).
 
 Check these upstream files when syncing:
 
 - `Cargo.toml` registers the member and workspace dependency (two lines).
   `Cargo.lock` records its dependencies. `crates/zed/Cargo.toml` adds the
   dependency and `crates/zed/src/main.rs` calls `init` (one line each).
+- `crates/command_palette/src/command_palette.rs` keeps the standalone
+  palette's eager usage lookup and synchronous first result. Detached pickers
+  read usage in the matching task and skip the synchronous wait and local
+  query history load (ten added lines, six removed). Both paths still record
+  invocations. Read usage on each query so removing a history entry updates
+  the ranking immediately.
 - `crates/project_symbols/src/project_symbols.rs` adds two opt-in hooks for
   detached pickers. Skip the empty query that `Picker::uniform_list` sends on
   construction and clear old results on cancellation (eight lines). Track the
@@ -75,3 +81,9 @@ Check these upstream files when syncing:
   Search Everywhere. Preserve the JetBrains command palette override.
 - `docs/src/finding-navigating.md` describes the tabs, symbol limit and
   JetBrains opt-in binding.
+
+The detached history change reduced median open-to-first-draw time from
+54.3 ms to 40.7 ms over 20 warm runs in a Linux GPUI test window. The
+unoptimized test used a fake filesystem with Zed's tracked paths (3,047
+visible files including fixtures), 419 available actions and an in-memory
+database. These timings compare the two paths, not production frame rates.
