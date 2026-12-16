@@ -1,0 +1,22 @@
+[package]
+name = "test_lathe_extension_v2"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+
+[lints]
+workspace = true
+
+[lib]
+path = "../test-lathe-extension/src/test_lathe_extension.rs"
+crate-type = ["cdylib"]
+test = false
+
+[features]
+default = ["v2"]
+v2 = []
+
+[dependencies]
+wit-bindgen = "0.41"
+zed_extension_api = { path = "../../crates/extension_api" }
