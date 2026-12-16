@@ -8389,28 +8389,37 @@ impl LspStore {
         }
     }
 
-    fn local_server_for_request<R: lsp::request::Request>(
+    /// Finds a local server that has the buffer open, serves the language at `position`,
+    /// and supports request `R` for the buffer.
+    pub(super) fn local_server_for_request<R: lsp::request::Request>(
         &self,
         buffer: &Entity<Buffer>,
-        supports: impl Fn(LanguageServerId, &lsp::ServerCapabilities) -> bool,
+        position: PointUtf16,
+        supports: impl Fn(&lsp::ServerCapabilities) -> bool,
         cx: &mut App,
     ) -> Option<(Arc<LanguageServer>, PathBuf)> {
         let local = self.as_local()?;
+        let opened = local
+            .buffers_opened_in_servers
+            .get(&buffer.read(cx).remote_id())?;
+        let scope = buffer.read(cx).snapshot().language_scope_at(position);
         let server = buffer.update(cx, |buffer, cx| {
             local
                 .language_servers_for_buffer(buffer, cx)
                 .find(|(adapter, server)| {
-                    text_document_capabilities_for_buffer(
-                        local,
-                        R::METHOD,
-                        buffer,
-                        adapter,
-                        server,
-                        cx,
-                    )
-                    .any(|capabilities| {
-                        supports(server.server_id(), capabilities.server_capabilities)
-                    })
+                    opened.contains(&server.server_id())
+                        && scope
+                            .as_ref()
+                            .is_none_or(|scope| scope.language_allowed(&adapter.name))
+                        && text_document_capabilities_for_buffer(
+                            local,
+                            R::METHOD,
+                            buffer,
+                            adapter,
+                            server,
+                            cx,
+                        )
+                        .any(|capabilities| supports(capabilities.server_capabilities))
                 })
                 .map(|(_, server)| server.clone())
         })?;
@@ -8428,15 +8437,15 @@ impl LspStore {
         if offsets.is_empty() {
             return None;
         }
-        let opened = self.language_server_ids_for_opened_buffer(buffer.read(cx).remote_id())?;
+        let position = buffer.read(cx).offset_to_point_utf16(offsets[0]);
         let (server, path) = self.local_server_for_request::<SelectionRangeRequest>(
             buffer,
-            |server_id, capabilities| {
-                opened.contains(&server_id)
-                    && !matches!(
-                        capabilities.selection_range_provider,
-                        None | Some(lsp::SelectionRangeProviderCapability::Simple(false))
-                    )
+            position,
+            |capabilities| {
+                !matches!(
+                    capabilities.selection_range_provider,
+                    None | Some(lsp::SelectionRangeProviderCapability::Simple(false))
+                )
             },
             cx,
         )?;
@@ -8496,7 +8505,8 @@ impl LspStore {
         use lsp::request::MonikerRequest;
         let Some((server, path)) = self.local_server_for_request::<MonikerRequest>(
             buffer,
-            |_, capabilities| {
+            position,
+            |capabilities| {
                 matches!(
                     capabilities.moniker_provider,
                     Some(OneOf::Left(true) | OneOf::Right(_))
