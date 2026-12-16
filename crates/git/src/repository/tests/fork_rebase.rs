@@ -82,6 +82,30 @@ async fn rebase_conflict_continues_through_operation_api(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn skip_resolves_a_plain_rebase_conflict(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    let target = git_command_output(path, ["rev-parse", "topic"]);
+    assert_eq!(
+        repository
+            .rebase("topic".into(), operation_environment())
+            .await
+            .expect("conflict"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("skip conflicting commit"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), target);
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+}
+
+#[gpui::test]
 async fn rebase_branch_passes_both_revisions_to_one_command(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
@@ -703,6 +727,7 @@ async fn failed_abort_preserves_the_rejection_and_warns_against_continue(cx: &mu
     assert!(repository.git_dir.join("rebase-merge/dropped").exists());
     assert!(error.to_string().contains("Abort the rebase"), "{error:#}");
     assert!(error.to_string().contains("Continue"), "{error:#}");
+    assert!(error.to_string().contains("Skip"), "{error:#}");
     assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
     let rejection = error
         .downcast_ref::<GitBinaryCommandError>()
@@ -713,6 +738,13 @@ async fn failed_abort_preserves_the_rejection_and_warns_against_continue(cx: &mu
         .continue_operation(operation_environment())
         .await
         .expect_err("must not resume a rejected todo");
+    assert!(error.to_string().contains("omitted"), "{error}");
+    assert!(repository.git_dir.join("rebase-merge/dropped").exists());
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), head);
+    let error = repository
+        .skip_operation(operation_environment())
+        .await
+        .expect_err("must not skip past a rejected todo");
     assert!(error.to_string().contains("omitted"), "{error}");
     assert!(repository.git_dir.join("rebase-merge/dropped").exists());
     assert_eq!(git_command_output(path, ["rev-parse", "main"]), head);

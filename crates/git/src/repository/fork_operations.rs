@@ -351,9 +351,9 @@ impl RealGitRepository {
                     }
                 }
                 let arguments = [operation.command(), flag];
-                let command = if operation == GitOperation::Rebase && flag == "--continue" {
-                    // A failed or cancelled abort can leave a rejected todo that Git
-                    // would accept under its default missingCommitsCheck setting.
+                let command = if operation == GitOperation::Rebase {
+                    // After a failed or cancelled abort, both Continue and Skip can
+                    // accept a rejected todo under Git's default missingCommitsCheck.
                     git.build_command_with_config(
                         &[("rebase.missingCommitsCheck", "error")],
                         &arguments,

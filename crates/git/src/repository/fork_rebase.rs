@@ -223,7 +223,7 @@ impl ForkRebase for RealGitRepository {
                     r#": > "$ZED_REBASE_TODO.started" && cp -- "$ZED_REBASE_TODO""#,
                 );
                 let result = git.run_operation(command, None).await;
-                // Continue can accept a rejected todo without missingCommitsCheck.
+                // Continue and Skip can accept a rejected todo without missingCommitsCheck.
                 // Only roll back if our editor ran and Git hasn't replayed a step.
                 if result.is_err()
                     && todo.with_added_extension("started").try_exists()?
@@ -236,7 +236,8 @@ impl ForkRebase for RealGitRepository {
                     if let Err(error) = git.run_cancellable(&["rebase", "--abort"]).await {
                         return result.context(format!("Abort failed: {error:#}")).context(
                             "Git rejected the rebase plan and Zed could not abort it. \
-                             Abort the rebase before doing anything else. Continue in Git could drop commits.",
+                             Abort the rebase before doing anything else. \
+                             Using Continue or Skip in Git could drop commits.",
                         );
                     }
                     return result.context(STALE_REBASE_PLAN);

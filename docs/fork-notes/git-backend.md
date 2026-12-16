@@ -114,9 +114,13 @@ If the start fails, the job aborts only when its sequence editor marked this
 run, `rebase-merge/onto` matches the planned upstream and Git has no `done`
 file. It refuses to start when either rebase directory already exists. If the
 abort fails, Zed warns the user to retry Abort and keeps both Git errors.
-Continue sets the same missing-commit check so Git refuses a rejected todo
+Continue and Skip set the same missing-commit check so Git refuses a rejected todo
 after a failed or cancelled abort. Git checks the `rebase-merge/dropped`
 marker, so a terminal rebase that already accepted omissions can still resume.
+
+If a user removes a commit with `git rebase --edit-todo` in a terminal during
+a conflict and has `rebase.missingCommitsCheck=error` set, Skip can report
+`Stopped` instead of Git's missing-commits message. Git keeps the commit.
 
 The sequence editor copies the todo from a quoted environment variable. A
 reword reads the message from `<worktree git dir>/zed-rebase/<run>/<commit ID>`.
