@@ -1126,7 +1126,21 @@ impl FileFinderDelegate {
         cx: &mut Context<FileFinder>,
     ) {
         cx.subscribe_in(project, window, |file_finder, _, event, window, cx| {
-            Self::handle_project_event(&file_finder.picker, event, window, cx);
+            match event {
+                project::Event::WorktreeUpdatedEntries(_, _) => {
+                    file_finder.picker.update(cx, |picker, cx| {
+                        picker.delegate.refresh_history(window, cx);
+                        picker.delegate.debounce_next_refresh = true;
+                        picker.refresh(window, cx);
+                    })
+                }
+                project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
+                    file_finder
+                        .picker
+                        .update(cx, |picker, cx| picker.refresh(window, cx))
+                }
+                _ => {}
+            };
         })
         .detach();
     }

@@ -56,20 +56,21 @@ impl FileFinderDelegate {
         window: &mut Window,
         cx: &mut App,
     ) {
-        // The pending query will run against the latest worktree as soon as history loads.
-        if picker.read(cx).delegate.pending_history_query.is_some() {
-            return;
-        }
-        match event {
-            project::Event::WorktreeUpdatedEntries(..) => picker.update(cx, |picker, cx| {
+        let entries_updated = match event {
+            project::Event::WorktreeUpdatedEntries(..) => true,
+            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => false,
+            _ => return,
+        };
+        picker.update(cx, |picker, cx| {
+            // The pending query will run against the latest worktree as soon as history loads.
+            if picker.delegate.pending_history_query.is_some() {
+                return;
+            }
+            if entries_updated {
                 picker.delegate.refresh_history(window, cx);
                 picker.delegate.debounce_next_refresh = true;
-                picker.refresh(window, cx);
-            }),
-            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
-                picker.update(cx, |picker, cx| picker.refresh(window, cx));
             }
-            _ => {}
-        }
+            picker.refresh(window, cx);
+        });
     }
 }
