@@ -968,6 +968,12 @@ pub struct GitPanelSettingsContent {
     /// Default: false
     pub collapse_untracked_diff: Option<bool>,
 
+    /// Back up files before discarding changes in the Git Panel so Git Undo
+    /// can restore them. Local repositories only.
+    ///
+    /// Default: false
+    pub stash_before_discard: Option<bool>,
+
     /// Whether to show entries with tree or flat view in the panel
     ///
     /// Default: false

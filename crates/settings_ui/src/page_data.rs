@@ -1,4 +1,5 @@
 mod pull_request_panel;
+mod stash_before_discard;
 
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
@@ -6627,7 +6628,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn git_panel_section() -> [SettingsPageItem; 20] {
+    fn git_panel_section() -> [SettingsPageItem; 21] {
         [
             SettingsPageItem::SectionHeader("Git Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -6803,6 +6804,7 @@ fn panels_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            stash_before_discard::setting(),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Tree View",
                 description: "Enable to show entries in tree view list, disable to show in flat view list.",
