@@ -1,4 +1,5 @@
 mod components;
+mod extension_management;
 mod extension_suggestions;
 mod extension_version_selector;
 
@@ -762,7 +763,8 @@ impl ExtensionsPage {
                     ExtensionCard::for_dev(manifest, extension_store)
                 } else {
                     ExtensionCard::for_installed(manifest, extension_store)
-                };
+                }
+                .context_menu(extension_management::local_menu);
                 return Some(match repository_icon {
                     Some(icon) => card.repository_icon(icon),
                     None => card,
@@ -800,8 +802,8 @@ impl ExtensionsPage {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ContextMenu> {
-        ContextMenu::build(window, cx, |context_menu, window, _| {
-            context_menu
+        ContextMenu::build(window, cx, |context_menu, window, cx| {
+            let menu = context_menu
                 .entry(
                     "Install Another Version...",
                     None,
@@ -820,7 +822,8 @@ impl ExtensionsPage {
                 })
                 .entry("Copy Author Info", None, move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
-                })
+                });
+            extension_management::remote_menu_entries(menu, &extension_id, cx)
         })
     }
 

@@ -14,6 +14,8 @@ pub struct ExtensionSettings {
     ///
     /// Default: { "html": true }
     pub auto_install_extensions: HashMap<Arc<str>, bool>,
+    pub disabled_extensions: HashMap<Arc<str>, bool>,
+    pub extension_auto_update: Option<bool>,
     pub auto_update_extensions: HashMap<Arc<str>, bool>,
     pub suggest_extensions: bool,
     pub granted_capabilities: Vec<ExtensionCapability>,
@@ -32,6 +34,7 @@ impl ExtensionSettings {
         self.auto_update_extensions
             .get(extension_id)
             .copied()
+            .or(self.extension_auto_update)
             .unwrap_or(true)
     }
 }
@@ -40,6 +43,8 @@ impl Settings for ExtensionSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
         Self {
             auto_install_extensions: content.extension.auto_install_extensions.clone(),
+            disabled_extensions: content.extension.disabled_extensions.clone(),
+            extension_auto_update: content.extension.extension_auto_update,
             auto_update_extensions: content.extension.auto_update_extensions.clone(),
             suggest_extensions: content.extension.suggest_extensions,
             granted_capabilities: content

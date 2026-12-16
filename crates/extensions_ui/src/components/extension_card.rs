@@ -1,5 +1,6 @@
 use std::{collections::BTreeSet, sync::Arc};
 
+use crate::extension_management;
 use cloud_api_types::{ExtensionApiManifest, ExtensionMetadata, ExtensionProvides};
 use extension::{ExtensionManifest, SchemaVersion};
 use extension_host::{ExtensionOperation, ExtensionStatus, ExtensionStore};
@@ -41,6 +42,7 @@ enum LocalExtensionKind {
 
 struct ExtensionCardDetails {
     id: Arc<str>,
+    disabled: bool,
     name: SharedString,
     version: Arc<str>,
     description: Option<SharedString>,
@@ -104,7 +106,8 @@ pub struct ExtensionCard {
 impl ExtensionCard {
     pub fn for_dev(extension: Arc<ExtensionManifest>, extension_store: &ExtensionStore) -> Self {
         let status = extension_store.extension_status(&extension.id);
-        Self::manifest(extension, status, LocalExtensionKind::Dev)
+        let disabled = extension_management::is_disabled(&extension.id, extension_store);
+        Self::manifest(extension, status, LocalExtensionKind::Dev, disabled)
     }
 
     pub fn for_installed(
@@ -112,7 +115,8 @@ impl ExtensionCard {
         extension_store: &ExtensionStore,
     ) -> Self {
         let status = extension_store.extension_status(&extension.id);
-        Self::manifest(extension, status, LocalExtensionKind::Installed)
+        let disabled = extension_management::is_disabled(&extension.id, extension_store);
+        Self::manifest(extension, status, LocalExtensionKind::Installed, disabled)
     }
 
     pub fn for_remote(
@@ -121,17 +125,20 @@ impl ExtensionCard {
         cx: &App,
     ) -> Self {
         let state = PublishedExtensionState::new(&extension.id, extension_store);
-        Self::remote(extension, state, cx)
+        let disabled = extension_management::is_remote_disabled(&extension.id, extension_store);
+        Self::remote(extension, state, disabled, cx)
     }
 
     fn manifest(
         extension: Arc<ExtensionManifest>,
         status: ExtensionStatus,
         kind: LocalExtensionKind,
+        disabled: bool,
     ) -> Self {
-        let actions = Self::actions_for_manifest_extension(&extension, &status, kind);
+        let actions = Self::actions_for_manifest_extension(&extension, &status, kind, disabled);
         let details = ExtensionCardDetails {
             id: extension.id.clone(),
+            disabled,
             name: extension.name.clone().into(),
             version: extension.version.clone(),
             description: extension.description.clone().map(Into::into),
@@ -152,10 +159,16 @@ impl ExtensionCard {
         }
     }
 
-    fn remote(extension: &ExtensionMetadata, state: PublishedExtensionState, cx: &App) -> Self {
-        let actions = Self::actions_for_remote_extension(extension, &state, cx);
+    fn remote(
+        extension: &ExtensionMetadata,
+        state: PublishedExtensionState,
+        disabled: bool,
+        cx: &App,
+    ) -> Self {
+        let actions = Self::actions_for_remote_extension(extension, &state, disabled, cx);
         let details = ExtensionCardDetails {
             id: extension.id.clone(),
+            disabled,
             name: extension.manifest.name.clone().into(),
             version: extension.manifest.version.clone(),
             description: extension.manifest.description.clone().map(Into::into),
@@ -241,6 +254,7 @@ impl ExtensionCard {
         extension: &Arc<ExtensionManifest>,
         status: &ExtensionStatus,
         kind: LocalExtensionKind,
+        disabled: bool,
     ) -> ExtensionCardActions {
         let is_dev = kind == LocalExtensionKind::Dev;
         let rebuild = is_dev.then(|| {
@@ -273,7 +287,7 @@ impl ExtensionCard {
                     |button| button.color(Color::Accent),
                     |button| button.style(ButtonStyle::OutlinedGhost),
                 )
-                .disabled(Self::disables_actions(status))
+                .disabled(disabled || Self::disables_actions(status))
         });
 
         if is_dev {
@@ -308,6 +322,7 @@ impl ExtensionCard {
     fn actions_for_remote_extension(
         extension: &ExtensionMetadata,
         state: &PublishedExtensionState,
+        disabled: bool,
         cx: &App,
     ) -> ExtensionCardActions {
         let is_configurable = extension
@@ -391,7 +406,9 @@ impl ExtensionCard {
                     })
                 });
                 let configure = is_configurable.then(|| {
-                    Self::configure_button(&extension.id, None).style(ButtonStyle::OutlinedGhost)
+                    Self::configure_button(&extension.id, None)
+                        .style(ButtonStyle::OutlinedGhost)
+                        .disabled(disabled)
                 });
 
                 [upgrade, configure, Some(uninstall)]
@@ -514,6 +531,7 @@ impl Component for ExtensionCard {
                         [ExtensionProvides::Languages],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::NotInstalled),
+                    false,
                     cx,
                 )
                 .into_any_element(),
@@ -534,6 +552,7 @@ impl Component for ExtensionCard {
                         ],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::Installed("0.5.1".into())),
+                    false,
                     cx,
                 )
                 .into_any_element(),
@@ -553,6 +572,7 @@ impl Component for ExtensionCard {
                         ],
                     ),
                     PublishedExtensionState::Store(ExtensionStatus::Installed("0.3.1".into())),
+                    false,
                     cx,
                 )
                 .into_any_element(),
@@ -563,6 +583,7 @@ impl Component for ExtensionCard {
                     dev_extension(),
                     ExtensionStatus::Installed("0.1.0".into()),
                     LocalExtensionKind::Dev,
+                    false,
                 )
                 .into_any_element(),
             ),
@@ -578,6 +599,7 @@ impl Component for ExtensionCard {
                         [ExtensionProvides::Themes],
                     ),
                     PublishedExtensionState::OverriddenByDevExtension,
+                    false,
                     cx,
                 )
                 .into_any_element(),
@@ -600,6 +622,7 @@ impl RenderOnce for ExtensionCard {
         } = self;
         let ExtensionCardDetails {
             id,
+            disabled,
             name,
             version,
             description,
@@ -613,6 +636,7 @@ impl RenderOnce for ExtensionCard {
         let download_count = source.download_count();
         let is_dev = source.is_dev();
         let is_overridden = source.is_overridden();
+        let enable = disabled.then(|| extension_management::enable_button(id.clone(), cx));
         let repository_button_id = SharedString::from(format!("repository-{id}"));
         let context_menu_button_id = SharedString::from(format!("more-{id}"));
         let context_menu_extension_id = id;
@@ -641,6 +665,7 @@ impl RenderOnce for ExtensionCard {
                                 .whitespace_nowrap()
                                 .gap_2()
                                 .child(Headline::new(name).size(HeadlineSize::Small))
+                                .when(disabled, |row| row.child(Chip::new("Disabled")))
                                 .child(
                                     Headline::new(if is_dev {
                                         format!("v{version} (dev)")
@@ -666,6 +691,7 @@ impl RenderOnce for ExtensionCard {
                             h_flex()
                                 .flex_shrink_0()
                                 .gap_1()
+                                .children(enable)
                                 .children(actions.into_iter().flatten()),
                         ),
                 )

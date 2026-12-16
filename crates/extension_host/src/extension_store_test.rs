@@ -1,3 +1,5 @@
+mod activation;
+
 use crate::{
     Event, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexLanguageEntry,
     ExtensionIndexThemeEntry, ExtensionManifest, ExtensionStore, GrammarManifestEntry,
@@ -110,6 +112,7 @@ fn remote_sync_entry(id: &str, manifest_body: &str) -> ExtensionIndexEntry {
     ExtensionIndexEntry {
         manifest: Arc::new(toml::from_str(&manifest).unwrap()),
         dev: false,
+        disabled: false,
     }
 }
 
@@ -412,6 +415,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                     }),
                     dev: false,
+                    disabled: false,
                 },
             ),
             (
@@ -443,6 +447,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                     }),
                     dev: false,
+                    disabled: false,
                 },
             ),
         ]
@@ -628,6 +633,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 language_model_providers: BTreeMap::default(),
             }),
             dev: false,
+            disabled: false,
         },
     );
     expected_index.themes.insert(

@@ -1,4 +1,5 @@
 mod capability_granter;
+mod extension_activation;
 pub mod extension_settings;
 pub mod headless_host;
 pub mod wasm_host;
@@ -19,6 +20,7 @@ use extension::{
     ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageProxy,
     ExtensionLanguageServerProxy, ExtensionSnippetProxy, ExtensionThemeProxy,
 };
+use extension_activation::DisplacedResources;
 use fs::{Fs, RemoveOptions, RenameOptions};
 use futures::future::{Shared, join_all};
 use futures::{
@@ -253,7 +255,7 @@ impl RemoteSyncExtensions {
             return;
         }
 
-        let Some(entry) = index.extensions.get(id) else {
+        let Some(entry) = index.active_extension(id) else {
             return;
         };
 
@@ -283,6 +285,8 @@ impl RemoteSyncExtensions {
 pub struct ExtensionIndexEntry {
     pub manifest: Arc<ExtensionManifest>,
     pub dev: bool,
+    #[serde(skip)]
+    pub disabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -411,6 +415,7 @@ impl ExtensionStore {
             remote_clients: HashMap::default(),
             initial_index_load: Task::ready(()).shared(),
         };
+        Self::observe_disabled_extensions(cx);
 
         // The extensions store maintains an index file, which contains a complete
         // list of the installed extensions and the resources that they provide.
@@ -445,7 +450,7 @@ impl ExtensionStore {
 
         // Immediately load all of the extensions in the initial manifest. If the
         // index needs to be rebuild, then enqueue
-        let load_initial_extensions = this.extensions_updated(extension_index, cx);
+        let load_initial_extensions = this.extensions_updated(extension_index, None, cx);
         let mut reload_future = None;
         if extension_index_needs_rebuild {
             reload_future = Some(this.reload(None, cx));
@@ -482,10 +487,10 @@ impl ExtensionStore {
                     select_biased! {
                         _ = debounce_timer => {
                             if index_changed {
-                                let index = this
+                                let (index, displaced) = this
                                     .update(cx, |this, cx| this.rebuild_extension_index(cx))?
                                     .await;
-                                this.update(cx, |this, cx| this.extensions_updated(index, cx))?
+                                this.update(cx, |this, cx| this.extensions_updated(index, Some(displaced), cx))?
                                     .await;
                                 index_changed = false;
                             }
@@ -698,6 +703,9 @@ impl ExtensionStore {
             .map(|(id, _)| id.as_ref())
             .collect::<Vec<_>>()
             .join(",");
+        if extension_ids.is_empty() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let task = self.fetch_extensions_from_api(
             "/extensions/updates",
             &[
@@ -1262,10 +1270,9 @@ impl ExtensionStore {
     fn extensions_updated(
         &mut self,
         mut new_index: ExtensionIndex,
+        displaced: Option<DisplacedResources>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let old_index = &self.extension_index;
-
         let suppressed_extensions_to_remove = new_index
             .extensions
             .extract_if(.., |extension_id, _| {
@@ -1273,14 +1280,17 @@ impl ExtensionStore {
             })
             .collect::<Vec<_>>();
 
+        let metadata_changed = self.prepare_activation(&mut new_index, displaced, cx);
+        let old_index = &self.extension_index;
+
         // Determine which extensions need to be loaded and unloaded, based
         // on the changes to the manifest and the extensions that we know have been
         // modified.
         let mut extensions_to_unload = Vec::default();
         let mut extensions_to_load = Vec::default();
         {
-            let mut old_keys = old_index.extensions.iter().peekable();
-            let mut new_keys = new_index.extensions.iter().peekable();
+            let mut old_keys = old_index.active_extensions().peekable();
+            let mut new_keys = new_index.active_extensions().peekable();
             loop {
                 match (old_keys.peek(), new_keys.peek()) {
                     (None, None) => break,
@@ -1320,6 +1330,7 @@ impl ExtensionStore {
             };
 
         if extensions_to_load.is_empty() && extensions_to_unload.is_empty() {
+            self.apply_inactive_index_update(new_index, metadata_changed, cx);
             self.reload_complete_senders.clear();
             trigger_suppressed_extension_removal(self, cx);
             return Task::ready(());
@@ -1482,12 +1493,9 @@ impl ExtensionStore {
             let owner = std::iter::once(&entry.extension)
                 .chain(new_index.extensions.keys())
                 .find(|id| {
-                    new_index
-                        .extensions
-                        .get(id.as_ref())
-                        .is_some_and(|extension| {
-                            extension.manifest.grammars.contains_key(&grammar_name)
-                        })
+                    new_index.active_extension(id).is_some_and(|extension| {
+                        extension.manifest.grammars.contains_key(&grammar_name)
+                    })
                 });
             let Some(owner) = owner else {
                 log::warn!(
@@ -1502,6 +1510,7 @@ impl ExtensionStore {
             grammars_to_add.push((grammar_name, grammar_path));
         }
 
+        self.restore_shared_grammars(&new_index, &grammars_to_remove, &mut grammars_to_add, cx);
         self.proxy.register_grammars(grammars_to_add);
         let languages_to_add = new_index
             .languages
@@ -1750,7 +1759,10 @@ impl ExtensionStore {
         })
     }
 
-    fn rebuild_extension_index(&self, cx: &mut Context<Self>) -> Task<ExtensionIndex> {
+    fn rebuild_extension_index(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Task<(ExtensionIndex, DisplacedResources)> {
         let fs = self.fs.clone();
         let work_dir = self.wasm_host.work_dir.clone();
         let extensions_dir = self.installed_dir.clone();
@@ -1759,6 +1771,7 @@ impl ExtensionStore {
         cx.background_spawn(async move {
             let start_time = Instant::now();
             let mut index = ExtensionIndex::default();
+            let mut displaced = DisplacedResources::default();
 
             fs.create_dir(&work_dir).await.log_err();
             fs.create_dir(&extensions_dir).await.log_err();
@@ -1781,6 +1794,7 @@ impl ExtensionStore {
                         fs.clone(),
                         extension_dir,
                         &mut index,
+                        &mut displaced,
                         proxy.clone(),
                     )
                     .await
@@ -1796,7 +1810,7 @@ impl ExtensionStore {
             }
 
             log::info!("rebuilt extension index in {:?}", start_time.elapsed());
-            index
+            (index, displaced)
         })
     }
 
@@ -1804,6 +1818,7 @@ impl ExtensionStore {
         fs: Arc<dyn Fs>,
         extension_dir: PathBuf,
         index: &mut ExtensionIndex,
+        displaced: &mut DisplacedResources,
         proxy: Arc<ExtensionHostProxy>,
     ) -> Result<()> {
         let mut extension_manifest = ExtensionManifest::load(fs.clone(), &extension_dir).await?;
@@ -1853,8 +1868,9 @@ impl ExtensionStore {
                     extension_manifest.languages.push(relative_path.clone());
                 }
 
-                index.languages.insert(
-                    config.name.clone(),
+                displaced.insert_language(
+                    index,
+                    config.name,
                     ExtensionIndexLanguageEntry {
                         extension: extension_id.clone(),
                         path: relative_path.as_std_path().to_path_buf(),
@@ -1888,7 +1904,8 @@ impl ExtensionStore {
                 }
 
                 for theme_name in theme_families {
-                    index.themes.insert(
+                    displaced.insert_theme(
+                        index,
                         theme_name.into(),
                         ExtensionIndexThemeEntry {
                             extension: extension_id.clone(),
@@ -1920,7 +1937,8 @@ impl ExtensionStore {
                 }
 
                 for icon_theme_name in icon_theme_families {
-                    index.icon_themes.insert(
+                    displaced.insert_icon_theme(
+                        index,
                         icon_theme_name.into(),
                         ExtensionIndexIconThemeEntry {
                             extension: extension_id.clone(),
@@ -1943,6 +1961,7 @@ impl ExtensionStore {
             extension_id.clone(),
             ExtensionIndexEntry {
                 dev: is_dev,
+                disabled: false,
                 manifest: Arc::new(extension_manifest),
             },
         );

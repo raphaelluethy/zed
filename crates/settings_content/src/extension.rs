@@ -17,6 +17,16 @@ pub struct ExtensionSettingsContent {
     /// Default: { "html": true }
     #[serde(default)]
     pub auto_install_extensions: HashMap<Arc<str>, bool>,
+    /// Extensions to keep installed without loading. Set an extension ID to true to disable it.
+    ///
+    /// Default: {}
+    #[serde(default)]
+    pub disabled_extensions: HashMap<Arc<str>, bool>,
+    /// Whether to update installed extensions automatically unless overridden by `auto_update_extensions`.
+    ///
+    /// Default: true
+    pub extension_auto_update: Option<bool>,
+    /// Automatic update preferences by extension ID. These override `extension_auto_update`.
     #[serde(default)]
     pub auto_update_extensions: HashMap<Arc<str>, bool>,
     /// Whether to suggest installing extensions based on the files you open.
@@ -32,6 +42,8 @@ impl Default for ExtensionSettingsContent {
     fn default() -> Self {
         Self {
             auto_install_extensions: HashMap::default(),
+            disabled_extensions: HashMap::default(),
+            extension_auto_update: None,
             auto_update_extensions: HashMap::default(),
             suggest_extensions: true,
             granted_extension_capabilities: None,
