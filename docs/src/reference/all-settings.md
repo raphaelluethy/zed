@@ -373,9 +373,9 @@ Define extensions which should be installed (`true`) or never installed (`false`
 }
 ```
 
-## Suggest Extensions
+## Suggest Extensions {#suggest-extensions}
 
-- Description: Whether to suggest installing extensions based on the files you open.
+- Description: Whether to suggest installing extensions based on the files you open and the recommendations of trusted projects.
 - Setting: `suggest_extensions`
 - Default: `true`
 
@@ -386,6 +386,22 @@ Define extensions which should be installed (`true`) or never installed (`false`
 ```json [settings]
 {
   "suggest_extensions": false
+}
+```
+
+## Recommended Extensions {#recommended-extensions}
+
+- Description: Offer to install [extensions recommended by a trusted project](../extensions/installing-extensions.md#recommended-extensions). Zed reads this setting only from `.zed/settings.json` at each project root. It ignores user settings and skips collaboration guests.
+- Setting: `recommended_extensions`
+- Default: `[]`
+
+**Options**
+
+An array of up to 100 extension IDs. Zed ignores longer lists and skips installed extensions, including disabled ones. Set [`suggest_extensions`](#suggest-extensions) to `false` to turn off the prompt.
+
+```json [settings]
+{
+  "recommended_extensions": ["emmet", "gleam"]
 }
 ```
 
