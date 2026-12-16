@@ -1,4 +1,5 @@
 mod command_palette_settings;
+mod detached;
 mod persistence;
 
 use std::{
@@ -110,16 +111,10 @@ impl CommandPalette {
         });
     }
 
-    fn new(
-        previous_focus_handle: FocusHandle,
-        query: &str,
-        entity: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
         let filter = CommandPaletteFilter::try_global(cx);
 
-        let commands = window
+        window
             .available_actions(cx)
             .into_iter()
             .filter_map(|action| {
@@ -133,12 +128,20 @@ impl CommandPalette {
                     usage: None,
                 })
             })
-            .collect();
+            .collect()
+    }
 
+    fn new(
+        previous_focus_handle: FocusHandle,
+        query: &str,
+        entity: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let delegate = CommandPaletteDelegate::new(
-            cx.entity().downgrade(),
+            Some(cx.weak_entity()),
             entity,
-            commands,
+            Some(Self::available_commands(window, cx)),
             previous_focus_handle,
         );
 
@@ -195,9 +198,9 @@ impl Render for CommandPalette {
 
 pub struct CommandPaletteDelegate {
     latest_query: String,
-    command_palette: WeakEntity<CommandPalette>,
+    command_palette: Option<WeakEntity<CommandPalette>>,
     workspace: WeakEntity<Workspace>,
-    all_commands: Vec<Command>,
+    all_commands: Option<Vec<Command>>,
     commands: Vec<Command>,
     matches: Vec<StringMatch>,
     selected_ix: usize,
@@ -318,9 +321,9 @@ impl Clone for Command {
 
 impl CommandPaletteDelegate {
     fn new(
-        command_palette: WeakEntity<CommandPalette>,
+        command_palette: Option<WeakEntity<CommandPalette>>,
         workspace: WeakEntity<Workspace>,
-        commands: Vec<Command>,
+        commands: Option<Vec<Command>>,
         previous_focus_handle: FocusHandle,
     ) -> Self {
         Self {
@@ -328,7 +331,7 @@ impl CommandPaletteDelegate {
             workspace,
             all_commands: commands.clone(),
             matches: Vec::new(),
-            commands,
+            commands: commands.unwrap_or_default(),
             selected_ix: 0,
             previous_focus_handle,
             latest_query: String::new(),
@@ -598,7 +601,10 @@ impl PickerDelegate for CommandPaletteDelegate {
         let is_zed_link = parse_zed_link(query_str, cx).is_some();
 
         let task = cx.background_spawn({
-            let mut commands = self.all_commands.clone();
+            let mut commands = self
+                .all_commands
+                .get_or_insert_with(|| CommandPalette::available_commands(window, cx))
+                .clone();
             let command_usage = self.command_usage(cx);
             let executor = cx.background_executor().clone();
             let query = normalize_action_query(query_str);
@@ -706,9 +712,9 @@ impl PickerDelegate for CommandPaletteDelegate {
     }
 
     fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        self.command_palette
-            .update(cx, |_, cx| cx.emit(DismissEvent))
-            .ok();
+        if let Some(palette) = &self.command_palette {
+            palette.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+        }
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -938,6 +944,8 @@ impl std::fmt::Debug for Command {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use std::sync::Arc;
 
     use super::*;
