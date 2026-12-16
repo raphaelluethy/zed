@@ -389,16 +389,27 @@ Define extensions which should be installed (`true`) or never installed (`false`
 }
 ```
 
+## Disabled Extensions {#disabled-extensions}
+
+- Description: Keep extensions installed without loading them or syncing them to remote servers. Set an extension ID to `true` to [disable it](../extensions/installing-extensions.md#disabling-extensions).
+- Setting: `disabled_extensions`
+- Default: `{}`
+
+## Extension Auto Update {#extension-auto-update}
+
+- Description: [Automatically update](../extensions/installing-extensions.md#automatic-updates) installed extensions, including disabled ones, unless an entry in `auto_update_extensions` overrides this setting.
+- Setting: `extension_auto_update`
+- Default: `true`
+
 ## Auto Update extensions
 
-- Description: Disable auto-updates for specific extensions.
+- Description: Override automatic updates for specific extensions.
 - Setting: `auto_update_extensions`
 - Default: `{}`
 
 **Options**
 
-By default, every installed extension is auto-updated when Zed starts.
-Add an extension here with `false` to pin it to its currently installed version.
+Set an extension ID to `false` to pin its currently installed version or `true` to update it even when `extension_auto_update` is `false`.
 
 ```json [settings]
 {
