@@ -3503,10 +3503,12 @@ impl Project {
         reason: lsp::TextDocumentSaveReason,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let tasks = buffers
-            .into_iter()
-            .map(|buffer| self.save_buffer_with_reason(buffer, reason, cx))
-            .collect::<Vec<_>>();
+        let tasks = self.buffer_store.update(cx, |store, cx| {
+            buffers
+                .into_iter()
+                .map(|buffer| store.save_buffer_with_reason(buffer, reason, cx))
+                .collect::<Vec<_>>()
+        });
         cx.spawn(async move |_, _| {
             try_join_all(tasks).await?;
             Ok(())
@@ -3514,18 +3516,8 @@ impl Project {
     }
 
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.save_buffer_with_reason(buffer, lsp::TextDocumentSaveReason::MANUAL, cx)
-    }
-
-    fn save_buffer_with_reason(
-        &self,
-        buffer: Entity<Buffer>,
-        reason: lsp::TextDocumentSaveReason,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        self.buffer_store.update(cx, |store, cx| {
-            store.save_buffer_with_reason(buffer, reason, cx)
-        })
+        self.buffer_store
+            .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
     }
 
     pub fn save_buffer_as(

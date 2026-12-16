@@ -7395,9 +7395,6 @@ impl LspStore {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
-        if action.lsp_action.is_disabled() {
-            return Task::ready(Ok(ProjectTransaction::default()));
-        }
         if let Some((upstream_client, project_id)) = self.upstream_client() {
             let request = proto::ApplyCodeAction {
                 project_id,
@@ -8854,7 +8851,6 @@ impl LspStore {
                         .collect::<Result<Vec<Vec<_>>>>()?
                         .into_iter()
                         .flatten()
-                        .filter(|action| !action.lsp_action.is_disabled())
                         .sorted_by_key(|action| !action.lsp_action.is_preferred())
                         .collect(),
                 ))
