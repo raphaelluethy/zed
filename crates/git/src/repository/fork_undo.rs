@@ -17,6 +17,8 @@ pub enum RestoreMode {
 pub trait ForkUndo {
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>>;
 
+    fn check_undo_tree(&self, after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>>;
+
     fn compare_and_swap_ref(
         &self,
         reference: &str,
@@ -51,6 +53,51 @@ impl ForkUndo for RealGitRepository {
                     reference: reference.into(),
                     oid: sha.parse()?,
                 })
+            })
+            .boxed()
+    }
+
+    fn check_undo_tree(&self, after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                match mode {
+                    RestoreMode::Soft => (),
+                    RestoreMode::Mixed => {
+                        let after = after.to_string();
+                        ensure_revision_is_not_an_option(&after)?;
+                        anyhow::ensure!(
+                            !git.cached_diff_has_changes(&[&after]).await?,
+                            "Cannot undo: the index has staged changes"
+                        );
+                    }
+                    RestoreMode::Hard => {
+                        // Avoid collecting the entire status. The two-tree merge
+                        // checks for untracked files it would overwrite.
+                        let mut child = git
+                            .build_command(&[
+                                "status",
+                                "--porcelain",
+                                "-uno",
+                                "--ignore-submodules=none",
+                            ])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .kill_on_drop(true)
+                            .spawn()?;
+                        let mut stdout = child.stdout.take().context("git status has no stdout")?;
+                        anyhow::ensure!(
+                            stdout.read(&mut [0]).await? == 0,
+                            "Cannot undo: commit or stash your changes first"
+                        );
+                        anyhow::ensure!(
+                            child.status().await?.success(),
+                            "Cannot undo: git status failed"
+                        );
+                    }
+                }
+                Ok(())
             })
             .boxed()
     }

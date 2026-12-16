@@ -614,7 +614,7 @@ impl GitBinary {
         }
     }
 
-    async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
+    pub(super) async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
         let status = self
             .build_command(&["diff", "--cached", "--quiet"])
             .args(filters)

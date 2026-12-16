@@ -14,6 +14,36 @@ impl ForkUndo for FakeGitRepository {
         })
     }
 
+    fn check_undo_tree(&self, _after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>> {
+        async move {
+            match mode {
+                RestoreMode::Soft => Ok(()),
+                RestoreMode::Mixed => {
+                    self.with_state_async(false, |state| {
+                        anyhow::ensure!(
+                            state.head_contents == state.index_contents,
+                            "Cannot undo: the index has staged changes"
+                        );
+                        Ok(())
+                    })
+                    .await
+                }
+                RestoreMode::Hard => {
+                    let status = self.status(&[RepoPath::new("")?]).await?;
+                    anyhow::ensure!(
+                        status
+                            .entries
+                            .iter()
+                            .all(|(_, status)| status.is_untracked()),
+                        "Cannot undo: commit or stash your changes first"
+                    );
+                    Ok(())
+                }
+            }
+        }
+        .boxed()
+    }
+
     fn compare_and_swap_ref(
         &self,
         reference: &str,
@@ -56,7 +86,27 @@ impl ForkUndo for FakeGitRepository {
                 state.index_contents = state.head_contents.clone();
                 Ok(())
             }),
-            RestoreMode::Hard => self.hard_reset(before.to_string(), environment),
+            RestoreMode::Hard => async move {
+                let added = self
+                    .with_state_async(false, |state| {
+                        Ok(state
+                            .head_contents
+                            .keys()
+                            .filter(|path| !state.index_contents.contains_key(*path))
+                            .cloned()
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
+                let root = self.dot_git_path.parent().context("Missing worktree")?;
+                for path in added {
+                    anyhow::ensure!(
+                        !self.fs.is_file(&root.join(path.as_std_path())).await,
+                        "Undo would overwrite {path:?}"
+                    );
+                }
+                self.hard_reset(before.to_string(), environment).await
+            }
+            .boxed(),
         }
     }
 }
