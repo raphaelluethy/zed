@@ -249,6 +249,9 @@ impl Repository {
         operation: RecordedOperation,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<RecordedOutcome>> {
+        if let Some(rejection) = self.reject_remote_mutation() {
+            return rejection;
+        }
         let log = self.undo_log.get_or_insert_default().clone();
         let id = UndoId(self.job_id);
         self.local_mutation(

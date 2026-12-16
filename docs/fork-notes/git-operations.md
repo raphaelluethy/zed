@@ -35,8 +35,10 @@ and files. Undo checks added paths and their parents before moving the ref
 and again before `read-tree -m -u`. Undo forces `diff-tree` to include
 submodules even when Git config sets `diff.ignoreSubmodules` or a submodule
 sets `ignore = all` in `.gitmodules` or `.git/config`. Git alone can overwrite
-ignored files. Unrelated untracked files stay in place. On case-insensitive
-filesystems, undo refuses case-only renames to avoid overwriting local files.
+ignored files. Undo refuses to replace a directory containing a submodule or
+write parent files into a populated submodule. Unrelated untracked files stay
+in place. On case-insensitive filesystems, undo refuses case-only renames to
+avoid overwriting local files.
 
 A second `reset` would move the ref again without comparing it. If a check
 or `read-tree` fails after the swap, the job uses the reverse compare-and-swap

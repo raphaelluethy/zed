@@ -40,7 +40,7 @@ impl RepositoryState {
 }
 
 impl Repository {
-    fn reject_remote_mutation<T>(&self) -> Option<oneshot::Receiver<Result<T>>> {
+    pub(super) fn reject_remote_mutation<T>(&self) -> Option<oneshot::Receiver<Result<T>>> {
         let Some(Ok(RepositoryState::Remote(_))) = self.repository_state.clone().now_or_never()
         else {
             return None;

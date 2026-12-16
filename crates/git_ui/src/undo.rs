@@ -6,7 +6,6 @@ use project::git_store::{
     Repository,
     fork_undo::{RecordedOperation, UndoId},
 };
-use util::ResultExt as _;
 use workspace::Workspace;
 
 actions!(
@@ -53,7 +52,7 @@ pub fn run_recorded(
                     });
                     workspace.toggle_status_toast(toast, cx);
                 })
-                .log_err();
+                .ok();
         })
         .detach();
         Ok(recorded.outcome)
@@ -81,7 +80,7 @@ fn undo(
                 let toast = StatusToast::new(message, cx, |toast, _| toast);
                 workspace.toggle_status_toast(toast, cx);
             })
-            .log_err();
+            .ok();
     })
     .detach();
 }

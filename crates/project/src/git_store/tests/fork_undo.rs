@@ -231,12 +231,7 @@ async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContex
     );
 }
 
-async fn check_ignored_gitlink_collision(
-    path: &Path,
-    repository: &Entity<Repository>,
-    cx: &mut TestAppContext,
-) -> (String, String) {
-    let base = git(path, &["rev-parse", "HEAD"]).await;
+async fn stage_gitlink(path: &Path, submodule: &str, commit: &str) {
     git(
         path,
         &[
@@ -244,11 +239,20 @@ async fn check_ignored_gitlink_collision(
             "--add",
             "--cacheinfo",
             "160000",
-            &base,
-            "sub",
+            commit,
+            submodule,
         ],
     )
     .await;
+}
+
+async fn check_ignored_gitlink_collision(
+    path: &Path,
+    repository: &Entity<Repository>,
+    cx: &mut TestAppContext,
+) -> (String, String) {
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    stage_gitlink(path, "sub", &base).await;
     // Git 2.34 otherwise considers the gitlink-only commit empty.
     git(
         path,
@@ -314,18 +318,7 @@ async fn mixed_undo_checks_staged_gitlinks_even_when_ignored(cx: &mut TestAppCon
     record(&repository, reset("HEAD^", RestoreMode::Mixed), cx).await;
     let base = git(path, &["rev-parse", "HEAD"]).await;
     git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
-    git(
-        path,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            "160000",
-            &tip,
-            "sub",
-        ],
-    )
-    .await;
+    stage_gitlink(path, "sub", &tip).await;
     let error = undo(&repository, cx).await.expect_err("staged gitlink");
     assert!(error.to_string().contains("staged changes"));
     assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
@@ -362,6 +355,61 @@ async fn hard_undo_replaces_a_tracked_directory_only_without_ignored_files(
         std::fs::read_to_string(&folder).expect("file"),
         "replacement"
     );
+}
+
+#[gpui::test]
+async fn hard_undo_replaces_a_tracked_directory_only_without_nested_gitlinks(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    let folder = path.join("folder");
+    std::fs::create_dir(&folder).expect("create folder");
+    std::fs::write(folder.join("tracked"), "nested").expect("nested file");
+    git(path, &["add", "folder"]).await;
+    stage_gitlink(path, "folder/sub", &base).await;
+    git(path, &["commit", "-m", "directory with submodule"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["rm", "-r", "--cached", "folder"]).await;
+    std::fs::remove_dir_all(&folder).expect("remove folder");
+    std::fs::write(&folder, "replacement").expect("replace directory");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::create_dir_all(folder.join("sub")).expect("create submodule directory");
+    let local = folder.join("sub/local");
+    std::fs::write(&local, "keep").expect("local file");
+    let error = undo(&repository, cx).await.expect_err("nested gitlink");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(std::fs::read_to_string(local).expect("local file"), "keep");
+}
+
+#[gpui::test]
+async fn hard_undo_does_not_write_into_a_populated_submodule(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    stage_gitlink(path, "sub", &base).await;
+    git(path, &["commit", "-m", "submodule"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["rm", "--cached", "sub"]).await;
+    let sub = path.join("sub");
+    std::fs::create_dir(&sub).expect("create directory");
+    std::fs::write(sub.join("parent"), "parent file").expect("write parent file");
+    git(path, &["add", "sub"]).await;
+    git(path, &["commit", "-m", "directory"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    git(path, &["clone", "--local", "--no-checkout", ".", "sub"]).await;
+    git(&sub, &["checkout", "--detach", &base]).await;
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("populated submodule");
+    assert_eq!(error.to_string(), "Undo would overwrite sub");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert!(!sub.join("parent").exists());
+    assert_eq!(git(&sub, &["status", "--porcelain"]).await, "");
 }
 
 #[cfg(unix)]

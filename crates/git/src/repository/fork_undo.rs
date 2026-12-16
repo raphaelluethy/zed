@@ -1,4 +1,5 @@
 use super::*;
+use crate::commit::GITLINK_MODE;
 use util::paths::PathExt as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,6 +238,13 @@ impl GitBinary {
                 }
             };
             if metadata.is_dir() && relative != path {
+                if absolute.join(".git").try_exists()? {
+                    anyhow::ensure!(
+                        self.undo_path_mode(after, &relative).await? != GITLINK_MODE,
+                        "Undo would overwrite {}",
+                        relative.display()
+                    );
+                }
                 continue;
             }
 
@@ -246,9 +254,13 @@ impl GitBinary {
             let safe = match mode.as_str() {
                 "100644" | "100755" => metadata.is_file(),
                 "120000" => metadata.is_symlink(),
-                "040000" if metadata.is_dir() => !self.has_ignored_files(&relative).await?,
+                "040000" if metadata.is_dir() => {
+                    // ls-files skips gitlinks, but read-tree can remove their entire contents.
+                    !self.has_nested_gitlinks(after, &relative).await?
+                        && !self.has_ignored_files(&relative).await?
+                }
                 "" if metadata.is_dir() => {
-                    self.undo_path_mode(before, &relative).await? == crate::commit::GITLINK_MODE
+                    self.undo_path_mode(before, &relative).await? == GITLINK_MODE
                         && std::fs::read_dir(absolute)?.next().transpose()?.is_none()
                 }
                 _ => false,
@@ -272,6 +284,30 @@ impl GitBinary {
             .next()
             .unwrap_or_default()
             .to_owned())
+    }
+
+    async fn has_nested_gitlinks(&self, revision: &str, path: &Path) -> Result<bool> {
+        let mut child = self
+            .build_command(&["--literal-pathspecs", "ls-tree", "-r", "-z", revision, "--"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = BufReader::new(child.stdout.take().context("git ls-tree has no stdout")?);
+        let mut entry = Vec::new();
+        while stdout.read_until(0, &mut entry).await? != 0 {
+            if entry.split(|byte| *byte == b' ').next() == Some(GITLINK_MODE.as_bytes()) {
+                return Ok(true);
+            }
+            entry.clear();
+        }
+        anyhow::ensure!(
+            child.status().await?.success(),
+            "Cannot check submodules in {}",
+            path.display()
+        );
+        Ok(false)
     }
 
     async fn has_ignored_files(&self, path: &Path) -> Result<bool> {
