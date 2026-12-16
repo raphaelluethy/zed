@@ -1,6 +1,54 @@
 use super::*;
 
 #[gpui::test]
+async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git_init_repo(path);
+    fs::write(path.join("tracked"), "base").expect("base");
+    git_command(path, ["add", "tracked"]);
+    git_command(path, ["commit", "-m", "base"]);
+    fs::write(path.join("tracked"), "staged").expect("staged");
+    git_command(path, ["add", "tracked"]);
+    fs::write(path.join("tracked"), "unstaged").expect("worktree");
+    fs::write(path.join(".gitattributes"), "raw text eol=lf\n").expect("attributes");
+    fs::write(path.join("raw"), "one\r\ntwo\r\n").expect("raw");
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open repository");
+    repository.set_trusted(true);
+    let backup = repository
+        .backup_discard(DiscardPaths {
+            unstaged: vec![repo_path("tracked")],
+            untracked: vec![repo_path("raw")],
+            ..Default::default()
+        })
+        .await
+        .expect("backup");
+    let reference = backup.reference().to_owned();
+    assert!(reference.starts_with("refs/zed/discard/"));
+    drop(backup);
+    git_command(path, ["gc", "--prune=now"]);
+    assert_eq!(
+        git_command_output(path, ["show", &format!("{reference}:raw")]),
+        "one\r\ntwo"
+    );
+    assert_eq!(
+        git_command_output(path, ["show", &format!("{reference}^^2:tracked")]),
+        "staged"
+    );
+    assert_eq!(git_command_output(path, ["show", ":tracked"]), "staged");
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("tracked"),
+        "unstaged"
+    );
+    assert!(git_command_output(path, ["stash", "list"]).is_empty());
+}
+
+#[gpui::test]
 async fn undo_only_moves_the_expected_tip(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("create repository");

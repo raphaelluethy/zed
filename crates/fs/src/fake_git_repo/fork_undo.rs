@@ -1,7 +1,13 @@
 use super::*;
-use git::repository::{ForkGitOperations, ForkUndo, RestoreMode, UndoHead};
+use git::repository::{
+    DiscardBackup, DiscardPaths, ForkGitOperations, ForkUndo, RestoreMode, UndoHead,
+};
 
 impl ForkUndo for FakeGitRepository {
+    fn backup_discard(&self, _: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>> {
+        async { bail!("Discard backups require a real Git repository") }.boxed()
+    }
+
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>> {
         self.with_state_async(false, |state| {
             Ok(UndoHead {

@@ -1,3 +1,4 @@
+mod fork_discard;
 mod fork_flow;
 mod fork_operations;
 mod fork_rebase;
@@ -46,6 +47,7 @@ use util::{ResultExt, paths};
 use uuid::Uuid;
 
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+pub use fork_discard::{DiscardBackup, DiscardPaths};
 pub use fork_flow::{FlowKind, FlowOperation, FlowUndo};
 pub use fork_operations::{
     ConflictResolution, ConflictStages, ConflictStagesTooLarge, ForkGitOperations, GitOperation,
