@@ -961,6 +961,7 @@ impl AcpConnection {
             session_id,
             AcpSession {
                 thread: thread.downgrade(),
+                external_edits: super::external_edits::ExternalEdits::observe(thread, cx),
                 subagent_root: None,
                 replay,
                 suppress_abort_err: false,
@@ -2682,6 +2683,8 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    mod external_edits;
+
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -8840,6 +8843,7 @@ exit 7
             parent_session_id.clone(),
             AcpSession {
                 thread: parent.downgrade(),
+                external_edits: None,
                 subagent_root: None,
                 replay: None,
                 suppress_abort_err: false,
@@ -10710,7 +10714,9 @@ fn handle_request_permission(
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
-    let thread = match session_thread(ctx, &acp_v2::SessionId::new(args.session_id.0)) {
+    let session_id = acp_v2::SessionId::new(args.session_id.0);
+    super::external_edits::invalidate_absence(ctx, &session_id, cx);
+    let thread = match session_thread(ctx, &session_id) {
         Ok(t) => t,
         Err(e) => return respond_err(responder, e),
     };
@@ -10893,7 +10899,7 @@ fn apply_v1_subagent_update(
 }
 
 fn handle_session_notification(
-    notification: acp::SessionNotification,
+    mut notification: acp::SessionNotification,
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
@@ -11027,7 +11033,9 @@ fn handle_session_notification(
     // Forward the update to the acp_thread as usual.
     if let Err(err) = thread
         .update(cx, |thread, cx| {
-            thread.handle_session_update(notification.update.clone(), cx)
+            thread.handle_session_update(notification.update.clone(), cx)?;
+            super::external_edits::update_v1(ctx, &mut notification.update, thread, cx);
+            Ok::<_, acp::Error>(())
         })
         .flatten_acp()
     {
