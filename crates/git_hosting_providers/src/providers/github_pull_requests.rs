@@ -1,0 +1,801 @@
+#[cfg(test)]
+mod tests;
+
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use async_trait::async_trait;
+use futures::{AsyncReadExt, try_join};
+use git::{
+    GitHostingProvider, Oid, ParsedGitRemote, PullRequest,
+    pull_requests::*,
+    repository::RepoPath,
+    status::{DiffStat, StatusCode},
+};
+use gpui::SharedString;
+use http_client::{
+    AsyncBody, HttpClient, HttpRequestExt, RedirectPolicy, Request, StatusCode as HttpStatus,
+    http::{HeaderMap, HeaderValue, header},
+};
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
+use url::{Host, Url};
+use urlencoding::encode;
+
+use super::Github;
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 3;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct GithubApi<'a> {
+    client: &'a dyn HttpClient,
+    host: String,
+    base: Url,
+    authorization: Option<HeaderValue>,
+}
+
+impl<'a> GithubApi<'a> {
+    fn new(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
+        let instance = provider.base_url();
+        let loopback = matches!(
+            instance.host(),
+            Some(
+                Host::Domain("localhost")
+                    | Host::Ipv4(Ipv4Addr::LOCALHOST)
+                    | Host::Ipv6(Ipv6Addr::LOCALHOST)
+            )
+        );
+        ensure!(
+            (instance.scheme() == "https" || (instance.scheme() == "http" && loopback))
+                && instance.has_host()
+                && instance.username().is_empty()
+                && instance.password().is_none(),
+            "Invalid GitHub instance URL"
+        );
+        let public = instance.scheme() == "https"
+            && instance.host_str() == Some("github.com")
+            && instance.port().is_none();
+        let base = if public {
+            Url::parse("https://api.github.com/")?
+        } else {
+            instance.join("/api/v3/")?
+        };
+        let token = token.filter(|token| !token.trim().is_empty());
+        let fallback = if public && token.is_none() {
+            std::env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+        } else {
+            None
+        };
+        let authorization = token
+            .or(fallback.as_deref())
+            .map(|token| {
+                let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+                value.set_sensitive(true);
+                anyhow::Ok(value)
+            })
+            .transpose()?;
+        Ok(Self {
+            client,
+            host: instance.authority().to_owned(),
+            base,
+            authorization,
+        })
+    }
+
+    fn repository(&self, remote: &ParsedGitRemote, path: &str) -> Result<Url> {
+        validate_repository(remote)?;
+        Ok(self.base.join(&format!(
+            "repos/{}/{}/{path}",
+            encode(&remote.owner),
+            encode(&remote.repo)
+        ))?)
+    }
+
+    fn validate_url(&self, url: &Url) -> Result<()> {
+        ensure!(
+            url.scheme() == self.base.scheme()
+                && url.authority() == self.base.authority()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().starts_with(self.base.path()),
+            "Refusing a URL outside the GitHub API base"
+        );
+        Ok(())
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        endpoint: &Url,
+        cursor: Option<&PageCursor>,
+    ) -> Result<(T, HeaderMap, Url)> {
+        let mut url = match cursor {
+            Some(cursor) => cursor
+                .url_for(endpoint)
+                .context("Page belongs to a different request")?,
+            None => endpoint,
+        }
+        .clone();
+        let mut redirects = 0;
+        let (parts, body) = loop {
+            self.validate_url(&url)?;
+            let mut request = Request::get(url.as_str())
+                .follow_redirects(RedirectPolicy::NoFollow)
+                .timeout(REQUEST_TIMEOUT)
+                .header(header::ACCEPT, "application/vnd.github+json");
+            if let Some(authorization) = &self.authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let response = self.client.send(request.body(AsyncBody::empty())?).await?;
+            if !matches!(
+                response.status(),
+                HttpStatus::MOVED_PERMANENTLY
+                    | HttpStatus::FOUND
+                    | HttpStatus::SEE_OTHER
+                    | HttpStatus::TEMPORARY_REDIRECT
+                    | HttpStatus::PERMANENT_REDIRECT
+            ) {
+                break response.into_parts();
+            }
+            ensure!(redirects < MAX_REDIRECTS, "Too many GitHub redirects");
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .context("Missing GitHub redirect location")?
+                .to_str()?;
+            url = url.join(location)?;
+            url.set_fragment(None);
+            redirects += 1;
+        };
+        if !parts.status.is_success() {
+            // Search rejects inaccessible repositories and out-of-range pages with the same status.
+            let first_search_page = cursor.is_none()
+                && endpoint.path().strip_prefix(self.base.path()) == Some("search/issues");
+            return Err(response_error(
+                &self.host,
+                parts.status,
+                &parts.headers,
+                first_search_page,
+                body,
+            )
+            .await);
+        }
+        let bytes = read_body(body, &parts.headers, MAX_RESPONSE_BYTES).await?;
+        let value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("Invalid GitHub response for {}", url.path()))?;
+        Ok((value, parts.headers, url))
+    }
+
+    async fn page<T: DeserializeOwned>(
+        &self,
+        endpoint: &Url,
+        cursor: Option<&PageCursor>,
+    ) -> Result<(T, Option<PageCursor>)> {
+        let (page, headers, url) = self.get(endpoint, cursor).await?;
+        let next = next_link(&headers, &url)?
+            .map(|next| {
+                self.validate_url(&next)?;
+                PageCursor::new(endpoint.clone(), next)
+            })
+            .transpose()?;
+        Ok((page, next))
+    }
+}
+
+fn validate_repository(remote: &ParsedGitRemote) -> Result<()> {
+    for name in [remote.owner.as_ref(), remote.repo.as_ref()] {
+        ensure!(
+            !matches!(name, "" | "." | "..") && !name.contains(char::is_whitespace),
+            "Invalid GitHub repository owner or name"
+        );
+    }
+    Ok(())
+}
+
+fn next_link(headers: &HeaderMap, current: &Url) -> Result<Option<Url>> {
+    for header in headers.get_all(header::LINK) {
+        for link in header.to_str()?.split('<').skip(1) {
+            let (target, parameters) =
+                link.split_once('>').context("Invalid GitHub Link header")?;
+            for parameter in parameters.trim_end().trim_end_matches(',').split(';') {
+                if let Some((name, relations)) = parameter.split_once('=')
+                    && name.trim().eq_ignore_ascii_case("rel")
+                    && relations
+                        .trim()
+                        .trim_matches('"')
+                        .split_ascii_whitespace()
+                        .any(|relation| relation.eq_ignore_ascii_case("next"))
+                {
+                    let mut next = current.join(target)?;
+                    next.set_fragment(None);
+                    ensure!(&next != current, "Repeated GitHub pagination link");
+                    return Ok(Some(next));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn read_body(body: AsyncBody, headers: &HeaderMap, limit: usize) -> Result<Vec<u8>> {
+    let mut initial = 8192;
+    if !headers.contains_key(header::CONTENT_ENCODING)
+        && let Some(length) = headers.get(header::CONTENT_LENGTH)
+        && let Ok(length) = length.to_str()?.parse::<u64>()
+    {
+        ensure!(
+            length <= limit as u64,
+            "GitHub response exceeds {limit} bytes"
+        );
+        initial = length as usize + 1;
+    }
+
+    // read_to_end doubles the allocation just to probe for EOF at the limit.
+    let mut body = body.take(limit as u64 + 1);
+    let mut bytes = vec![0; initial];
+    let mut filled = 0;
+    loop {
+        debug_assert!(bytes.capacity() <= limit + 1);
+        let count = body.read(&mut bytes[filled..]).await?;
+        if count == 0 {
+            bytes.truncate(filled);
+            return Ok(bytes);
+        }
+        filled += count;
+        ensure!(filled <= limit, "GitHub response exceeds {limit} bytes");
+        if filled == bytes.len() {
+            let capacity = (filled * 2).min(limit) + 1;
+            bytes.try_reserve_exact(capacity - filled)?;
+            bytes.resize(capacity, 0);
+        }
+    }
+}
+
+async fn response_error(
+    host: &str,
+    status: HttpStatus,
+    headers: &HeaderMap,
+    first_search_page: bool,
+    body: AsyncBody,
+) -> anyhow::Error {
+    if status == HttpStatus::UNAUTHORIZED {
+        return PullRequestError::Authentication {
+            host: host.to_owned(),
+        }
+        .into();
+    }
+    if status == HttpStatus::NOT_FOUND
+        || (first_search_page && status == HttpStatus::UNPROCESSABLE_ENTITY)
+    {
+        return PullRequestError::NotFound {
+            host: host.to_owned(),
+        }
+        .into();
+    }
+    let exhausted = headers
+        .get("x-ratelimit-remaining")
+        .is_some_and(|value| value == "0");
+    if status == HttpStatus::TOO_MANY_REQUESTS
+        || (status == HttpStatus::FORBIDDEN
+            && (exhausted || headers.contains_key(header::RETRY_AFTER)))
+    {
+        return rate_limit_error(host, headers);
+    }
+
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        message: String,
+    }
+    let bytes = match read_body(body, headers, MAX_ERROR_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    let Ok(ErrorBody { message }) = serde_json::from_slice(&bytes) else {
+        return anyhow::anyhow!("GitHub request to {host} failed ({status})");
+    };
+    if status == HttpStatus::FORBIDDEN
+        && message
+            .to_ascii_lowercase()
+            .contains("secondary rate limit")
+    {
+        return rate_limit_error(host, headers);
+    }
+    anyhow::anyhow!("GitHub request to {host} failed ({status}): {message}")
+}
+
+fn rate_limit_error(host: &str, headers: &HeaderMap) -> anyhow::Error {
+    let retry_after = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let reset = headers
+                .get("x-ratelimit-reset")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            let reset = UNIX_EPOCH.checked_add(Duration::from_secs(reset))?;
+            Some(reset.duration_since(SystemTime::now()).unwrap_or_default())
+        });
+    PullRequestError::RateLimited {
+        host: host.to_owned(),
+        retry_after,
+    }
+    .into()
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: SharedString,
+}
+
+#[derive(Deserialize)]
+struct HeadSha {
+    sha: Option<Oid>,
+}
+
+#[derive(Deserialize)]
+struct Pull {
+    number: u32,
+    html_url: String,
+    title: SharedString,
+    user: Option<User>,
+    state: String,
+    merged_at: Option<IgnoredAny>,
+    #[serde(default)]
+    draft: bool,
+    updated_at: SharedString,
+    head: Option<HeadSha>,
+    pull_request: Option<SearchPull>,
+}
+
+#[derive(Deserialize)]
+struct SearchPull {
+    merged_at: Option<IgnoredAny>,
+}
+
+impl Pull {
+    fn summary(self) -> Result<PullRequestSummary> {
+        let merged_at = self
+            .merged_at
+            .or_else(|| self.pull_request.and_then(|pull| pull.merged_at));
+        let state = match self.state.as_str() {
+            "closed" if merged_at.is_some() => PullRequestState::Merged,
+            "closed" => PullRequestState::Closed,
+            "open" => PullRequestState::Open,
+            state => bail!("Unknown pull request state: {state}"),
+        };
+        Ok(PullRequestSummary {
+            pull_request: PullRequest {
+                number: self.number,
+                url: self.html_url.parse()?,
+            },
+            title: self.title,
+            author: self.user.map(|user| user.login),
+            state,
+            draft: self.draft,
+            updated_at: self.updated_at,
+            head_sha: self.head.and_then(|head| head.sha),
+        })
+    }
+}
+
+#[async_trait]
+impl PullRequestHost for Github {
+    async fn list_pull_requests(
+        &self,
+        remote: &ParsedGitRemote,
+        filter: &PullRequestFilter,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<PullRequestSummary>> {
+        let api = GithubApi::new(self, token, client)?;
+        let state = match filter.state {
+            StateFilter::Open => "open",
+            StateFilter::Closed => "closed",
+            StateFilter::All => "all",
+        };
+        // Search includes team review requests and avoids scanning unrelated pages.
+        // Use the ordinary list for unfiltered reads: search has a separate, smaller quota.
+        let (pulls, next_page) = if filter.author.is_some() || filter.review_requested.is_some() {
+            #[derive(Deserialize)]
+            struct SearchResults {
+                items: Vec<Pull>,
+                incomplete_results: bool,
+            }
+            validate_repository(remote)?;
+            let mut query = format!("repo:{}/{} is:pr", remote.owner, remote.repo);
+            if filter.state != StateFilter::All {
+                query.push_str(&format!(" is:{state}"));
+            }
+            for (qualifier, login) in [
+                ("author", &filter.author),
+                ("review-requested", &filter.review_requested),
+            ] {
+                if let Some(login) = login {
+                    ensure!(
+                        !login.is_empty() && !login.contains(char::is_whitespace),
+                        "Expected a GitHub login"
+                    );
+                    query.push_str(&format!(" {qualifier}:{login}"));
+                }
+            }
+            let mut endpoint = api
+                .base
+                .join("search/issues?sort=updated&order=desc&per_page=100")?;
+            endpoint.query_pairs_mut().append_pair("q", &query);
+            let (results, next) = api.page::<SearchResults>(&endpoint, cursor).await?;
+            ensure!(
+                !results.incomplete_results,
+                "GitHub returned incomplete search results. Try again."
+            );
+            (results.items, next)
+        } else {
+            let endpoint = api.repository(
+                remote,
+                &format!("pulls?state={state}&sort=updated&direction=desc&per_page=100"),
+            )?;
+            api.page::<Vec<Pull>>(&endpoint, cursor).await?
+        };
+        let mut items = Vec::with_capacity(pulls.len());
+        for pull in pulls {
+            items.push(pull.summary()?);
+        }
+        Ok(Page { items, next_page })
+    }
+
+    async fn get_pull_request(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<PullRequestDetail> {
+        #[derive(Deserialize)]
+        struct Branch {
+            r#ref: SharedString,
+            sha: Option<Oid>,
+        }
+
+        #[derive(Deserialize)]
+        struct Detail {
+            number: u32,
+            html_url: String,
+            title: SharedString,
+            user: Option<User>,
+            state: String,
+            merged_at: Option<IgnoredAny>,
+            #[serde(default)]
+            draft: bool,
+            updated_at: SharedString,
+            head: Option<Branch>,
+            base: Branch,
+            body: Option<SharedString>,
+            created_at: SharedString,
+            mergeable: Option<bool>,
+            commits: Option<u32>,
+            changed_files: Option<u32>,
+            additions: Option<u32>,
+            deletions: Option<u32>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let endpoint = api.repository(remote, &format!("pulls/{number}"))?;
+        let (detail, _, _) = api.get::<Detail>(&endpoint, None).await?;
+        let head = detail.head.context("Missing pull request head")?;
+        let head_sha = head.sha.context("Missing pull request head SHA")?;
+        let summary = Pull {
+            number: detail.number,
+            html_url: detail.html_url,
+            title: detail.title,
+            user: detail.user,
+            state: detail.state,
+            merged_at: detail.merged_at,
+            draft: detail.draft,
+            updated_at: detail.updated_at,
+            head: Some(HeadSha { sha: head.sha }),
+            pull_request: None,
+        }
+        .summary()?;
+        Ok(PullRequestDetail {
+            summary,
+            source_branch: head.r#ref,
+            target_branch: detail.base.r#ref,
+            head_sha,
+            base_sha: detail.base.sha,
+            body: detail.body.unwrap_or_default(),
+            created_at: detail.created_at,
+            mergeable: detail.mergeable,
+            commits: detail.commits,
+            changed_files: detail.changed_files,
+            diff_stat: detail
+                .additions
+                .zip(detail.deletions)
+                .map(|(added, deleted)| DiffStat { added, deleted }),
+        })
+    }
+
+    async fn pull_request_files(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<PullRequestFile>> {
+        #[derive(Deserialize)]
+        struct File {
+            filename: String,
+            previous_filename: Option<String>,
+            sha: Option<Oid>,
+            status: String,
+            additions: u32,
+            deletions: u32,
+            patch: Option<SharedString>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let endpoint = api.repository(remote, &format!("pulls/{number}/files?per_page=100"))?;
+        let (files, next_page) = api.page::<Vec<File>>(&endpoint, cursor).await?;
+        let mut items = Vec::with_capacity(files.len());
+        for file in files {
+            items.push(PullRequestFile {
+                path: RepoPath::new(&file.filename)?,
+                previous_path: file
+                    .previous_filename
+                    .as_ref()
+                    .map(RepoPath::new)
+                    .transpose()?,
+                status: match file.status.as_str() {
+                    "added" => StatusCode::Added,
+                    "removed" => StatusCode::Deleted,
+                    "renamed" => StatusCode::Renamed,
+                    // GitHub's "changed" includes mode-only changes that keep the file type.
+                    "modified" | "changed" => StatusCode::Modified,
+                    "copied" => StatusCode::Copied,
+                    "unchanged" => StatusCode::Unmodified,
+                    status => bail!("Unknown pull request file status: {status}"),
+                },
+                diff_stat: DiffStat {
+                    added: file.additions,
+                    deleted: file.deletions,
+                },
+                blob_id: file.sha,
+                patch: file.patch,
+            });
+        }
+        Ok(Page { items, next_page })
+    }
+
+    async fn review_comments(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<ReviewComment>> {
+        #[derive(Deserialize)]
+        struct Comment {
+            id: u64,
+            in_reply_to_id: Option<u64>,
+            user: Option<User>,
+            body: SharedString,
+            created_at: SharedString,
+            html_url: String,
+            path: String,
+            line: Option<u32>,
+            original_line: Option<u32>,
+            side: Option<String>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let endpoint = api.repository(remote, &format!("pulls/{number}/comments?per_page=100"))?;
+        let (comments, next_page) = api.page::<Vec<Comment>>(&endpoint, cursor).await?;
+        let mut items = Vec::with_capacity(comments.len());
+        for comment in comments {
+            items.push(ReviewComment {
+                id: comment.id,
+                thread_id: comment
+                    .in_reply_to_id
+                    .unwrap_or(comment.id)
+                    .to_string()
+                    .into(),
+                author: comment.user.map(|user| user.login),
+                body: comment.body,
+                created_at: comment.created_at,
+                url: comment.html_url.parse()?,
+                path: RepoPath::new(&comment.path)?,
+                line: comment.line,
+                original_line: comment.original_line,
+                side: match comment.side.as_deref() {
+                    Some("LEFT") => Some(DiffSide::Left),
+                    Some("RIGHT") => Some(DiffSide::Right),
+                    _ => None,
+                },
+            });
+        }
+        Ok(Page { items, next_page })
+    }
+
+    async fn reviews(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<Review>> {
+        #[derive(Deserialize)]
+        struct GithubReview {
+            id: u64,
+            user: Option<User>,
+            body: Option<SharedString>,
+            state: String,
+            submitted_at: Option<SharedString>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let endpoint = api.repository(remote, &format!("pulls/{number}/reviews?per_page=100"))?;
+        let (reviews, next_page) = api.page::<Vec<GithubReview>>(&endpoint, cursor).await?;
+        let mut items = Vec::with_capacity(reviews.len());
+        for review in reviews {
+            items.push(Review {
+                id: review.id,
+                author: review.user.map(|user| user.login),
+                body: review.body.unwrap_or_default(),
+                submitted_at: review.submitted_at,
+                state: match review.state.as_str() {
+                    "APPROVED" => ReviewState::Approved,
+                    "CHANGES_REQUESTED" => ReviewState::ChangesRequested,
+                    "COMMENTED" => ReviewState::Commented,
+                    "PENDING" => ReviewState::Pending,
+                    "DISMISSED" => ReviewState::Dismissed,
+                    state => bail!("Unknown review state: {state}"),
+                },
+            });
+        }
+        Ok(Page { items, next_page })
+    }
+
+    async fn requested_reviewers(
+        &self,
+        remote: &ParsedGitRemote,
+        number: u32,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<RequestedReviewer>> {
+        #[derive(Deserialize)]
+        struct Team {
+            slug: SharedString,
+        }
+        #[derive(Deserialize)]
+        struct Reviewers {
+            users: Vec<User>,
+            teams: Vec<Team>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let endpoint = api.repository(
+            remote,
+            &format!("pulls/{number}/requested_reviewers?per_page=100"),
+        )?;
+        let (reviewers, next_page) = api.page::<Reviewers>(&endpoint, cursor).await?;
+        let mut items = Vec::with_capacity(reviewers.users.len() + reviewers.teams.len());
+        items.extend(
+            reviewers
+                .users
+                .into_iter()
+                .map(|user| RequestedReviewer::User(user.login)),
+        );
+        items.extend(
+            reviewers
+                .teams
+                .into_iter()
+                .map(|team| RequestedReviewer::Team(team.slug)),
+        );
+        Ok(Page { items, next_page })
+    }
+
+    async fn checks(
+        &self,
+        remote: &ParsedGitRemote,
+        head_sha: Oid,
+        cursor: Option<&PageCursor>,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Page<Check>> {
+        #[derive(Default, Deserialize)]
+        struct Runs {
+            check_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            name: SharedString,
+            status: String,
+            conclusion: Option<String>,
+            html_url: Option<String>,
+        }
+        #[derive(Default, Deserialize)]
+        struct CombinedStatus {
+            statuses: Vec<Status>,
+        }
+        #[derive(Deserialize)]
+        struct Status {
+            context: SharedString,
+            state: String,
+            target_url: Option<String>,
+        }
+
+        let api = GithubApi::new(self, token, client)?;
+        let runs = api.repository(
+            remote,
+            &format!("commits/{head_sha}/check-runs?per_page=100"),
+        )?;
+        let status = api.repository(remote, &format!("commits/{head_sha}/status?per_page=100"))?;
+        let load_runs = cursor.is_none_or(|cursor| cursor.url_for(&runs).is_some());
+        let load_status = cursor.is_none_or(|cursor| cursor.url_for(&status).is_some());
+        let ((runs, next_runs), (status, next_status)) = match (load_runs, load_status) {
+            (true, true) => try_join!(
+                api.page::<Runs>(&runs, cursor),
+                api.page::<CombinedStatus>(&status, cursor)
+            )?,
+            (true, false) => (api.page(&runs, cursor).await?, Default::default()),
+            (false, true) => (Default::default(), api.page(&status, cursor).await?),
+            (false, false) => bail!("Page belongs to a different request"),
+        };
+        let next_page = [next_runs, next_status]
+            .into_iter()
+            .flatten()
+            .reduce(PageCursor::merge);
+        let mut items = Vec::with_capacity(runs.check_runs.len() + status.statuses.len());
+        for run in runs.check_runs {
+            items.push(Check {
+                name: run.name,
+                state: match (run.status.as_str(), run.conclusion.as_deref()) {
+                    ("completed", Some("success")) => CheckState::Succeeded,
+                    (
+                        "completed",
+                        Some("failure" | "timed_out" | "startup_failure" | "action_required"),
+                    ) => CheckState::Failed,
+                    ("completed", _) => CheckState::Neutral,
+                    _ => CheckState::Pending,
+                },
+                url: run.html_url.and_then(|url| url.parse().ok()),
+            });
+        }
+        for status in status.statuses {
+            items.push(Check {
+                name: status.context,
+                state: match status.state.as_str() {
+                    "success" => CheckState::Succeeded,
+                    "failure" | "error" => CheckState::Failed,
+                    _ => CheckState::Pending,
+                },
+                url: status.target_url.and_then(|url| url.parse().ok()),
+            });
+        }
+        Ok(Page { items, next_page })
+    }
+
+    async fn authenticated_login(
+        &self,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<SharedString> {
+        let api = GithubApi::new(self, token, client)?;
+        let (user, _, _) = api.get::<User>(&api.base.join("user")?, None).await?;
+        Ok(user.login)
+    }
+}
