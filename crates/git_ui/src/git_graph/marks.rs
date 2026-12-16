@@ -1,0 +1,54 @@
+use super::*;
+use collections::HashSet;
+
+impl GitGraph {
+    pub fn selected_commits(&self) -> &HashSet<Oid> {
+        &self.marked_commits
+    }
+
+    pub(super) fn handle_mark_click(
+        &mut self,
+        index: usize,
+        event: &ClickEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !event.modifiers().secondary(cx) {
+            if !self.marked_commits.is_empty() {
+                self.marked_commits.clear();
+                cx.notify();
+            }
+            return false;
+        }
+        if let Some(commit) = self.graph_data.commits.get(index) {
+            let sha = commit.data.sha;
+            if !self.marked_commits.remove(&sha) {
+                self.marked_commits.insert(sha);
+            }
+            cx.notify();
+        }
+        true
+    }
+
+    pub(super) fn retain_visible_marks(&mut self, repository: &Repository) {
+        if !self.marked_commits.is_empty()
+            && let Some(data) = repository.get_graph_data(self.log_source.clone(), self.log_order)
+        {
+            self.marked_commits
+                .retain(|sha| data.commit_oid_to_index.contains_key(sha));
+        }
+    }
+
+    pub(super) fn mark_color(&self, index: usize, cx: &App) -> Option<Hsla> {
+        if self.marked_commits.is_empty() {
+            return None;
+        }
+        let commit = self.graph_data.commits.get(index)?;
+        self.marked_commits
+            .contains(&commit.data.sha)
+            .then(|| cx.theme().colors().element_selection_background)
+    }
+
+    pub(super) fn marked_graph(&self, cx: &Context<Self>) -> Option<Entity<Self>> {
+        (!self.marked_commits.is_empty()).then(|| cx.entity())
+    }
+}

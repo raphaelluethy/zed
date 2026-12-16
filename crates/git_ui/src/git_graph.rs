@@ -1,3 +1,5 @@
+mod marks;
+
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
     commit_context_menu::{
@@ -1512,6 +1514,7 @@ pub struct GitGraph {
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
     selected_commit_sha: Option<Oid>,
+    marked_commits: collections::HashSet<Oid>,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     ref_labels_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -1810,6 +1813,7 @@ impl GitGraph {
             column_visibility,
             selected_entry_idx: None,
             selected_commit_sha: None,
+            marked_commits: Default::default(),
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             ref_labels_bounds: Rc::new(Cell::new(None)),
@@ -1846,6 +1850,7 @@ impl GitGraph {
             {
                 match event {
                     GitGraphEvent::FullyLoaded => {
+                        self.retain_visible_marks(repository.read(cx));
                         if let Some(oid) = self.pending_select_sha {
                             let pending_sha_index = repository
                                 .read(cx)
@@ -2716,6 +2721,7 @@ impl GitGraph {
                 .contains_key(&repo_id)
         {
             self.repo_id = repo_id;
+            self.marked_commits.clear();
             self.clear_selection();
             self.invalidate_state(cx);
         }
@@ -3807,6 +3813,7 @@ impl GitGraph {
             self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
+        let marked_graph = self.marked_graph(cx);
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -3817,6 +3824,8 @@ impl GitGraph {
                     let theme = cx.theme();
                     let accent_colors = theme.accents();
                     let background = theme.colors().editor_background;
+                    let graph = marked_graph.as_ref().map(|graph| graph.read(cx));
+                    let mark_color = |index| graph?.mark_color(index, cx);
 
                     let hover_bg = theme.colors().element_hover.opacity(0.6);
                     let selected_bg = if is_focused {
@@ -3832,7 +3841,8 @@ impl GitGraph {
                         let is_context_menu_target =
                             context_menu_target_index == Some(absolute_row_idx);
 
-                        if is_hovered || is_selected || is_context_menu_target {
+                        let mark = mark_color(absolute_row_idx);
+                        if is_hovered || is_selected || is_context_menu_target || mark.is_some() {
                             let row_y = bounds.origin.y + visible_row_idx as f32 * row_height
                                 - vertical_scroll_offset;
                             let row_bounds = Bounds::new(
@@ -3848,7 +3858,7 @@ impl GitGraph {
                             } else {
                                 hover_bg
                             };
-                            window.paint_quad(gpui::fill(row_bounds, bg_color));
+                            window.paint_quad(gpui::fill(row_bounds, mark.unwrap_or(bg_color)));
                         }
                     }
 
@@ -3875,7 +3885,9 @@ impl GitGraph {
 
                         // Match the node halo to the row's effective background so
                         // the ring blends seamlessly on hovered/selected rows.
-                        let node_background = if selected_entry_idx == Some(absolute_row_idx)
+                        let node_background = if let Some(mark) = mark_color(absolute_row_idx) {
+                            background.blend(mark)
+                        } else if selected_entry_idx == Some(absolute_row_idx)
                             || context_menu_target_index == Some(absolute_row_idx)
                         {
                             background.blend(selected_bg)
@@ -4128,13 +4140,14 @@ impl GitGraph {
             let is_selected = selected_entry_idx == Some(absolute_idx)
                 || context_menu_entry_idx == Some(absolute_idx);
             let is_hovered = hovered_entry_idx == Some(absolute_idx);
-            if !is_selected && !is_hovered {
+            let mark = self.mark_color(absolute_idx, cx);
+            if !is_selected && !is_hovered && mark.is_none() {
                 continue;
             }
 
             let visible_row_idx = absolute_idx - first_visible_row;
             let top = visible_row_idx as f32 * row_height - vertical_scroll_offset;
-            let bg_color = if is_selected { selected_bg } else { hover_bg };
+            let bg_color = mark.unwrap_or(if is_selected { selected_bg } else { hover_bg });
 
             elements.push(
                 div()
@@ -4273,6 +4286,9 @@ impl GitGraph {
             focus_handle.focus(window, cx);
         }
 
+        if self.handle_mark_click(entry_idx, event, cx) {
+            return;
+        }
         self.select_entry(entry_idx, scroll_strategy, cx);
 
         if event.click_count() >= 2 {
@@ -4697,6 +4713,7 @@ impl Render for GitGraph {
                                         .child(self.render_graph_canvas(window, cx)),
                                 );
 
+                            let marked_graph = self.marked_graph(cx);
                             let commits_table = Table::new(4)
                                 .interactable(&self.table_interaction_state)
                                 .hide_row_borders()
@@ -4714,6 +4731,8 @@ impl Render for GitGraph {
                                     let weak = weak_self.clone();
                                     let weak_for_hover = weak.clone();
                                     let weak_for_context_menu = weak.clone();
+                                    let mark = marked_graph.as_ref()
+                                        .and_then(|graph| graph.read(cx).mark_color(index, cx));
 
                                     let hover_bg = cx.theme().colors().element_hover.opacity(0.6);
                                     let selected_bg = if is_focused {
@@ -4731,6 +4750,7 @@ impl Render for GitGraph {
                                             is_hovered && !is_selected && !is_context_menu_target,
                                             |row| row.bg(hover_bg),
                                         )
+                                        .when_some(mark, |row, color| row.bg(color))
                                         .on_hover(move |&is_hovered, _, cx| {
                                             weak_for_hover
                                                 .update(cx, |this, cx| {
@@ -5564,6 +5584,8 @@ fn generate_parents_from_oids(
 
 #[cfg(test)]
 mod tests {
+    mod marks;
+
     use super::*;
     use anyhow::{Context, Result, bail};
     use collections::{HashMap, HashSet};
