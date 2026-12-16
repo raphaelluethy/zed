@@ -1,4 +1,5 @@
 use super::*;
+use std::{cell::Cell, rc::Rc};
 
 #[gpui::test]
 async fn confirm_dispatches_to_original_editor(cx: &mut TestAppContext) {
@@ -8,24 +9,44 @@ async fn confirm_dispatches_to_original_editor(cx: &mut TestAppContext) {
     let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = root.read_with(cx, |root, _| root.workspace().clone());
     let editor = cx.new_window_entity(Editor::single_line);
-    let focus = cx.read(|cx| editor.focus_handle(cx));
-    let delegate = CommandPaletteDelegate::for_focused(workspace.downgrade(), focus);
+    let invocations = Rc::new(Cell::new(0));
+    let _subscription = editor.update(cx, |editor, _| {
+        let invocations = invocations.clone();
+        editor.register_action(move |_: &RemoveSelected, _, _| {
+            invocations.set(invocations.get() + 1);
+        })
+    });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
         window.focus(&editor.focus_handle(cx), cx);
     });
-    cx.simulate_input("abc");
+    cx.run_until_parked();
 
-    let picker = cx.new_window_entity(|window, cx| Picker::uniform_list(delegate, window, cx));
-    picker.update_in(cx, |picker, window, cx| {
-        window.focus(&picker.focus_handle(cx), cx);
-        assert!(!editor.focus_handle(cx).is_focused(window));
-        picker.update_matches("editor: backspace".into(), window, cx);
+    let picker = workspace.update_in(cx, |workspace, window, cx| {
+        assert!(window.is_action_available(&RemoveSelected, cx));
+        let delegate = CommandPaletteDelegate::for_focused(
+            cx.weak_entity(),
+            editor.focus_handle(cx),
+            window,
+            cx,
+        );
+        window.focus(&workspace.focus_handle(cx), cx);
+        assert!(!window.is_action_available(&RemoveSelected, cx));
+        workspace.toggle_modal(window, cx, |window, cx| {
+            Picker::uniform_list(delegate, window, cx)
+        });
+        workspace
+            .active_modal::<Picker<CommandPaletteDelegate>>(cx)
+            .expect("mounted picker")
     });
     cx.run_until_parked();
     picker.update_in(cx, |picker, window, cx| {
-        picker.delegate.confirm(false, window, cx)
+        assert!(picker.focus_handle(cx).is_focused(window));
+        assert!(!window.is_action_available(&RemoveSelected, cx));
+        picker.set_query("command palette: remove selected", window, cx);
     });
     cx.run_until_parked();
-    assert_eq!(editor.read_with(cx, |editor, cx| editor.text(cx)), "ab");
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(invocations.get(), 1);
 }

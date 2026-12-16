@@ -139,9 +139,9 @@ impl CommandPalette {
         cx: &mut Context<Self>,
     ) -> Self {
         let delegate = CommandPaletteDelegate::new(
-            Some(cx.weak_entity()),
+            cx.entity().downgrade(),
             entity,
-            Some(Self::available_commands(window, cx)),
+            Self::available_commands(window, cx),
             previous_focus_handle,
         );
 
@@ -198,9 +198,9 @@ impl Render for CommandPalette {
 
 pub struct CommandPaletteDelegate {
     latest_query: String,
-    command_palette: Option<WeakEntity<CommandPalette>>,
+    command_palette: WeakEntity<CommandPalette>,
     workspace: WeakEntity<Workspace>,
-    all_commands: Option<Vec<Command>>,
+    all_commands: Vec<Command>,
     commands: Vec<Command>,
     matches: Vec<StringMatch>,
     selected_ix: usize,
@@ -321,9 +321,9 @@ impl Clone for Command {
 
 impl CommandPaletteDelegate {
     fn new(
-        command_palette: Option<WeakEntity<CommandPalette>>,
+        command_palette: WeakEntity<CommandPalette>,
         workspace: WeakEntity<Workspace>,
-        commands: Option<Vec<Command>>,
+        commands: Vec<Command>,
         previous_focus_handle: FocusHandle,
     ) -> Self {
         Self {
@@ -331,7 +331,7 @@ impl CommandPaletteDelegate {
             workspace,
             all_commands: commands.clone(),
             matches: Vec::new(),
-            commands: commands.unwrap_or_default(),
+            commands,
             selected_ix: 0,
             previous_focus_handle,
             latest_query: String::new(),
@@ -601,10 +601,7 @@ impl PickerDelegate for CommandPaletteDelegate {
         let is_zed_link = parse_zed_link(query_str, cx).is_some();
 
         let task = cx.background_spawn({
-            let mut commands = self
-                .all_commands
-                .get_or_insert_with(|| CommandPalette::available_commands(window, cx))
-                .clone();
+            let mut commands = self.all_commands.clone();
             let command_usage = self.command_usage(cx);
             let executor = cx.background_executor().clone();
             let query = normalize_action_query(query_str);
@@ -712,9 +709,9 @@ impl PickerDelegate for CommandPaletteDelegate {
     }
 
     fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(palette) = &self.command_palette {
-            palette.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
-        }
+        self.command_palette
+            .update(cx, |_, cx| cx.emit(DismissEvent))
+            .ok();
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -743,11 +740,13 @@ impl PickerDelegate for CommandPaletteDelegate {
 
         let action_ix = self.matches[self.selected_ix].candidate_id;
         let command = self.commands.swap_remove(action_ix);
-        telemetry::event!(
-            "Action Invoked",
-            source = "command palette",
-            action = command.name
-        );
+        if self.command_palette.upgrade().is_some() {
+            telemetry::event!(
+                "Action Invoked",
+                source = "command palette",
+                action = command.name
+            );
+        }
         self.matches.clear();
         self.commands.clear();
         let command_name = command.name.clone();
