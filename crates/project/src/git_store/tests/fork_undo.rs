@@ -965,6 +965,44 @@ async fn quit_after_first_pick_failed_leaves_no_undo(cx: &mut TestAppContext) {
     );
 }
 
+async fn discard_and_undo_unrelated_file(
+    path: &Path,
+    repository: &Entity<Repository>,
+    cx: &mut TestAppContext,
+) {
+    std::fs::write(path.join("unrelated"), "local").expect("write");
+    let discard = record(
+        repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("unrelated")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    assert!(!path.join("unrelated").exists());
+    let id = discard.undo.await.expect("discard id");
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("undo during stopped operation");
+    assert_eq!(
+        std::fs::read(path.join("unrelated")).expect("restored"),
+        b"local"
+    );
+    std::fs::remove_file(path.join("unrelated")).expect("remove test file");
+}
+
+#[gpui::test]
+async fn discard_undo_after_failed_pick_with_active_sequencer(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "second", cx).await;
+    discard_and_undo_unrelated_file(path, &repository, cx).await;
+    git(path, &["cherry-pick", "--abort"]).await;
+}
+
 #[gpui::test]
 async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
@@ -978,6 +1016,9 @@ async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) 
     let stopped = record(&repository, merge(), cx).await;
     assert_eq!(stopped.outcome, OperationOutcome::Stopped);
     undo(&repository, cx).await.expect_err("pending merge");
+    let conflicts = git(path, &["ls-files", "-u"]).await;
+    discard_and_undo_unrelated_file(path, &repository, cx).await;
+    assert_eq!(git(path, &["ls-files", "-u"]).await, conflicts);
     repository
         .update(cx, |repository, cx| repository.abort_operation(cx))
         .await

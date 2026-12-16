@@ -275,12 +275,19 @@ impl UndoEntry {
         if log.len() == MAX_ENTRIES {
             log.pop_front();
         }
-        log.push_back(Self {
-            id,
-            restore,
-            stop,
-            pending,
-        });
+        // Continue and Abort look for the stopped operation at the back.
+        let below_stop = matches!(restore, Restore::Discard(_))
+            && log.back().is_some_and(|entry| entry.stop.is_some());
+        let position = log.len() - usize::from(below_stop);
+        log.insert(
+            position,
+            Self {
+                id,
+                restore,
+                stop,
+                pending,
+            },
+        );
         Ok(())
     }
 }
@@ -304,11 +311,14 @@ impl Repository {
             cx,
             async move |local| {
                 let backend = local.backend.clone();
-                anyhow::ensure!(
-                    backend.operation_in_progress().await?.is_none(),
-                    "Continue or abort the current Git operation first"
-                );
-                UndoEntry::discard_external_stop(&log)?;
+                if backend.operation_in_progress().await?.is_some() {
+                    anyhow::ensure!(
+                        matches!(operation, RecordedOperation::Discard(_)),
+                        "Continue or abort the current Git operation first"
+                    );
+                } else {
+                    UndoEntry::discard_external_stop(&log)?;
+                }
                 let (ready, undo) = oneshot::channel();
                 if let RecordedOperation::Discard(paths) = operation {
                     let backup = discard::run(local, paths, repository, &async_cx).await?;
@@ -466,19 +476,33 @@ impl Repository {
             async move |local| {
                 let log = log.context("Nothing to undo in this repository")?;
                 let operation = local.backend.operation_in_progress().await?;
-                anyhow::ensure!(
-                    operation.is_none(),
-                    "Continue or abort the current Git operation before undoing"
-                );
-                UndoEntry::discard_external_stop(&log)?;
-                let (id, restore) = {
+                if operation.is_none() {
+                    UndoEntry::discard_external_stop(&log)?;
+                }
+                let (position, id, restore) = {
                     let log = log.borrow();
-                    let entry = log.back().context("Nothing to undo in this repository")?;
+                    // Continue needs the stop at the back. Only discards recorded
+                    // after it can be undone while that operation is in progress.
+                    let stopped = log.back().filter(|entry| entry.stop.is_some());
+                    let latest = log
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, entry)| entry.stop.is_none());
+                    anyhow::ensure!(
+                        operation.is_none()
+                            || latest.is_some_and(|(_, entry)| {
+                                matches!(entry.restore, Restore::Discard(_))
+                                    && stopped.is_none_or(|stop| entry.id.0 > stop.id.0)
+                            }),
+                        "Continue or abort the current Git operation before undoing"
+                    );
+                    let (position, entry) = latest.context("Nothing to undo in this repository")?;
                     anyhow::ensure!(
                         expected.is_none_or(|id| id == entry.id),
                         "This is no longer the latest Git operation"
                     );
-                    (entry.id, entry.restore.clone())
+                    (position, entry.id, entry.restore.clone())
                 };
                 match restore {
                     Restore::Tip(tip) => tip.restore(local).await?,
@@ -495,7 +519,7 @@ impl Repository {
                         .await;
                         if let Err(error) = result {
                             if backup.kept_for_recovery() {
-                                log.borrow_mut().pop_back();
+                                log.borrow_mut().remove(position);
                                 return Err(error);
                             }
                             return Err(DiscardRefusal {
@@ -507,7 +531,7 @@ impl Repository {
                         }
                     }
                 }
-                log.borrow_mut().pop_back();
+                log.borrow_mut().remove(position);
                 Ok(())
             },
         )

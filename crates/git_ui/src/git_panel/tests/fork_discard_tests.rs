@@ -115,7 +115,7 @@ async fn backup_failure_never_falls_back_to_discard(cx: &mut TestAppContext) {
     cx.update(enable_backup);
     let (fs, panel, mut cx) = setup_git_panel_with_index_contents(
         cx,
-        &[("partial", "head")],
+        &[],
         &[("partial", "staged")],
         json!({".git": {}, "partial": "unstaged"}),
     )

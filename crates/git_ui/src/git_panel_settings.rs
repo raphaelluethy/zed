@@ -80,7 +80,7 @@ impl Settings for GitPanelSettings {
             sort_by: git_panel.sort_by.unwrap(),
             group_by: git_panel.group_by.unwrap(),
             collapse_untracked_diff: git_panel.collapse_untracked_diff.unwrap(),
-            stash_before_discard: git_panel.stash_before_discard.unwrap_or_default(),
+            stash_before_discard: git_panel.stash_before_discard.unwrap(),
             tree_view: git_panel.tree_view.unwrap(),
             diff_stats: git_panel.diff_stats.unwrap(),
             show_count_badge: git_panel.show_count_badge.unwrap(),
