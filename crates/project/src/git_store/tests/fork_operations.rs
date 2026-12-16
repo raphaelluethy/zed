@@ -38,6 +38,8 @@ async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppConte
     repository.read_with(cx, |repository, _| {
         assert_eq!(repository.merge.operation, Some(GitOperation::Merge))
     });
+    fs.with_git_state(&dot_git, false, |state| state.load_revisions_calls.clear())
+        .expect("reset read log after status scan");
     let stages = repository
         .read_with(cx, |repository, cx| {
             repository.load_conflict_stages(repo_path("tracked"), cx)
@@ -45,6 +47,10 @@ async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppConte
         .await
         .expect("read stages");
     assert_eq!(stages.theirs.as_deref(), Some(b"new".as_slice()));
+    fs.with_git_state(&dot_git, false, |state| {
+        assert!(state.load_revisions_calls.is_empty())
+    })
+    .expect("stage reads bypass load_revisions");
     repository
         .update(cx, |repository, cx| {
             repository.resolve_conflict(repo_path("tracked"), ConflictResolution::Theirs, cx)
@@ -65,7 +71,6 @@ async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppConte
             Some(b"new".as_slice())
         );
         assert!(state.unmerged_paths.is_empty());
-        assert!(state.load_revisions_calls.is_empty());
     })
     .expect("index");
     let outcome = repository
@@ -79,6 +84,84 @@ async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppConte
         assert_eq!(repository.merge.operation, None)
     });
     fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
+async fn successive_real_rebase_edits_change_merge_details(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let git = async |arguments: &[&str]| {
+        let output = util::command::new_command("git")
+            .current_dir(directory.path())
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_CONFIG_SYSTEM", "")
+            .args(["-c", "user.name=test", "-c", "user.email=test@zed.dev"])
+            .args(arguments)
+            .output()
+            .await
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-b", "main"]).await;
+    for message in ["base", "first", "second"] {
+        std::fs::write(directory.path().join("tracked"), message).expect("write change");
+        git(&["add", "tracked"]).await;
+        git(&["commit", "-m", message]).await;
+    }
+    let backend: Arc<dyn GitRepository> = Arc::new(
+        git::repository::RealGitRepository::new(
+            &directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("open real repository"),
+    );
+    let mut details = MergeDetails::default();
+    let first = git(&["rev-parse", "HEAD^"]).await;
+    let second = git(&["rev-parse", "HEAD"]).await;
+    let environment = Arc::new(HashMap::from_iter([
+        ("GIT_CONFIG_GLOBAL".into(), String::new()),
+        ("GIT_CONFIG_SYSTEM".into(), String::new()),
+        ("GIT_COMMITTER_NAME".into(), "test".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "test@zed.dev".into()),
+    ]));
+    git(&[
+        "-c",
+        "sequence.editor=sed -i.bak -e s/^pick/edit/",
+        "rebase",
+        "-i",
+        "HEAD~2",
+    ])
+    .await;
+    for (head, outcome) in [
+        (first, OperationOutcome::Stopped),
+        (second, OperationOutcome::Completed),
+    ] {
+        assert_eq!(git(&["status", "--porcelain"]).await, "");
+        assert!(details.update(&backend, Vec::new()).await);
+        assert_eq!(details.operation, Some(GitOperation::Rebase));
+        assert_eq!(details.operation_head.as_deref(), Some(head.as_str()));
+        assert!(!details.update(&backend, Vec::new()).await);
+        assert_eq!(
+            backend
+                .continue_operation(environment.clone())
+                .await
+                .expect("continue"),
+            outcome
+        );
+    }
+    assert!(details.update(&backend, Vec::new()).await);
+    assert_eq!(details.operation, None);
+    assert_eq!(details.operation_head, None);
 }
 
 #[gpui::test]

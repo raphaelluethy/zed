@@ -221,42 +221,6 @@ fn start_edit_rebase(path: &Path) {
 }
 
 #[gpui::test]
-async fn continue_detects_successive_external_rebase_edits(cx: &mut TestAppContext) {
-    let (directory, repository) = setup_repository(cx);
-    let path = directory.path();
-    start_edit_rebase(path);
-    for (message, outcome) in [
-        ("first", OperationOutcome::Stopped),
-        ("second", OperationOutcome::Completed),
-    ] {
-        assert_eq!(
-            git_command_output(path, ["log", "-1", "--format=%s"]),
-            message
-        );
-        assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
-        assert_eq!(
-            repository.operation_in_progress().await.expect("rebase"),
-            Some(GitOperation::Rebase)
-        );
-        assert_eq!(
-            repository
-                .continue_operation(operation_environment())
-                .await
-                .expect("continue"),
-            outcome
-        );
-    }
-    assert_eq!(
-        repository.operation_in_progress().await.expect("complete"),
-        None
-    );
-    repository
-        .continue_operation(operation_environment())
-        .await
-        .expect_err("nothing left to continue");
-}
-
-#[gpui::test]
 async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
@@ -267,6 +231,26 @@ async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext)
         .expect("start merge");
     fs::write(path.join("tracked"), "resolved\n").expect("resolve");
     git_command(path, ["add", "tracked"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        repository.set_trusted(true);
+        let hooks = path.join(".git/hooks");
+        fs::create_dir_all(&hooks).expect("create hooks directory");
+        let hook = hooks.join("pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho rejected:$GIT_COMMITTER_EMAIL >&2\nexit 1\n",
+        )
+        .expect("write hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("enable hook");
+        let error = repository
+            .continue_operation(operation_environment())
+            .await
+            .expect_err("hook rejected the commit");
+        assert!(error.to_string().contains("rejected:test@zed.dev"));
+        fs::remove_file(hook).expect("remove hook");
+    }
     assert_eq!(
         repository
             .continue_operation(operation_environment())
@@ -280,16 +264,45 @@ async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext)
     );
 }
 
-#[gpui::test]
-async fn skip_advances_a_sequence_but_refuses_a_merge(cx: &mut TestAppContext) {
-    let (directory, repository) = setup_repository(cx);
-    let path = directory.path();
+fn conflicting_sequence(path: &Path) -> Vec<String> {
     diverge(path);
     git_command(path, ["checkout", "topic"]);
     fs::write(path.join("tracked"), "next\n").expect("write next change");
     git_command(path, ["commit", "-am", "next"]);
     git_command(path, ["checkout", "main"]);
-    let commits = vec!["topic^".into(), "topic".into()];
+    vec!["topic^".into(), "topic".into()]
+}
+
+#[gpui::test]
+async fn manual_commit_leaves_only_the_sequencer(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let commits = conflicting_sequence(path);
+    assert_eq!(
+        repository
+            .cherry_pick(commits.clone(), operation_environment())
+            .await
+            .expect("first"),
+        OperationOutcome::Stopped
+    );
+    fs::write(path.join("tracked"), "manual\n").expect("resolve");
+    git_command(path, ["commit", "-am", "manual resolution"]);
+    assert!(repository.git_dir.join("sequencer/todo").is_file());
+    assert_eq!(
+        repository.operation_in_progress().await.expect("state"),
+        None
+    );
+    repository
+        .cherry_pick(commits, operation_environment())
+        .await
+        .expect_err("unfinished sequence");
+}
+
+#[gpui::test]
+async fn skip_advances_a_sequence_but_refuses_a_merge(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let commits = conflicting_sequence(path);
     assert_eq!(
         repository
             .cherry_pick(commits, operation_environment())
