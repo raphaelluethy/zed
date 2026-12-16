@@ -48,8 +48,10 @@ impl CommitContextMenuData {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Comparison {
     pair: [Oid; 2],
+    loading: bool,
     pub(super) title: SharedString,
     pub(super) tooltip: SharedString,
     status: Option<(SharedString, Color)>,
@@ -59,6 +61,7 @@ impl Comparison {
     fn new([base, head]: [Oid; 2]) -> Self {
         Self {
             pair: [base, head],
+            loading: true,
             title: format!("{} → {}", base.display_short(), head.display_short()).into(),
             tooltip: format!("Base: {base}\nHead: {head}").into(),
             status: Some(("Loading changes…".into(), Color::Muted)),
@@ -131,33 +134,22 @@ impl CommitView {
         });
     }
 
-    pub(super) fn split_comparison(
+    pub(super) fn split_loading_comparison(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<Self>> {
-        let comparison = self.comparison.as_ref()?;
+        let comparison = self.comparison.as_ref().filter(|range| range.loading)?;
         let workspace = self.workspace.upgrade()?;
-        let style = self.editor.read(cx).diff_view_style();
-        // Swap clears the current multibuffer, so the split needs its own copy.
         Some(cx.new(|cx| {
-            let view = Self::new_range(
+            Self::new_range(
                 comparison.pair,
                 self.repository.clone(),
                 self.project.clone(),
                 workspace,
                 window,
                 cx,
-            );
-            // SplittableEditor applies the global style in a deferred callback.
-            cx.defer_in(window, move |view, window, cx| {
-                if view.editor.read(cx).diff_view_style() != style {
-                    view.editor.update(cx, |editor, cx| {
-                        editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
-                    });
-                }
-            });
-            view
+            )
         }))
     }
 
@@ -263,6 +255,7 @@ impl CommitView {
             .await;
             this.update(cx, |view, cx| {
                 if let Some(comparison) = &mut view.comparison {
+                    comparison.loading = false;
                     comparison.status = result
                         .unwrap_or_else(|error| Some((comparison_error(&error), Color::Error)));
                     cx.notify();
@@ -396,15 +389,22 @@ mod tests {
             view.show_range(pair, Task::ready(Err(error)), window, cx);
         });
         cx.run_until_parked();
-        view.read_with(cx, |view, _| {
-            let comparison = view.comparison.as_ref().expect("comparison");
-            let (message, color) = comparison.status.as_ref().expect("error message");
-            assert_eq!(
-                message.as_ref(),
-                "Comparison too large: at least 268435457 bytes of file content (limit: 256 MiB)."
-            );
-            assert_eq!(*color, Color::Error);
-        });
+        let split = view
+            .update_in(cx, |view, window, cx| view.clone_on_split(None, window, cx))
+            .await
+            .expect("split comparison");
+        cx.run_until_parked();
+        for tab in [view, split] {
+            tab.read_with(cx, |view, _| {
+                let comparison = view.comparison.as_ref().expect("comparison");
+                let (message, color) = comparison.status.as_ref().expect("error message");
+                assert_eq!(
+                    message.as_ref(),
+                    "Comparison too large: at least 268435457 bytes of file content (limit: 256 MiB)."
+                );
+                assert_eq!(*color, Color::Error);
+            });
+        }
     }
 
     #[gpui::test]

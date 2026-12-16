@@ -252,6 +252,22 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
         .await
         .expect("split comparison");
     cx.run_until_parked();
+    split.read_with(cx, |split, cx| {
+        let copy = split.active_item().expect("split tab");
+        let copy_editor = copy.act_as::<Editor>(cx).expect("split editor");
+        let source = editor.read(cx).buffer();
+        let target = copy_editor.read(cx).buffer();
+        assert_ne!(source, target);
+        let source = source.read(cx);
+        let target = target.read(cx);
+        assert_eq!(source.all_buffers(), target.all_buffers());
+        let file = source.all_buffers_iter().next().expect("file");
+        let id = file.read(cx).remote_id();
+        assert_eq!(
+            source.diff_for(id).expect("source diff"),
+            target.diff_for(id).expect("split diff")
+        );
+    });
     pane.update_in(cx, |pane, window, cx| {
         pane.activate_item(0, false, false, window, cx);
     });

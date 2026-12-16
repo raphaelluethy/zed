@@ -1465,7 +1465,7 @@ impl Item for CommitView {
     where
         Self: Sized,
     {
-        if let Some(view) = self.split_comparison(window, cx) {
+        if let Some(view) = self.split_loading_comparison(window, cx) {
             return Task::ready(Some(view));
         }
         let file_statuses = self
@@ -1481,7 +1481,13 @@ impl Item for CommitView {
         };
         let project = self.project.clone();
         let diff_view_style = self.editor.read(cx).diff_view_style();
-        let multibuffer = self.multibuffer.clone();
+        let multibuffer = if self.comparison.is_some() {
+            // Swap clears excerpts, so only the underlying buffers and diffs can be shared.
+            self.multibuffer
+                .update(cx, |buffer, cx| cx.new(|cx| buffer.clone(cx)))
+        } else {
+            self.multibuffer.clone()
+        };
         Task::ready(Some(cx.new(|cx| {
             let commit_view = cx.weak_entity();
             let editor = cx.new({
@@ -1525,9 +1531,9 @@ impl Item for CommitView {
                 message,
                 message_expanded: self.message_expanded,
                 message_scroll_handle: ScrollHandle::new(),
-                multibuffer: self.multibuffer.clone(),
+                multibuffer,
                 commit: self.commit.clone(),
-                comparison: None,
+                comparison: self.comparison.clone(),
                 stash: self.stash,
                 repository: self.repository.clone(),
                 project: self.project.clone(),
