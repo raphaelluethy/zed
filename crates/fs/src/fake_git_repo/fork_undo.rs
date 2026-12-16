@@ -8,6 +8,10 @@ impl ForkUndo for FakeGitRepository {
         async { bail!("Discard backups require a real Git repository") }.boxed()
     }
 
+    fn restore_discard(&self, _: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>> {
+        async { bail!("Discard backups require a real Git repository") }.boxed()
+    }
+
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>> {
         self.with_state_async(false, |state| {
             Ok(UndoHead {

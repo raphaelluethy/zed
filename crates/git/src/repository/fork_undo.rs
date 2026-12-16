@@ -19,6 +19,8 @@ pub enum RestoreMode {
 pub trait ForkUndo {
     fn backup_discard(&self, paths: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>>;
 
+    fn restore_discard(&self, backup: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>>;
+
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>>;
 
     fn check_undo_tree(
@@ -49,6 +51,13 @@ impl ForkUndo for RealGitRepository {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move { DiscardBackup::create(git?, paths).await })
+            .boxed()
+    }
+
+    fn restore_discard(&self, backup: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { backup.restore(git?).await })
             .boxed()
     }
 

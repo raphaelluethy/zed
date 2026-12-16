@@ -1,5 +1,58 @@
 use super::*;
 
+#[cfg(unix)]
+#[gpui::test]
+async fn untracked_undo_refuses_obstructions_and_restores_raw_files_without_head(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git_init_repo(path);
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open repository");
+    fs::write(path.join(".gitattributes"), "*.bin text eol=lf\n").expect("attributes");
+    fs::create_dir(path.join("sub")).expect("subdirectory");
+    let file = path.join("sub/file.bin");
+    let link = path.join("link");
+    fs::write(&file, b"\x00\xff\r\n").expect("binary file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).expect("executable");
+    symlink("missing", &link).expect("dangling link");
+    let backup = repository
+        .backup_discard(DiscardPaths {
+            untracked: vec![repo_path("link"), repo_path("sub/file.bin")],
+            ..Default::default()
+        })
+        .await
+        .expect("backup");
+    fs::remove_file(&link).expect("remove link");
+    fs::remove_file(&file).expect("remove file");
+    fs::remove_dir(path.join("sub")).expect("remove directory");
+    let backup = Arc::new(backup.finish().await.expect("record"));
+    let undo = || repository.restore_discard(backup.clone());
+    symlink(".", path.join("sub")).expect("redirect");
+    undo().await.expect_err("redirected parent");
+    assert!(!path.join("file.bin").exists());
+    fs::remove_file(path.join("sub")).expect("clear symlink");
+    fs::create_dir(path.join("sub")).expect("subdirectory");
+    fs::write(path.join(".gitignore"), "*.bin\n").expect("ignore");
+    fs::write(&file, "later").expect("collision");
+    undo().await.expect_err("ignored file");
+    assert_eq!(fs::read(&file).expect("later bytes"), b"later");
+    assert!(!link.is_symlink());
+    fs::remove_file(&file).expect("clear collision");
+    undo().await.expect("retry");
+    assert_eq!(fs::read(&file).expect("raw"), b"\x00\xff\r\n");
+    assert_eq!(
+        fs::metadata(&file).expect("mode").permissions().mode() & 0o777,
+        0o750
+    );
+    assert_eq!(fs::read_link(link).expect("link"), Path::new("missing"));
+    assert!(git_command_output(path, ["ls-files"]).is_empty());
+}
+
 #[gpui::test]
 async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes(
     cx: &mut TestAppContext,

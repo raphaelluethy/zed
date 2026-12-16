@@ -1,6 +1,8 @@
 use super::*;
 use anyhow::ensure;
 use std::fs;
+use tempfile::{NamedTempFile, TempPath};
+use util::paths::PathExt as _;
 
 #[derive(Default)]
 pub struct DiscardPaths {
@@ -190,6 +192,79 @@ impl DiscardBackup {
             })
             .await
     }
+
+    pub(super) async fn restore(&self, mut git: GitBinary) -> Result<()> {
+        ensure!(
+            git.git_directory == self.git.git_directory
+                && git.working_directory == self.git.working_directory,
+            "Cannot undo discard in a different worktree"
+        );
+        ensure!(
+            git.is_trusted || self.head.is_none(),
+            "Trust this project before restoring tracked changes"
+        );
+        git.envs.insert("GIT_LITERAL_PATHSPECS".into(), "1".into());
+        let after = self.after.as_ref().context("Discard did not finish")?;
+        let check = async || {
+            self.check_index(&git).await?;
+            let current = git.working_files(&self.paths, false).await?;
+            for path in self.paths.iter() {
+                ensure!(
+                    current.get(path) == after.get(path),
+                    "Cannot undo discard: {path:?} changed since the discard"
+                );
+            }
+            anyhow::Ok(())
+        };
+        check().await?;
+        let mut prepared = git.prepare_restore(&self.before, after).await?;
+        let mut args = vec!["update-index".to_owned(), "--add".to_owned()];
+        let mut remove = Vec::new();
+        if !self.paths.all.is_empty() || !self.paths.added.is_empty() {
+            // The parent is the stash, whose second parent is the original
+            // index. Unlike restore --staged, --cacheinfo rejects a staged
+            // file that now occupies an ancestor of a path we're adding.
+            let original = git
+                .discard_entries(&self.paths, Some(&format!("{}^^2", self.commit)))
+                .await?;
+            for path in self.paths.all.iter().chain(&self.paths.added) {
+                if let Some(blob) = original.get(path) {
+                    args.extend([
+                        "--cacheinfo".to_owned(),
+                        format!("{:o}", blob.mode),
+                        blob.oid.to_string(),
+                        path.as_unix_str().to_owned(),
+                    ]);
+                } else {
+                    remove.push(path.as_unix_str().to_owned());
+                }
+            }
+        }
+        if !remove.is_empty() {
+            args.extend(["--force-remove".to_owned(), "--".to_owned()]);
+            args.extend(remove);
+        }
+
+        // Preparing large blobs can take time. Recheck the entire selection
+        // before publishing even the first change.
+        check().await?;
+        if args.len() > 2 {
+            git.run(&args).await?;
+        }
+        for path in self.paths.iter() {
+            let destination = git.checked_file(path)?;
+            if let Some(file) = prepared.remove(path) {
+                if after.contains_key(path) {
+                    file.persist(destination)?;
+                } else {
+                    file.persist_noclobber(destination)?;
+                }
+            } else if !self.before.contains_key(path) && after.contains_key(path) {
+                fs::remove_file(destination)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Drop for DiscardBackup {
@@ -220,6 +295,79 @@ impl Drop for DiscardBackup {
 }
 
 impl GitBinary {
+    async fn prepare_restore(
+        &self,
+        before: &Files,
+        after: &Files,
+    ) -> Result<HashMap<RepoPath, TempPath>> {
+        let mut prepared = HashMap::default();
+        let mut child = self
+            .build_command(&["--no-replace-objects", "cat-file", "--batch=%(objectsize)"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = child.stdin.take().context("Missing cat-file stdin")?;
+        let mut stdout = BufReader::new(child.stdout.take().context("Missing cat-file stdout")?);
+        for (path, blob) in before {
+            if after.get(path) == Some(blob) {
+                continue;
+            }
+            let destination = self.checked_file(path)?;
+            let parent = destination.parent().context("Missing parent directory")?;
+            fs::create_dir_all(parent)?;
+            stdin
+                .write_all(format!("{}\n", blob.oid).as_bytes())
+                .await?;
+            stdin.flush().await?;
+            let mut header = String::new();
+            stdout.read_line(&mut header).await?;
+            let length: u64 = header
+                .trim_end()
+                .parse()
+                .context("Missing discard backup blob")?;
+            let file = if blob.mode == 0o120000 {
+                ensure!(length <= 65536, "Invalid symlink target");
+                let mut target = vec![0; length as usize];
+                stdout.read_exact(&mut target).await?;
+                let target = <&Path>::try_from_bytes(&target)?;
+                tempfile::Builder::new()
+                    .make_in(parent, |path| {
+                        #[cfg(unix)]
+                        {
+                            std::os::unix::fs::symlink(target, path)
+                        }
+                        #[cfg(windows)]
+                        {
+                            std::os::windows::fs::symlink_file(target, path)
+                        }
+                    })?
+                    .into_temp_path()
+            } else {
+                let (file, temporary) = NamedTempFile::new_in(parent)?.into_parts();
+                let mut file = smol::fs::File::from(file);
+                let copied = smol::io::copy((&mut stdout).take(length), &mut file).await?;
+                ensure!(copied == length, "Incomplete discard backup blob");
+                file.flush().await?;
+                #[cfg(unix)]
+                file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+                    blob.mode & 0o777,
+                ))
+                .await?;
+                temporary
+            };
+            stdout.read_exact(&mut [0]).await?;
+            prepared.insert(path.clone(), file);
+        }
+        drop(stdin);
+        ensure!(
+            child.status().await?.success(),
+            "Cannot read discard backup"
+        );
+        Ok(prepared)
+    }
+
     async fn discard_input(&self, args: &[&str], input: &[u8]) -> Result<String> {
         let mut child = self
             .build_command(args)
