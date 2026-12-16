@@ -116,6 +116,8 @@ impl ActionLog {
         cx.background_spawn(async move { receiver.await.unwrap_or(false) })
     }
 
+    /// Creation is synchronous, so the return value is final. For `Some(before_text)`,
+    /// `true` means queued. Only the originating log needs the worker's answer.
     fn queue_disk_write(
         &mut self,
         buffer: Entity<Buffer>,
@@ -576,11 +578,14 @@ mod tests {
     async fn test_queued_reports_preserve_unreviewed_edits(cx: &mut TestAppContext) {
         let original = "start\ngap\nmid\ngap\nend";
         let first_write = "first\ngap\nmid\ngap\nend";
-        let (fs, buffer, parent) = setup(first_write, cx).await;
-        let project = parent.read_with(cx, |log, _| log.project().clone());
+        let (fs, buffer, root) = setup(first_write, cx).await;
+        let project = root.read_with(cx, |log, _| log.project().clone());
+        let parent =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(root.clone()));
         let log = cx.new(|_| ActionLog::new(project).with_linked_action_log(parent.clone()));
-        parent.update(cx, |log, cx| log.set_record_user_updates(true, cx));
-        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        for action_log in [&log, &parent, &root] {
+            action_log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        }
         assert!(report(&log, &buffer, Some(original), cx).await);
         // A full-file write overlaps the first unreviewed hunk and changes two other lines.
         reload(&fs, "revised\ngap\nmiddle\ngap\nlast", cx).await;
@@ -603,7 +608,7 @@ mod tests {
         assert!(!unmatched.await);
         assert!(matched.await);
         cx.run_until_parked();
-        for action_log in [&log, &parent] {
+        for action_log in [&log, &parent, &root] {
             action_log.read_with(cx, |log, cx| {
                 let (buffer, diff) = log.changed_buffers(cx).next().expect("reviewable file");
                 let diff = diff.read(cx).snapshot(cx);
