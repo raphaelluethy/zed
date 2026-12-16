@@ -138,6 +138,35 @@ async fn merge_reports_completion_conflicts_and_failures(cx: &mut TestAppContext
     );
 }
 
+#[gpui::test]
+async fn cherry_pick_stops_on_conflicting_and_empty_commits(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .cherry_pick(Vec::new(), operation_environment())
+        .await
+        .expect_err("empty list");
+    let pick = || repository.cherry_pick(vec!["topic".into()], operation_environment());
+    assert_eq!(pick().await.expect("conflict"), OperationOutcome::Stopped);
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::CherryPick)
+    );
+    git_command(path, ["cherry-pick", "--abort"]);
+    git_command(path, ["reset", "--hard", "HEAD^"]);
+    assert_eq!(
+        pick().await.expect("apply commit"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["show", "HEAD:tracked"]), "topic");
+    assert_eq!(
+        pick().await.expect("already applied"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,
@@ -489,6 +518,10 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
             .merge(option.into(), Arc::default())
             .await
             .expect_err("merge revision"),
+        repository
+            .cherry_pick(vec!["HEAD".into(), option.into()], Arc::default())
+            .await
+            .expect_err("cherry-pick revision"),
         repository
             .hard_reset(option.into(), Arc::default())
             .await

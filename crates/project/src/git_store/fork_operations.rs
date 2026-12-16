@@ -82,6 +82,19 @@ impl Repository {
         )
     }
 
+    pub fn cherry_pick(
+        &mut self,
+        commits: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "cherry_pick",
+            "git cherry-pick".into(),
+            cx,
+            async move |local| local.backend.cherry_pick(commits, local.environment).await,
+        )
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,

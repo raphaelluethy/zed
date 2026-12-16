@@ -92,6 +92,12 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -124,6 +130,14 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.start_operation(GitOperation::Merge, vec![branch], environment)
+    }
+
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::CherryPick, commits, environment)
     }
 
     fn hard_reset(
@@ -277,6 +291,17 @@ impl GitBinary {
                 .status()
                 .await?;
             if unmerged.code() == Some(1) {
+                return Ok(OperationOutcome::Stopped);
+            }
+            // Git also pauses on an empty pick, with no unmerged index entries.
+            if active == Some(GitOperation::CherryPick)
+                && self
+                    .build_command(&["diff", "--cached", "--quiet", "--"])
+                    .envs(environment.iter())
+                    .status()
+                    .await?
+                    .success()
+            {
                 return Ok(OperationOutcome::Stopped);
             }
         }

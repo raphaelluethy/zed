@@ -25,6 +25,14 @@ impl ForkGitOperations for FakeGitRepository {
         self.start_operation(GitOperation::Merge, vec![branch])
     }
 
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::CherryPick, commits)
+    }
+
     fn hard_reset(
         &self,
         commit: String,
