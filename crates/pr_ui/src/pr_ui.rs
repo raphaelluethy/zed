@@ -107,14 +107,12 @@ impl Panel for PullRequestPanel {
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.visibility.clear();
         if active {
             // A dock can select its active panel while still closed during restoration.
             cx.defer_in(window, Self::sync_visibility);
-        } else {
-            self.visibility.clear();
-            if let Some(loader) = &self.loader {
-                loader.update(cx, |loader, cx| loader.set_visible(false, cx));
-            }
+        } else if let Some(loader) = &self.loader {
+            loader.update(cx, |loader, cx| loader.set_visible(false, cx));
         }
     }
 }
@@ -142,16 +140,18 @@ impl PullRequestPanel {
 
     fn sync_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
+            self.set_active(false, window, cx);
             return;
         };
         let root = workspace.read(cx);
-        if !root.all_docks().iter().any(|dock| {
+        let Some(dock) = root.all_docks().into_iter().find(|dock| {
             dock.read(cx)
                 .visible_panel()
                 .is_some_and(|panel| panel.panel_id() == cx.entity_id())
-        }) {
+        }) else {
+            self.set_active(false, window, cx);
             return;
-        }
+        };
         let multi_workspace = root.multi_workspace().and_then(WeakEntity::upgrade);
         let visible = window.is_visible()
             && root.zoomed_item().is_none()
@@ -159,6 +159,18 @@ impl PullRequestPanel {
                 .as_ref()
                 .is_none_or(|multi| multi.read(cx).workspace() == &workspace);
         if self.visibility.is_empty() {
+            // Dock::remove_panel clears the active index before closing the dock.
+            let dock = dock.clone();
+            self.visibility
+                .push(cx.observe_in(&dock, window, |this, dock, window, cx| {
+                    if dock
+                        .read(cx)
+                        .visible_panel()
+                        .is_none_or(|panel| panel.panel_id() != cx.entity_id())
+                    {
+                        this.sync_visibility(window, cx);
+                    }
+                }));
             self.visibility
                 .push(cx.observe_window_visibility(window, |this, _, window, cx| {
                     this.sync_visibility(window, cx)

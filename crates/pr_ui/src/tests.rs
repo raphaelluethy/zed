@@ -314,6 +314,33 @@ async fn connect_and_refresh_only_while_visible(cx: &mut TestAppContext) {
     cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
     cx.run_until_parked();
     assert_eq!(requests.load(Ordering::SeqCst), 6);
+
+    cx.update(|_, cx| {
+        cx.update_global::<SettingsStore, _>(|settings, cx| {
+            settings.update_user_settings(cx, |content| {
+                content.pull_request_panel.get_or_insert_default().dock =
+                    Some(settings::DockPosition::Left);
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .left_dock()
+            .read(cx)
+            .visible_panel()
+            .is_some_and(|active| active.panel_id() == panel.entity_id())
+    }));
+    cx.executor().advance_clock(Duration::from_secs(300));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.remove_panel(&panel, window, cx)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(301));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::SeqCst), 7);
 }
 
 #[gpui::test]
