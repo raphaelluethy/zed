@@ -4,8 +4,9 @@ mod tests;
 use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context as _, Result, bail};
-use gpui::BackgroundExecutor;
-use lathe_extension_host::{ApiVersion, Linkers, State};
+use futures::FutureExt as _;
+use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Global};
+use lathe_extension_host::{ApiVersion, Bindings, HookHandle, Linkers, State, with_bindings};
 use release_channel::ReleaseChannel;
 use semver::Version;
 use wasmtime::{Store, component::Component};
@@ -13,7 +14,75 @@ use wasmtime::{Store, component::Component};
 use super::{
     Extension, WasmState, authorize_access_to_unreleased_wasm_api_version, latest, since_v0_6_0,
 };
-use crate::wasm_host::WasmHost;
+use crate::wasm_host::{WasmExtension, WasmHost};
+
+pub struct LatheInitializer(pub fn(&HookHandle, &mut App));
+
+impl Global for LatheInitializer {}
+
+pub(in crate::wasm_host) async fn prepare(state: Box<State>, cx: &AsyncApp) -> Result<Box<State>> {
+    if state.hooks.get().is_none() {
+        cx.update(|cx| {
+            if let Some(initializer) = cx.try_global::<LatheInitializer>() {
+                (initializer.0)(&state.hooks, cx);
+            }
+        });
+    }
+    cx.background_spawn(async move {
+        state.load_grants()?;
+        Ok(state)
+    })
+    .await
+}
+
+impl WasmExtension {
+    pub fn same_instance(&self, other: &Self) -> bool {
+        self.tx.same_receiver(&other.tx)
+    }
+
+    pub fn unload_lathe(&self) {
+        if self.lathe.is_some() {
+            self.tx.close_channel();
+        }
+    }
+
+    pub async fn run_lathe_command(&self, command_id: Arc<str>) -> Result<()> {
+        anyhow::ensure!(
+            self.lathe
+                .as_ref()
+                .is_some_and(|lathe| lathe.commands.contains_key(&command_id)),
+            "unknown command {command_id} for extension {}",
+            self.manifest.id
+        );
+        self.call(move |_, store| {
+            with_bindings(
+                store,
+                |state| &mut state.lathe,
+                async move |bindings, store| {
+                    let result = match bindings {
+                        Bindings::V0_1(guest) => {
+                            guest
+                                .lathe_extension_command_handler()
+                                .call_run_command(store, &command_id)
+                                .await
+                        }
+                        Bindings::V0_2(guest) => {
+                            guest
+                                .lathe_extension0_1_0_command_handler()
+                                .call_run_command(store, &command_id)
+                                .await
+                        }
+                    };
+                    result
+                        .map_err(anyhow::Error::from)?
+                        .map_err(anyhow::Error::msg)
+                },
+            )
+            .boxed()
+        })
+        .await?
+    }
+}
 
 pub(in crate::wasm_host) async fn load_state(
     host: &WasmHost,

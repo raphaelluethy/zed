@@ -45,6 +45,7 @@ use wasmtime::{
 };
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wit::Extension;
+pub use wit::lathe::LatheInitializer;
 
 pub struct WasmHost {
     pub lathe_hooks: HookHandle,
@@ -65,6 +66,7 @@ pub struct WasmHost {
 pub struct WasmExtension {
     tx: UnboundedSender<ExtensionCall>,
     pub manifest: Arc<ExtensionManifest>,
+    pub lathe: Option<Arc<lathe_extension_host::Contributions>>,
     pub work_dir: Arc<Path>,
     pub zed_api_version: Version,
     _task: Arc<Task<Result<(), gpui_tokio::JoinError>>>,
@@ -72,7 +74,11 @@ pub struct WasmExtension {
 
 impl Drop for WasmExtension {
     fn drop(&mut self) {
-        self.tx.close_channel();
+        // ExtensionStore drops a temporary clone even when the only exports
+        // are Lathe commands. The UI closes their channel on unload instead.
+        if self.lathe.is_none() {
+            self.tx.close_channel();
+        }
     }
 }
 
@@ -677,6 +683,11 @@ impl WasmHost {
                 .map_err(anyhow::Error::from)
                 .context("failed to initialize wasm extension")?;
 
+            let contributions = store
+                .data_mut()
+                .lathe
+                .as_mut()
+                .map(|state| state.finish_initialization());
             let (tx, mut rx) = mpsc::unbounded::<ExtensionCall>();
             let extension_task = async move {
                 while let Some(call) = rx.next().await {
@@ -690,15 +701,20 @@ impl WasmHost {
                 this.work_dir.join(manifest.id.as_ref()).into(),
                 tx,
                 zed_api_version,
+                contributions,
             ))
         };
 
         cx.spawn(async move |cx| {
             let (zed_api_version, component, lathe) = compile_task.await?;
+            let lathe = match lathe {
+                Some(state) => Some(wit::lathe::prepare(state, cx).await?),
+                None => None,
+            };
 
             // Run wasi-dependent operations on tokio.
             // wasmtime_wasi internally uses tokio for I/O operations.
-            let (extension_task, manifest, work_dir, tx, zed_api_version) =
+            let (extension_task, manifest, work_dir, tx, zed_api_version, lathe) =
                 gpui_tokio::Tokio::spawn(cx, load_extension(zed_api_version, component, lathe))
                     .await??;
 
@@ -708,6 +724,7 @@ impl WasmHost {
 
             Ok(WasmExtension {
                 manifest,
+                lathe,
                 work_dir,
                 tx,
                 zed_api_version,

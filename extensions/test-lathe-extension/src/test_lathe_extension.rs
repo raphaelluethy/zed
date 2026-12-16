@@ -6,6 +6,18 @@ zed::register_extension!(Probe);
 
 impl zed::Extension for Probe {
     fn new() -> Self {
+        #[cfg(not(feature = "v2"))]
+        use wit::lathe::extension::commands;
+        #[cfg(feature = "v2")]
+        use wit::lathe::extension0_1_0::commands;
+
+        assert!(
+            commands::register_command(&commands::CommandSpec {
+                id: "read".into(),
+                title: " Read Buffer ".into(),
+            })
+            .is_ok()
+        );
         Self
     }
 
@@ -47,6 +59,12 @@ mod wit {
         fn run_command(id: String) -> Result<(), String> {
             match id.as_str() {
                 "read" => lathe::extension::buffers::active_buffer().map(drop),
+                "late" => lathe::extension::commands::register_command(
+                    &lathe::extension::commands::CommandSpec {
+                        id: "late".into(),
+                        title: "Late".into(),
+                    },
+                ),
                 "settings" => lathe::extension::extension_settings::get().map(drop),
                 _ => Ok(()),
             }

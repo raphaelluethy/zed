@@ -21,8 +21,30 @@ fn unavailable<T>(slot: &Slot, capability: Capability) -> Result<T, String> {
 impl events::Host for Slot {}
 
 impl commands::Host for Slot {
-    async fn register_command(&mut self, _: commands::CommandSpec) -> Result<(), String> {
-        Err(UNAVAILABLE.into())
+    async fn register_command(&mut self, spec: commands::CommandSpec) -> Result<(), String> {
+        let commands = self
+            .as_mut()
+            .and_then(|state| state.commands.as_mut())
+            .ok_or("register commands during initialization")?;
+        if !(1..=64).contains(&spec.id.len())
+            || !spec
+                .id
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return Err(
+                "command IDs must be 1–64 lowercase ASCII letters, digits or hyphens".into(),
+            );
+        }
+        let title = spec.title.trim();
+        if title.is_empty() || title.contains(char::is_control) {
+            return Err("expected a nonempty, single-line command title".into());
+        }
+        if commands.contains_key(spec.id.as_str()) {
+            return Err(format!("duplicate command ID: {}", spec.id));
+        }
+        commands.insert(spec.id.into(), title.into());
+        Ok(())
     }
 }
 
@@ -380,11 +402,14 @@ fn imports_without_grants() -> anyhow::Result<()> {
             "unsupported",
         );
 
-        let command = commands::CommandSpec {
-            id: "test".into(),
-            title: "Test".into(),
+        let command = |id: &str, title: &str| commands::CommandSpec {
+            id: id.into(),
+            title: title.into(),
         };
-        check(slot.register_command(command).await, "not available yet");
+        assert_eq!(slot.register_command(command("test", "Test")).await, Ok(()));
+        for (id, title) in [("test", "Other"), ("Invalid", "Test"), ("empty", " ")] {
+            assert!(slot.register_command(command(id, title)).await.is_err());
+        }
         check(slot.get().await, "not available yet");
         let location = views::Location {
             path: "a".into(),

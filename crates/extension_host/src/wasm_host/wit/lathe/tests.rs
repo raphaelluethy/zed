@@ -107,6 +107,17 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
 
     let directory = root.join("extensions/test-lathe-extension");
     let extension = load(&directory).await?;
+    drop(extension.clone());
+    let contributions = extension
+        .lathe
+        .as_ref()
+        .context("expected Lathe commands")?;
+    assert_eq!(
+        contributions.commands.get("read").map(AsRef::as_ref),
+        Some("Read Buffer")
+    );
+    assert!(probe(&extension, "late").await?.is_err());
+    assert!(extension.run_lathe_command("unknown".into()).await.is_err());
     let denied = probe(&extension, "read").await?;
     assert!(
         denied
@@ -121,8 +132,12 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
         [Capability::BufferRead].into(),
     );
     assert_eq!(
-        probe(&extension, "read").await?,
-        Err("not available yet".into())
+        extension
+            .run_lathe_command("read".into())
+            .await
+            .expect_err("buffer stub")
+            .to_string(),
+        "not available yet"
     );
     let bytes = fs.load_bytes(&directory.join("extension.wasm")).await?;
     let bytes_only = host
@@ -153,6 +168,11 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
 
     let v2_directory = root.join("extensions/test-lathe-extension-v2");
     let v2 = load(&v2_directory).await?;
+    assert!(
+        v2.lathe
+            .as_ref()
+            .is_some_and(|lathe| lathe.commands.contains_key("read"))
+    );
     v2.call(|_, store| {
         with_bindings(
             store,
@@ -237,6 +257,8 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let upstream = host
         .load_extension(upstream, &Arc::new(manifest), &cx)
         .await?;
+    assert!(upstream.lathe.is_none());
+    assert!(upstream.run_lathe_command("read".into()).await.is_err());
     upstream
         .call(|_, store| async move { assert!(store.data().lathe.is_none()) }.boxed())
         .await?;

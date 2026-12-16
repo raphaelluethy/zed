@@ -91,6 +91,12 @@ pub fn declared_capabilities(manifest: &str) -> Result<BTreeSet<Capability>> {
 
 pub trait Hooks: Send + Sync {
     fn grants(&self) -> &Grants;
+
+    fn load_grants(&self, _extension_id: &Arc<str>) -> Result<()> {
+        Ok(())
+    }
+
+    fn request_permission(&self, _extension_id: &Arc<str>, _capability: Capability) {}
 }
 
 /// A host may load extensions before the UI registers its hooks.
@@ -126,11 +132,18 @@ impl Hooks for Grants {
 
 pub type Slot = Option<Box<State>>;
 
+#[derive(Debug)]
+pub struct Contributions {
+    pub commands: BTreeMap<Arc<str>, Arc<str>>,
+    pub declared: BTreeSet<Capability>,
+}
+
 pub struct State {
     version: ApiVersion,
     extension_id: Arc<str>,
     declared: BTreeSet<Capability>,
-    hooks: HookHandle,
+    commands: Option<BTreeMap<Arc<str>, Arc<str>>>,
+    pub hooks: HookHandle,
     bindings: Option<Bindings>,
 }
 
@@ -145,9 +158,26 @@ impl State {
             version,
             extension_id,
             declared: declared_capabilities(manifest)?,
+            commands: Some(BTreeMap::new()),
             hooks,
             bindings: None,
         }))
+    }
+
+    pub fn finish_initialization(&mut self) -> Arc<Contributions> {
+        Arc::new(Contributions {
+            commands: self.commands.take().unwrap_or_default(),
+            declared: self.declared.clone(),
+        })
+    }
+
+    pub fn load_grants(&self) -> Result<()> {
+        if !self.declared.is_empty()
+            && let Some(hooks) = self.hooks.get()
+        {
+            hooks.load_grants(&self.extension_id)?;
+        }
+        Ok(())
     }
 
     pub fn require(&self, capability: Capability) -> Result<(), String> {
@@ -155,15 +185,14 @@ impl State {
             return Err("unsupported".into());
         }
         if self.declared.contains(&capability)
-            && self
-                .hooks
-                .get()
-                .is_some_and(|hooks| hooks.grants().allows(&self.extension_id, capability))
+            && let Some(hooks) = self.hooks.get()
         {
-            Ok(())
-        } else {
-            Err(format!("permission denied: {capability:?}"))
+            if hooks.grants().allows(&self.extension_id, capability) {
+                return Ok(());
+            }
+            hooks.request_permission(&self.extension_id, capability);
         }
+        Err(format!("permission denied: {capability:?}"))
     }
 }
 
