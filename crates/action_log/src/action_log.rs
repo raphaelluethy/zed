@@ -1,3 +1,5 @@
+mod disk_writes;
+
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::{BTreeMap, HashMap};
@@ -61,6 +63,7 @@ pub struct ActionLog {
     last_reject_undo: Option<LastRejectUndo>,
     /// Tracks the last time files were read by the agent, to detect external modifications
     file_read_times: HashMap<PathBuf, MTime>,
+    record_user_updates: bool,
 }
 
 impl ActionLog {
@@ -72,6 +75,7 @@ impl ActionLog {
             linked_action_log: None,
             last_reject_undo: None,
             file_read_times: HashMap::default(),
+            record_user_updates: false,
         }
     }
 
@@ -196,6 +200,7 @@ impl ActionLog {
                     version: buffer.read(cx).version(),
                     diff,
                     diff_update: diff_update_tx,
+                    disk_writes: None,
                     _open_lsp_handle: open_lsp_handle,
                     _maintain_diff: cx.spawn({
                         let buffer = buffer.clone();
@@ -232,6 +237,7 @@ impl ActionLog {
             BufferEvent::FileHandleChanged => {
                 self.handle_buffer_file_changed(buffer, cx);
             }
+            BufferEvent::Reloaded => self.record_reload(&buffer, cx),
             _ => {}
         };
     }
@@ -338,7 +344,7 @@ impl ActionLog {
                 .get_mut(buffer)
                 .context("buffer not tracked")?;
 
-            let rebase = cx.background_spawn({
+            let rebase = {
                 let mut base_text = tracked_buffer.diff_base.clone();
                 let old_snapshot = tracked_buffer.snapshot.clone();
                 let new_snapshot = buffer_snapshot.clone();
@@ -356,9 +362,9 @@ impl ActionLog {
 
                     (Arc::from(base_text.to_string().as_str()), base_text)
                 }
-            });
+            };
 
-            anyhow::Ok(rebase)
+            anyhow::Ok(tracked_buffer.spawn_rebase(author, &buffer_snapshot, rebase, cx))
         })??;
         let (new_base_text, new_diff_base) = rebase.await;
 
@@ -1254,6 +1260,7 @@ fn point_to_row_edit(edit: Edit<Point>, old_text: &Rope, new_text: &Rope) -> Edi
 enum ChangeAuthor {
     User,
     Agent,
+    AgentOnDisk,
 }
 
 #[derive(Debug)]
@@ -1272,6 +1279,7 @@ pub struct TrackedBuffer {
     diff: Entity<BufferDiff>,
     snapshot: text::BufferSnapshot,
     diff_update: mpsc::UnboundedSender<(ChangeAuthor, text::BufferSnapshot)>,
+    disk_writes: Option<Box<disk_writes::DiskWrites>>,
     _open_lsp_handle: OpenLspBufferHandle,
     _maintain_diff: Task<()>,
     _subscription: Subscription,
