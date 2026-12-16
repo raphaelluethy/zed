@@ -869,6 +869,7 @@ impl AcpV2Connection {
             session_id.clone(),
             AcpSession {
                 thread: thread.downgrade(),
+                external_edits: super::external_edits::ExternalEdits::observe(&thread, cx),
                 subagent_root: None,
                 replay: None,
                 suppress_abort_err: false,
@@ -2250,6 +2251,8 @@ impl ReceiptSessionSubmissions for V2SessionSubmissions {
 
 #[cfg(test)]
 mod tests {
+    mod external_edits;
+
     use super::*;
     use acp_thread::ElicitationStatus;
     use agent_client_protocol::{

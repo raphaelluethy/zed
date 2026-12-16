@@ -39,6 +39,8 @@ pub struct DiffPatchFile {
 #[derive(Debug)]
 pub struct DiffPatchHunk {
     pub header: SharedString,
+    /// Zero-based row in the new file, or the insertion point for a deletion.
+    pub new_row: u32,
     pub buffer: Entity<MultiBuffer>,
     _update_diff: Task<()>,
 }
@@ -263,6 +265,9 @@ impl DiffPatchHunk {
         });
         Self {
             header,
+            new_row: hunk
+                .new_start
+                .saturating_sub(u32::from(hunk.new_count != 0)),
             buffer: multibuffer,
             _update_diff: task,
         }
