@@ -14,6 +14,505 @@ fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepos
     (directory, repository)
 }
 
+#[gpui::test]
+async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    git_command(
+        directory.path(),
+        ["worktree", "add", "-b", "topic", "other"],
+    );
+    let other = RealGitRepository::new(
+        &directory.path().join("other/.git"),
+        None,
+        Some("git".into()),
+        cx.executor(),
+    )
+    .expect("open linked worktree");
+    for (marker, operation) in [
+        ("REVERT_HEAD", GitOperation::Revert),
+        ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+        ("MERGE_HEAD", GitOperation::Merge),
+        (crate::REBASE_APPLY_DIR, GitOperation::Rebase),
+        (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
+    ] {
+        let path = other.git_dir.join(marker);
+        if operation == GitOperation::Rebase {
+            fs::create_dir(&path).expect("create rebase directory");
+        } else {
+            fs::write(&path, "HEAD").expect("write marker");
+        }
+        if marker == crate::REBASE_APPLY_DIR {
+            fs::write(path.join("applying"), "").expect("mark git am");
+            assert_eq!(
+                other.operation_in_progress().await.expect("git am"),
+                Some(GitOperation::Merge)
+            );
+            fs::remove_file(path.join("applying")).expect("remove git am marker");
+            assert_eq!(
+                other.operation_in_progress().await.expect("git am cleanup"),
+                Some(GitOperation::Merge)
+            );
+            fs::write(path.join("rebasing"), "").expect("mark apply rebase");
+        }
+        assert_eq!(
+            other.operation_in_progress().await.expect("operation"),
+            Some(operation)
+        );
+        if operation == GitOperation::Rebase {
+            fs::remove_dir_all(path).expect("remove rebase directory");
+        }
+    }
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("main worktree"),
+        None
+    );
+}
+
+fn operation_environment() -> Arc<HashMap<String, String>> {
+    Arc::new(HashMap::from_iter([
+        ("GIT_CONFIG_GLOBAL".into(), String::new()),
+        ("GIT_CONFIG_SYSTEM".into(), String::new()),
+        ("GIT_COMMITTER_NAME".into(), "test".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "test@zed.dev".into()),
+        ("GIT_AUTHOR_NAME".into(), "test".into()),
+        ("GIT_AUTHOR_EMAIL".into(), "test@zed.dev".into()),
+        ("GIT_EDITOR".into(), "false".into()),
+    ]))
+}
+
+fn create_topic(path: &Path) {
+    git_command(path, ["checkout", "-b", "topic"]);
+    fs::write(path.join("tracked"), "topic\n").expect("write topic");
+    git_command(path, ["commit", "-am", "topic change"]);
+    git_command(path, ["checkout", "main"]);
+}
+
+fn diverge(path: &Path) {
+    create_topic(path);
+    fs::write(path.join("tracked"), "main\n").expect("write main");
+    git_command(path, ["commit", "-am", "main change"]);
+}
+
+#[gpui::test]
+async fn merge_reports_completion_conflicts_and_failures(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    fs::write(path.join("tracked"), "dirty\n").expect("dirty worktree");
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect_err("merge would overwrite unstaged changes");
+    repository
+        .cherry_pick(vec!["topic".into()], operation_environment())
+        .await
+        .expect_err("pick would overwrite unstaged changes");
+    repository
+        .revert(vec!["HEAD".into()], operation_environment())
+        .await
+        .expect_err("revert would overwrite unstaged changes");
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("worktree"),
+        "dirty\n"
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        None
+    );
+    git_command(path, ["restore", "tracked"]);
+    repository
+        .merge("missing".into(), operation_environment())
+        .await
+        .expect_err("missing branch");
+    assert_eq!(
+        repository
+            .merge("topic".into(), operation_environment())
+            .await
+            .expect("conflicted merge"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Merge)
+    );
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect_err("already merging");
+    git_command(path, ["merge", "--abort"]);
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("after external abort"),
+        None
+    );
+    git_command(path, ["reset", "--hard", "HEAD^"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "other change"]);
+    assert_eq!(
+        repository
+            .merge("topic".into(), operation_environment())
+            .await
+            .expect("merge"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD^2"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+    let error = repository
+        .revert(vec!["HEAD".into()], operation_environment())
+        .await
+        .expect_err("merge requires a mainline");
+    assert!(error.to_string().contains("-m"), "{error}");
+}
+
+#[gpui::test]
+async fn cherry_pick_stops_on_conflicting_and_empty_commits(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .cherry_pick(Vec::new(), operation_environment())
+        .await
+        .expect_err("empty list");
+    let pick = || repository.cherry_pick(vec!["topic".into()], operation_environment());
+    assert_eq!(pick().await.expect("conflict"), OperationOutcome::Stopped);
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::CherryPick)
+    );
+    git_command(path, ["cherry-pick", "--abort"]);
+    git_command(path, ["reset", "--hard", "HEAD^"]);
+    assert_eq!(
+        pick().await.expect("apply commit"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["show", "HEAD:tracked"]), "topic");
+    assert_eq!(
+        pick().await.expect("already applied"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("still empty");
+    assert!(error.to_string().contains("--allow-empty"), "{error}");
+}
+
+#[gpui::test]
+async fn continuing_a_pick_distinguishes_a_new_empty_stop(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    git_command(path, ["checkout", "topic"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "empty"]);
+    git_command(path, ["checkout", "main"]);
+    let pick = || {
+        repository.cherry_pick(
+            vec!["topic^".into(), "topic".into()],
+            operation_environment(),
+        )
+    };
+    assert_eq!(pick().await.expect("pick"), OperationOutcome::Stopped);
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("skip to empty pick"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+    git_command(path, ["cherry-pick", "--abort"]);
+    assert_eq!(pick().await.expect("pick again"), OperationOutcome::Stopped);
+    repository
+        .resolve_conflict(
+            repo_path("tracked"),
+            ConflictResolution::Ours,
+            operation_environment(),
+        )
+        .await
+        .expect("resolve back to HEAD");
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("empty resolution");
+    assert!(error.to_string().contains("--allow-empty"), "{error}");
+    fs::write(path.join("tracked"), "resolved\n").expect("resolve with changes");
+    git_command(path, ["add", "tracked"]);
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("next empty pick"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+}
+
+#[gpui::test]
+async fn revert_reports_conflict_and_reverses_commits_in_order(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .revert(Vec::new(), operation_environment())
+        .await
+        .expect_err("empty list");
+    assert_eq!(
+        repository
+            .revert(vec!["topic".into()], operation_environment())
+            .await
+            .expect("conflict"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Revert)
+    );
+    git_command(path, ["revert", "--abort"]);
+    fs::write(path.join("tracked"), "next\n").expect("next version");
+    git_command(path, ["commit", "-am", "next"]);
+    assert_eq!(
+        repository
+            .revert(vec!["HEAD".into(), "HEAD^".into()], operation_environment())
+            .await
+            .expect("undo both"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["show", "HEAD:tracked"]),
+        "initial"
+    );
+}
+
+fn start_edit_rebase(path: &Path) {
+    for message in ["first", "second"] {
+        fs::write(path.join("tracked"), message).expect("write change");
+        git_command(path, ["commit", "-am", message]);
+    }
+    git_command(
+        path,
+        [
+            "-c",
+            "sequence.editor=sed -i.bak -e s/^pick/edit/",
+            "rebase",
+            "-i",
+            "HEAD~2",
+        ],
+    );
+}
+
+#[gpui::test]
+async fn continue_refuses_unresolved_conflicts(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    diverge(directory.path());
+    for (operation, arguments) in [
+        (GitOperation::Rebase, vec!["rebase", "--merge", "topic"]),
+        (GitOperation::Rebase, vec!["rebase", "--apply", "topic"]),
+        (GitOperation::Merge, vec!["merge", "topic"]),
+        (GitOperation::CherryPick, vec!["cherry-pick", "topic"]),
+        (GitOperation::Revert, vec!["revert", "topic"]),
+    ] {
+        let git = repository.git_binary_in_worktree().expect("git");
+        git.envs(Arc::unwrap_or_clone(operation_environment()))
+            .run(&arguments)
+            .await
+            .expect_err("conflict");
+        assert_eq!(
+            repository.operation_in_progress().await.expect("operation"),
+            Some(operation)
+        );
+        let error = repository
+            .continue_operation(operation_environment())
+            .await
+            .expect_err("still conflicted");
+        assert!(
+            error.to_string().contains("unresolved conflicts"),
+            "{error}"
+        );
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort");
+    }
+}
+
+#[gpui::test]
+async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("start merge");
+    fs::write(path.join("tracked"), "resolved\n").expect("resolve");
+    git_command(path, ["add", "tracked"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        repository.set_trusted(true);
+        let hooks = path.join(".git/hooks");
+        fs::create_dir_all(&hooks).expect("create hooks directory");
+        let hook = hooks.join("pre-commit");
+        fs::write(
+            &hook,
+            "#!/bin/sh\necho rejected:$GIT_COMMITTER_EMAIL >&2\nexit 1\n",
+        )
+        .expect("write hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("enable hook");
+        let error = repository
+            .continue_operation(operation_environment())
+            .await
+            .expect_err("hook rejected the commit");
+        assert!(error.to_string().contains("rejected:test@zed.dev"));
+        fs::remove_file(hook).expect("remove hook");
+    }
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("finish merge"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["show", "HEAD:tracked"]),
+        "resolved"
+    );
+}
+
+fn conflicting_sequence(path: &Path) -> Vec<String> {
+    diverge(path);
+    git_command(path, ["checkout", "topic"]);
+    fs::write(path.join("tracked"), "next\n").expect("write next change");
+    git_command(path, ["commit", "-am", "next"]);
+    git_command(path, ["checkout", "main"]);
+    vec!["topic^".into(), "topic".into()]
+}
+
+#[gpui::test]
+async fn manual_commit_leaves_only_the_sequencer(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let commits = conflicting_sequence(path);
+    assert_eq!(
+        repository
+            .cherry_pick(commits.clone(), operation_environment())
+            .await
+            .expect("first"),
+        OperationOutcome::Stopped
+    );
+    fs::write(path.join("tracked"), "manual\n").expect("resolve");
+    git_command(path, ["commit", "-am", "manual resolution"]);
+    assert!(repository.git_dir.join("sequencer/todo").is_file());
+    assert_eq!(
+        repository.operation_in_progress().await.expect("state"),
+        None
+    );
+    repository
+        .cherry_pick(commits, operation_environment())
+        .await
+        .expect_err("unfinished sequence");
+}
+
+#[gpui::test]
+async fn skip_advances_a_sequence_but_refuses_a_merge(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let commits = conflicting_sequence(path);
+    assert_eq!(
+        repository
+            .cherry_pick(commits, operation_environment())
+            .await
+            .expect("first"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("second"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("finish"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("merge");
+    repository
+        .skip_operation(operation_environment())
+        .await
+        .expect_err("merge cannot skip");
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("still merging"),
+        Some(GitOperation::Merge)
+    );
+}
+
+#[gpui::test]
+async fn abort_restores_rebase_edit_and_conflicted_revert(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    start_edit_rebase(path);
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    assert_eq!(
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort edit"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(git_command_output(path, ["show", "HEAD:tracked"]), "second");
+    assert_eq!(
+        repository
+            .revert(vec!["HEAD^".into()], operation_environment())
+            .await
+            .expect("conflict"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort revert"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+    repository
+        .abort_operation(operation_environment())
+        .await
+        .expect_err("nothing to abort");
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,
@@ -26,6 +525,183 @@ fn set_gitlink(path: &Path, commit: &str) {
             "modules/example",
         ],
     );
+}
+
+#[gpui::test]
+async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("conflict");
+    fs::write(
+        path.join(".gitattributes"),
+        "tracked text eol=crlf filter=marker\n",
+    )
+    .expect("set filter");
+    git_command(
+        path,
+        ["config", "filter.marker.smudge", "echo ran > marker; cat"],
+    );
+    let tracked = repo_path("tracked");
+    repository.set_trusted(false);
+    let raw = repository
+        .load_conflict_stages(tracked.clone())
+        .await
+        .expect("raw stages");
+    assert!(!path.join("marker").exists());
+    assert_eq!(raw.base.as_deref(), Some(b"initial\n".as_slice()));
+    assert_eq!(raw.ours.as_deref(), Some(b"main\n".as_slice()));
+    assert_eq!(raw.theirs.as_deref(), Some(b"topic\n".as_slice()));
+    repository.set_trusted(true);
+    let stages = repository
+        .load_conflict_stages_with_limit(tracked.clone(), 22)
+        .await
+        .expect("exact budget");
+    assert!(path.join("marker").is_file());
+    assert_eq!(stages.base.as_deref(), Some(b"initial\r\n".as_slice()));
+    assert_eq!(stages.ours.as_deref(), Some(b"main\r\n".as_slice()));
+    assert_eq!(stages.theirs.as_deref(), Some(b"topic\r\n".as_slice()));
+    assert!(!stages.is_binary);
+    for limit_bytes in [7, 21] {
+        let error = repository
+            .load_conflict_stages_with_limit(tracked.clone(), limit_bytes)
+            .await
+            .expect_err("oversized raw or filtered stage");
+        let error = error
+            .downcast_ref::<ConflictStagesTooLarge>()
+            .expect("size error");
+        assert_eq!(error.path, tracked);
+        assert_eq!(error.limit_bytes, limit_bytes);
+    }
+    fs::write(path.join("diagnostic"), vec![b'x'; 1024 * 1024]).expect("large diagnostic");
+    git_command(path, ["config", "filter.marker.required", "true"]);
+    git_command(
+        path,
+        [
+            "config",
+            "filter.marker.smudge",
+            "echo filter-rejected >&2; cat diagnostic >&2 && echo done > drained; exit 1",
+        ],
+    );
+    let error = repository
+        .load_conflict_stages(tracked)
+        .await
+        .expect_err("filter failed")
+        .to_string();
+    assert!(path.join("drained").is_file());
+    let start = error.find("filter-rejected").expect("filter diagnostic");
+    assert_eq!(error.len() - start, 64 * 1024);
+}
+
+#[gpui::test]
+async fn conflict_stages_flag_binary_files_and_skip_gitlinks(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    set_gitlink(path, "1111111111111111111111111111111111111111");
+    git_command(path, ["commit", "-m", "base"]);
+    git_command(path, ["checkout", "-b", "topic"]);
+    set_gitlink(path, "2222222222222222222222222222222222222222");
+    fs::write(path.join("tracked"), b"\0\0binary\xff").expect("binary change");
+    fs::write(path.join("utf16"), b"\xff\xfea\0").expect("UTF-16 LE");
+    git_command(path, ["add", "tracked", "utf16"]);
+    git_command(path, ["commit", "-m", "topic change"]);
+    git_command(path, ["checkout", "main"]);
+    set_gitlink(path, "3333333333333333333333333333333333333333");
+    fs::write(path.join("tracked"), b"text\n").expect("text change");
+    fs::write(path.join("utf16"), b"\xfe\xff\0b").expect("UTF-16 BE");
+    git_command(path, ["add", "tracked", "utf16"]);
+    git_command(path, ["commit", "-m", "main change"]);
+    git_command(path, ["read-tree", "-m", "HEAD^", "HEAD", "topic"]);
+    assert_eq!(
+        git_command_output(path, ["ls-files", "-u", "--", "modules/example"])
+            .lines()
+            .count(),
+        3
+    );
+    let link = repository
+        .load_conflict_stages(repo_path("modules/example"))
+        .await
+        .expect("skip gitlinks");
+    assert_eq!(link, ConflictStages::default());
+    repository
+        .resolve_conflict(
+            repo_path("modules/example"),
+            ConflictResolution::Theirs,
+            operation_environment(),
+        )
+        .await
+        .expect_err("cannot resolve a gitlink as a file");
+    let text = repository
+        .load_conflict_stages(repo_path("utf16"))
+        .await
+        .expect("load UTF-16");
+    assert_eq!(text.theirs.as_deref(), Some(b"\xff\xfea\0".as_slice()));
+    assert_eq!(text.ours.as_deref(), Some(b"\xfe\xff\0b".as_slice()));
+    assert!(!text.is_binary);
+    let stages = repository
+        .load_conflict_stages(repo_path("tracked"))
+        .await
+        .expect("load binary");
+    assert!(stages.is_binary);
+    assert_eq!(stages.theirs.as_deref(), Some(b"\0\0binary\xff".as_slice()));
+}
+
+#[gpui::test]
+async fn whole_file_resolution_stages_only_the_literal_path(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    create_topic(path);
+    for branch in ["topic", "main"] {
+        git_command(path, ["checkout", branch]);
+        for name in ["[a]", "a", "-delete"] {
+            fs::write(path.join(name), branch).expect("add file");
+        }
+        if branch == "main" {
+            git_command(path, ["rm", "tracked"]);
+        }
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", branch]);
+    }
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("conflict");
+    let resolve = |name: &str, resolution| {
+        repository.resolve_conflict(repo_path(name), resolution, operation_environment())
+    };
+    resolve("[a]", ConflictResolution::Ours)
+        .await
+        .expect("take ours");
+    assert_eq!(git_command_output(path, ["show", ":[a]"]), "main");
+    resolve("[a]", ConflictResolution::Delete)
+        .await
+        .expect_err("stale resolution");
+    assert_eq!(fs::read_to_string(path.join("[a]")).expect("ours"), "main");
+    resolve("a", ConflictResolution::Theirs)
+        .await
+        .expect("take theirs");
+    assert_eq!(git_command_output(path, ["show", ":a"]), "topic");
+    resolve("-delete", ConflictResolution::Delete)
+        .await
+        .expect("delete");
+    let stages = repository
+        .load_conflict_stages(repo_path("tracked"))
+        .await
+        .expect("delete/modify");
+    assert_eq!(stages.base.as_deref(), Some(b"initial\n".as_slice()));
+    assert_eq!(stages.ours, None);
+    assert_eq!(stages.theirs.as_deref(), Some(b"topic\n".as_slice()));
+    resolve("tracked", ConflictResolution::Ours)
+        .await
+        .expect("ours was deleted");
+    assert!(!path.join("-delete").exists());
+    assert!(!path.join("tracked").exists());
+    assert_eq!(git_command_output(path, ["ls-files"]), "[a]\na");
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    assert_eq!(git_command_output(path, ["diff", "--name-only"]), "");
 }
 
 #[gpui::test]
@@ -361,6 +1037,18 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let option = "--output=x";
     for error in [
+        repository
+            .merge(option.into(), Arc::default())
+            .await
+            .expect_err("merge revision"),
+        repository
+            .cherry_pick(vec!["HEAD".into(), option.into()], Arc::default())
+            .await
+            .expect_err("cherry-pick revision"),
+        repository
+            .revert(vec!["HEAD".into(), option.into()], Arc::default())
+            .await
+            .expect_err("revert revision"),
         repository
             .hard_reset(option.into(), Arc::default())
             .await

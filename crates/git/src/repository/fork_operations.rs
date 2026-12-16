@@ -1,6 +1,86 @@
 use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILTER_STDERR_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    Ours,
+    Theirs,
+    Delete,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictStages {
+    pub base: Option<Vec<u8>>,
+    /// Index stage 2 (the onto side during a rebase).
+    pub ours: Option<Vec<u8>>,
+    /// Index stage 3 (the replayed commit during a rebase).
+    pub theirs: Option<Vec<u8>>,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Error)]
+#[error("Conflict stages for {path:?} exceed the {limit_bytes} byte limit")]
+pub struct ConflictStagesTooLarge {
+    pub path: RepoPath,
+    pub limit_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitOperation {
+    Rebase,
+    Merge,
+    CherryPick,
+    Revert,
+}
+
+impl GitOperation {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationOutcome {
+    Completed,
+    Stopped,
+}
+
+fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
+    // A stopped rebase can also leave the marker for an individual pick.
+    for (entry, operation) in [
+        (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
+        (crate::REBASE_APPLY_DIR, GitOperation::Rebase),
+        ("MERGE_HEAD", GitOperation::Merge),
+        ("CHERRY_PICK_HEAD", GitOperation::CherryPick),
+        ("REVERT_HEAD", GitOperation::Revert),
+    ] {
+        let path = git_dir.join(entry);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("checking {entry}")),
+        };
+        if operation == GitOperation::Rebase {
+            // `git am` also uses rebase-apply, including briefly without a marker.
+            if metadata.is_dir()
+                && (entry != crate::REBASE_APPLY_DIR || path.join("rebasing").try_exists()?)
+            {
+                return Ok(Some(operation));
+            }
+        } else if metadata.is_file() {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
 
 #[derive(Debug, Error)]
 #[error("Range too large to compare: at least {total_bytes} bytes (limit: {limit_bytes} bytes)")]
@@ -10,26 +90,66 @@ pub struct RangeDiffTooLarge {
     pub limit_bytes: u64,
 }
 
-struct RangeDiffBudget {
+struct BlobBudget {
     total_bytes: u64,
     limit_bytes: u64,
 }
 
-impl RangeDiffBudget {
-    fn charge(&mut self, bytes: usize) -> Result<()> {
+impl BlobBudget {
+    fn charge(&mut self, bytes: usize) -> bool {
         self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
-        if self.total_bytes > self.limit_bytes {
-            return Err(RangeDiffTooLarge {
-                total_bytes: self.total_bytes,
-                limit_bytes: self.limit_bytes,
-            }
-            .into());
-        }
-        Ok(())
+        self.total_bytes <= self.limit_bytes
     }
 }
 
 pub trait ForkGitOperations {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
+
+    fn merge(
+        &self,
+        branch: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn revert(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn continue_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn skip_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn abort_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    /// Returns checkout-filtered stages in trusted repositories. Untrusted repositories
+    /// return raw blobs without line ending conversion, encoding conversion or LFS smudging.
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>>;
+
+    /// Stages a whole-file resolution. Taking a missing side stages a deletion.
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -49,6 +169,99 @@ pub trait ForkGitOperations {
 }
 
 impl ForkGitOperations for RealGitRepository {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>> {
+        let git_dir = self.path();
+        self.executor
+            .spawn(async move { operation_in_progress(&git_dir) })
+            .boxed()
+    }
+
+    fn merge(
+        &self,
+        branch: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Merge, vec![branch], environment)
+    }
+
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::CherryPick, commits, environment)
+    }
+
+    fn revert(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Revert, commits, environment)
+    }
+
+    fn continue_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--continue", environment)
+    }
+
+    fn skip_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--skip", environment)
+    }
+
+    fn abort_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--abort", environment)
+    }
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+            .boxed()
+    }
+
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                let objects = git.unmerged_objects(&path).await?;
+                anyhow::ensure!(!objects.is_empty(), "No unresolved conflict at {path:?}");
+                anyhow::ensure!(
+                    objects.iter().all(|(_, object)| object.is_some()),
+                    "Cannot resolve submodule conflict at {path:?} as a file"
+                );
+                let path = path.as_unix_str();
+                let side = match resolution {
+                    ConflictResolution::Ours => Some((2, "--ours")),
+                    ConflictResolution::Theirs => Some((3, "--theirs")),
+                    ConflictResolution::Delete => None,
+                };
+                if let Some((stage, flag)) = side
+                    && objects.iter().any(|(number, _)| *number == stage)
+                {
+                    git.run(&["--literal-pathspecs", "checkout", flag, "--", path])
+                        .await?;
+                    git.run(&["--literal-pathspecs", "add", "--", path]).await?;
+                } else {
+                    git.run(&["--literal-pathspecs", "rm", "--", path]).await?;
+                }
+                Ok(())
+            })
+            .boxed()
+    }
+
     fn hard_reset(
         &self,
         commit: String,
@@ -104,6 +317,170 @@ impl ForkGitOperations for RealGitRepository {
 }
 
 impl RealGitRepository {
+    fn resume_operation(
+        &self,
+        flag: &'static str,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                let operation = operation_in_progress(&git.git_directory)?
+                    .context("No Git operation in progress")?;
+                anyhow::ensure!(
+                    flag != "--skip" || operation != GitOperation::Merge,
+                    "Cannot skip a merge"
+                );
+                // A failed abort leaves the original conflict in place. It is
+                // never a new stop, so propagate the command failure directly.
+                if flag == "--abort" {
+                    git.run(&[operation.command(), flag]).await?;
+                    return Ok(OperationOutcome::Completed);
+                }
+                let mut previous_pick = None;
+                if flag == "--continue" {
+                    anyhow::ensure!(
+                        !git.cached_diff_has_changes(&["--diff-filter=U"]).await?,
+                        "Cannot continue with unresolved conflicts"
+                    );
+                    if operation == GitOperation::CherryPick {
+                        previous_pick = git.cherry_pick_head()?;
+                    }
+                }
+                let command = git.build_command(&[operation.command(), flag]);
+                git.run_operation(command, previous_pick).await
+            })
+            .boxed()
+    }
+
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revisions: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                anyhow::ensure!(
+                    !revisions.is_empty(),
+                    "git {} requires a revision",
+                    operation.command()
+                );
+                for revision in &revisions {
+                    ensure_revision_is_not_an_option(revision)?;
+                }
+                anyhow::ensure!(
+                    operation_in_progress(&git.git_directory)?.is_none(),
+                    "Another Git operation is in progress"
+                );
+                let mut command = git.build_command(&[operation.command(), "--no-edit"]);
+                command.args(revisions);
+                git.run_operation(command, None).await
+            })
+            .boxed()
+    }
+
+    pub(super) fn load_conflict_stages_with_limit(
+        &self,
+        path: RepoPath,
+        limit_bytes: u64,
+    ) -> Task<Result<ConflictStages>> {
+        let git = self.git_binary_in_worktree();
+        self.executor.spawn(async move {
+            let git = git?;
+            let mut stages = ConflictStages::default();
+            let mut budget = BlobBudget {
+                total_bytes: 0,
+                limit_bytes,
+            };
+            let path_argument = format!("--path={}", path.as_unix_str());
+            for (stage, object) in git.unmerged_objects(&path).await? {
+                let Some(object) = object else { continue };
+                let slot = match stage {
+                    1 => &mut stages.base,
+                    2 => &mut stages.ours,
+                    3 => &mut stages.theirs,
+                    _ => bail!("Unexpected index stage {stage}"),
+                };
+                let oid = object.to_string();
+                ensure_revision_is_not_an_option(&oid)?;
+                // Git may materialize the entire input before running a smudge
+                // filter, and the filter can expand it beyond the stored size.
+                let output = git
+                    .build_command(&["cat-file", "-s", &oid])
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file -s failed for {path:?} ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let size = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
+                let remaining = limit_bytes - budget.total_bytes;
+                anyhow::ensure!(
+                    size <= remaining,
+                    ConflictStagesTooLarge { path, limit_bytes }
+                );
+                let mut command = if git.is_trusted {
+                    git.build_command(&["cat-file", "--filters", &path_argument, &oid])
+                } else {
+                    git.build_command(&["cat-file", "blob", &oid])
+                };
+                let mut child = command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let stdout = child.stdout.take().context("git cat-file has no stdout")?;
+                let mut stderr = child.stderr.take().context("git cat-file has no stderr")?;
+                let mut bytes = Vec::new();
+                let read_stage = async {
+                    stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
+                    anyhow::ensure!(
+                        budget.charge(bytes.len()),
+                        ConflictStagesTooLarge {
+                            path: path.clone(),
+                            limit_bytes
+                        }
+                    );
+                    anyhow::Ok(())
+                };
+                let read_stderr = async {
+                    let mut diagnostic = Vec::new();
+                    (&mut stderr)
+                        .take(MAX_FILTER_STDERR_BYTES)
+                        .read_to_end(&mut diagnostic)
+                        .await?;
+                    // A filter may block on a full pipe before it finishes writing stdout.
+                    futures::io::copy(stderr, &mut futures::io::sink()).await?;
+                    anyhow::Ok(diagnostic)
+                };
+                let (_, diagnostic, status) = futures::try_join!(read_stage, read_stderr, async {
+                    child.status().await.context("waiting for git cat-file")
+                })?;
+                anyhow::ensure!(
+                    status.success(),
+                    "git cat-file failed for {path:?} ({status}): {}",
+                    String::from_utf8_lossy(&diagnostic)
+                );
+                let (bom, content) = decode_byte_header(&bytes);
+                stages.is_binary |= content == ByteContent::Binary
+                    || (bom.is_none()
+                        && content == ByteContent::Unknown
+                        && is_binary_content(&bytes));
+                *slot = Some(bytes);
+            }
+            Ok(stages)
+        })
+    }
+
     pub(super) fn load_range_diff_with_limit(
         &self,
         base: String,
@@ -135,7 +512,7 @@ impl RealGitRepository {
                 "git diff-tree failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let budget = RangeDiffBudget {
+            let budget = BlobBudget {
                 total_bytes: 0,
                 limit_bytes,
             };
@@ -144,10 +521,117 @@ impl RealGitRepository {
     }
 }
 
+impl GitBinary {
+    // A gitlink occupies a stage but has no blob to load.
+    async fn unmerged_objects(&self, path: &RepoPath) -> Result<SmallVec<[(u8, Option<Oid>); 3]>> {
+        anyhow::ensure!(!path.is_empty(), "Expected a file path");
+        let output = self
+            .build_command(&[
+                "--literal-pathspecs",
+                "ls-files",
+                "--unmerged",
+                "-z",
+                "--",
+                path.as_unix_str(),
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut objects = SmallVec::new();
+        for record in std::str::from_utf8(&output.stdout)?.split_terminator('\0') {
+            let (header, name) = record.split_once('\t').context("missing unmerged path")?;
+            if name != path.as_unix_str() {
+                continue;
+            }
+            let mut fields = header.split_ascii_whitespace();
+            let mode = fields.next().context("missing index mode")?;
+            let oid = fields.next().context("missing object ID")?;
+            let stage = fields
+                .next()
+                .context("missing index stage")?
+                .parse::<u8>()?;
+            let object = (mode != crate::commit::GITLINK_MODE)
+                .then(|| Oid::from_str(oid))
+                .transpose()?;
+            objects.push((stage, object));
+        }
+        Ok(objects)
+    }
+
+    fn cherry_pick_head(&self) -> Result<Option<Oid>> {
+        match std::fs::read_to_string(self.git_directory.join("CHERRY_PICK_HEAD")) {
+            Ok(head) => Ok(Some(Oid::from_str(head.trim())?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("reading CHERRY_PICK_HEAD"),
+        }
+    }
+
+    async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
+        let status = self
+            .build_command(&["diff", "--cached", "--quiet"])
+            .args(filters)
+            .arg("--")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!("git diff --cached --quiet failed: {status}"),
+        }
+    }
+
+    async fn run_operation(
+        &self,
+        mut command: util::command::Command,
+        previous_pick: Option<Oid>,
+    ) -> Result<OperationOutcome> {
+        let output = command.env("GIT_EDITOR", "true").output().await?;
+        let active = operation_in_progress(&self.git_directory)?;
+        if output.status.success() {
+            return Ok(if active.is_some() {
+                OperationOutcome::Stopped
+            } else {
+                OperationOutcome::Completed
+            });
+        }
+        // A failed commit hook can leave the same markers as a conflict.
+        if output.status.code() == Some(1)
+            && active.is_some()
+            // Retrying the same empty pick needs Git's guidance, not another stop.
+            && (previous_pick.is_none() || previous_pick != self.cherry_pick_head()?)
+        {
+            if self.cached_diff_has_changes(&["--diff-filter=U"]).await? {
+                return Ok(OperationOutcome::Stopped);
+            }
+            // Git also pauses on an empty pick, with no unmerged index entries.
+            if active == Some(GitOperation::CherryPick)
+                && !self.cached_diff_has_changes(&[]).await?
+            {
+                return Ok(OperationOutcome::Stopped);
+            }
+        }
+        Err(GitBinaryCommandError {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status: output.status,
+        }
+        .into())
+    }
+}
+
 async fn load_range_files(
     git: &GitBinary,
     output: &[u8],
-    mut budget: RangeDiffBudget,
+    mut budget: BlobBudget,
 ) -> Result<CommitDiff> {
     let mut files = Vec::new();
     let mut batch = None;
@@ -213,7 +697,13 @@ async fn load_range_files(
                 .trim_end()
                 .parse()
                 .with_context(|| format!("invalid object size output from cat-file {info_line}"))?;
-            budget.charge(len)?;
+            anyhow::ensure!(
+                budget.charge(len),
+                RangeDiffTooLarge {
+                    total_bytes: budget.total_bytes,
+                    limit_bytes: budget.limit_bytes,
+                }
+            );
             let mut bytes = vec![0; len];
             stdout.read_exact(&mut bytes).await?;
             stdout.read_exact(&mut [0]).await?;

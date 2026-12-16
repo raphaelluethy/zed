@@ -30,3 +30,63 @@ Upstream files to check during a sync:
   file contents on a background thread.
 
 GB1 fixes no upstream bug.
+
+## GB2a: Merge, cherry-pick, revert and conflict resolution
+
+Local mutations run in the repository job queue with the project environment.
+They request a status scan even on failure. Git runs without an editor, and the
+backend rejects option-like revisions, including later entries in a commit list.
+Reverting a merge commit would require a mainline parent, which this API does
+not accept. Remote repositories reject the new operations and report no active
+operation. The RPCs stay unchanged.
+
+`Stopped` means Git reached a new stop, including an empty cherry-pick or a
+successful interactive rebase step that reached another `edit`. Continue
+rejects unresolved conflicts. If Continue fails on the same `CHERRY_PICK_HEAD`,
+the caller gets Git's diagnostic. A commit hook can fail and leave a marker
+behind, so the backend checks the index before treating a failed command as a
+conflict. A merge has no step to skip.
+
+The background snapshot checks the worktree's own Git directory. It checks
+`rebase-merge` and `rebase-apply/rebasing` first, then `MERGE_HEAD`,
+`CHERRY_PICK_HEAD` and `REVERT_HEAD`. The `rebasing` marker distinguishes
+`git rebase --apply` from `git am` even during cleanup. The snapshot reuses Git
+events and merge-head lookup. Two consecutive `edit` stops can both have clean
+worktrees, so a change in the stopped commit also emits `StatusesChanged`.
+
+**Known gap:** Using the panel's Commit button or `git commit` instead of
+Continue during a multi-commit cherry-pick or revert can leave only
+`sequencer/todo`. The snapshot does not read that file, so it shows no
+operation. Git's error on a subsequent sequence may be the only indication
+that commits remain. Run `git cherry-pick --continue` or `git revert --continue`
+in a terminal to finish.
+
+Callers such as MC2 must load stages on demand when the user selects a file.
+Never preload stages for every conflicted file. `load_conflict_stages` reads
+literal index paths and skips submodule stages.
+Only trusted repositories run Git's checkout filters. In untrusted repositories
+the reader returns raw blobs without line ending or encoding conversion. LFS
+pointers stay as pointers because Git skips smudge filters.
+
+The reader shares the object read limiter with range diffs. It checks the
+stored size before starting a filter and caps the combined output at 32 MiB
+per path. `ConflictStagesTooLarge` identifies the path and limit. The reader
+retains only the first 64 KiB of each filter's diagnostic output.
+
+Whole-file resolution needs only index metadata, so it also works for
+oversized and binary files. Ours means index stage 2 and
+theirs means stage 3, even during a rebase. Choosing a missing side stages a
+deletion. The backend refuses stale resolutions and submodule conflicts.
+
+Upstream files to check during a sync:
+
+- `crates/git/src/repository.rs` re-exports the fork's operation and conflict
+  types alongside `ForkGitOperations`.
+- `crates/fs/src/fake_git_repo.rs` gives `FakeGitRepositoryState` one defaulted
+  field for simulated operations and conflict stages.
+- `crates/project/src/git_store.rs` adds `operation` and `operation_head` to
+  `MergeDetails` and includes their changes in the existing change flag. If
+  `revparse_batch` changes order, update the corresponding head selection in
+  `git_store/fork_operations.rs`.
+
+GB2a fixes no upstream bug.

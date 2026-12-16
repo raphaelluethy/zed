@@ -61,6 +61,7 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
+    pub fork_operations: fork_operations::FakeGitOperationsState,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
@@ -101,6 +102,7 @@ impl FakeGitRepositoryState {
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
+            fork_operations: Default::default(),
             unmerged_paths: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),

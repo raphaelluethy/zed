@@ -1,4 +1,212 @@
 use super::*;
+use git::repository::{ConflictResolution, ConflictStages, GitOperation, OperationOutcome};
+
+#[gpui::test]
+async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[("tracked", "old".into())]).await;
+    let root = Path::new(util::path!("/project"));
+    let dot_git = root.join(".git");
+    fs.insert_tree(root, json!({"tracked": "conflict"})).await;
+    cx.run_until_parked();
+    fs.pause_events();
+    fs.with_git_state(&dot_git, false, |state| {
+        state.unmerged_paths.insert(
+            repo_path("tracked"),
+            UnmergedStatus {
+                first_head: UnmergedStatusCode::Updated,
+                second_head: UnmergedStatusCode::Updated,
+            },
+        );
+        state.fork_operations.conflict_stages.insert(
+            repo_path("tracked"),
+            ConflictStages {
+                ours: Some(b"old".to_vec()),
+                theirs: Some(b"new".to_vec()),
+                ..Default::default()
+            },
+        );
+    })
+    .expect("seed conflict");
+    let outcome = repository
+        .update(cx, |repository, cx| repository.merge("topic".into(), cx))
+        .await
+        .expect("merge job")
+        .expect("merge");
+    assert_eq!(outcome, OperationOutcome::Stopped);
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.merge.operation, Some(GitOperation::Merge))
+    });
+    let error = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("still conflicted");
+    assert!(error.to_string().contains("unresolved conflicts"));
+    cx.run_until_parked();
+    fs.with_git_state(&dot_git, false, |state| state.load_revisions_calls.clear())
+        .expect("reset read log after status scan");
+    let stages = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_conflict_stages(repo_path("tracked"), cx)
+        })
+        .await
+        .expect("read stages");
+    assert_eq!(stages.theirs.as_deref(), Some(b"new".as_slice()));
+    fs.with_git_state(&dot_git, false, |state| {
+        assert!(state.load_revisions_calls.is_empty())
+    })
+    .expect("stage reads bypass load_revisions");
+    repository
+        .update(cx, |repository, cx| {
+            repository.resolve_conflict(repo_path("tracked"), ConflictResolution::Theirs, cx)
+        })
+        .await
+        .expect("resolution job")
+        .expect("take theirs");
+    assert_eq!(
+        fs.load(&root.join("tracked")).await.expect("worktree"),
+        "new"
+    );
+    fs.with_git_state(&dot_git, false, |state| {
+        assert_eq!(
+            state
+                .index_contents
+                .get(&repo_path("tracked"))
+                .map(Vec::as_slice),
+            Some(b"new".as_slice())
+        );
+        assert!(state.unmerged_paths.is_empty());
+    })
+    .expect("index");
+    let outcome = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("continue");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.merge.operation, None)
+    });
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
+async fn successive_real_rebase_edits_change_merge_details(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let git = async |arguments: &[&str]| {
+        let output = util::command::new_command("git")
+            .current_dir(directory.path())
+            .env("GIT_CONFIG_GLOBAL", "")
+            .env("GIT_CONFIG_SYSTEM", "")
+            .args(["-c", "user.name=test", "-c", "user.email=test@zed.dev"])
+            .args(arguments)
+            .output()
+            .await
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("git output")
+            .trim()
+            .to_owned()
+    };
+    git(&["init", "-b", "main"]).await;
+    for message in ["base", "first", "second"] {
+        std::fs::write(directory.path().join("tracked"), message).expect("write change");
+        git(&["add", "tracked"]).await;
+        git(&["commit", "-m", message]).await;
+    }
+    let backend: Arc<dyn GitRepository> = Arc::new(
+        git::repository::RealGitRepository::new(
+            &directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("open real repository"),
+    );
+    let mut details = MergeDetails::default();
+    let first = git(&["rev-parse", "HEAD^"]).await;
+    let second = git(&["rev-parse", "HEAD"]).await;
+    let environment = Arc::new(HashMap::from_iter([
+        ("GIT_CONFIG_GLOBAL".into(), String::new()),
+        ("GIT_CONFIG_SYSTEM".into(), String::new()),
+        ("GIT_COMMITTER_NAME".into(), "test".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "test@zed.dev".into()),
+    ]));
+    git(&[
+        "-c",
+        "sequence.editor=sed -i.bak -e s/^pick/edit/",
+        "rebase",
+        "-i",
+        "HEAD~2",
+    ])
+    .await;
+    for (head, outcome) in [
+        (first, OperationOutcome::Stopped),
+        (second, OperationOutcome::Completed),
+    ] {
+        assert_eq!(git(&["status", "--porcelain"]).await, "");
+        assert!(details.update(&backend, Vec::new()).await);
+        assert_eq!(details.operation, Some(GitOperation::Rebase));
+        assert_eq!(details.operation_head.as_deref(), Some(head.as_str()));
+        assert!(!details.update(&backend, Vec::new()).await);
+        assert_eq!(
+            backend
+                .continue_operation(environment.clone())
+                .await
+                .expect("continue"),
+            outcome
+        );
+    }
+    assert!(details.update(&backend, Vec::new()).await);
+    assert_eq!(details.operation, None);
+    assert_eq!(details.operation_head, None);
+}
+
+#[gpui::test]
+async fn external_rebase_stops_notify_without_conflicted_paths(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    cx.run_until_parked();
+    let changed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _subscription = cx.update(|cx| {
+        let changed = changed.clone();
+        cx.subscribe(&repository, move |_, event, _| {
+            if matches!(event, RepositoryEvent::StatusesChanged) {
+                changed.set(true);
+            }
+        })
+    });
+    for head in [Some("first"), Some("second"), None] {
+        fs.with_git_state(Path::new(util::path!("/project/.git")), true, |state| {
+            state.fork_operations.operation_in_progress = head.map(|_| GitOperation::Rebase);
+            if let Some(head) = head {
+                state.refs.insert("REBASE_HEAD".into(), head.into());
+            } else {
+                state.refs.remove("REBASE_HEAD");
+            }
+        })
+        .expect("simulate external rebase");
+        cx.run_until_parked();
+        assert!(changed.replace(false));
+        repository.read_with(cx, |repository, _| {
+            assert_eq!(
+                repository.merge.operation,
+                head.map(|_| GitOperation::Rebase)
+            );
+            assert_eq!(repository.merge.operation_head.as_deref(), head);
+            assert!(repository.merge.merge_heads_by_conflicted_path.is_empty());
+        });
+    }
+}
 
 #[gpui::test]
 async fn hard_reset_restores_tracked_files_and_preserves_untracked_files(cx: &mut TestAppContext) {
@@ -210,9 +418,26 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
 
     repository.update(cx, |repository, cx| {
         let next_job = repository.job_id;
+        assert_eq!(repository.merge.operation, None);
+        for receiver in [
+            repository.merge("topic".into(), cx),
+            repository.cherry_pick(vec!["topic".into()], cx),
+            repository.revert(vec!["topic".into()], cx),
+            repository.continue_operation(cx),
+            repository.skip_operation(cx),
+            repository.abort_operation(cx),
+        ] {
+            let error = receiver
+                .now_or_never()
+                .expect("immediate rejection")
+                .expect("receive rejection")
+                .expect_err("remote operation");
+            assert_eq!(error.to_string(), "Not supported in remote projects");
+        }
         for receiver in [
             repository.hard_reset("HEAD".into(), cx),
             repository.checkout_detached("HEAD".into(), cx),
+            repository.resolve_conflict(repo_path("tracked"), ConflictResolution::Ours, cx),
         ] {
             let error = receiver
                 .now_or_never()
@@ -223,6 +448,13 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         }
         assert_eq!(repository.job_id, next_job);
     });
+    let error = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_conflict_stages(repo_path("tracked"), cx)
+        })
+        .await
+        .expect_err("remote conflict read");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
     let error = repository
         .read_with(cx, |repository, cx| {
             repository.load_range_diff("base".into(), "head".into(), cx)

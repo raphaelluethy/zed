@@ -1,8 +1,163 @@
 use super::*;
-use git::repository::{CommitDiff, CommitFile, ForkGitOperations, is_binary_content};
+use git::repository::{
+    CommitDiff, CommitFile, ConflictResolution, ConflictStages, ForkGitOperations, GitOperation,
+    OperationOutcome, is_binary_content,
+};
 use std::collections::BTreeSet;
 
+#[derive(Clone, Debug, Default)]
+pub struct FakeGitOperationsState {
+    pub operation_in_progress: Option<GitOperation>,
+    pub conflict_stages: HashMap<RepoPath, ConflictStages>,
+    pub started: Vec<(GitOperation, Vec<String>)>,
+}
+
 impl ForkGitOperations for FakeGitRepository {
+    fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>> {
+        self.with_state_async(false, |state| {
+            Ok(state.fork_operations.operation_in_progress)
+        })
+    }
+
+    fn merge(
+        &self,
+        branch: String,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Merge, vec![branch])
+    }
+
+    fn cherry_pick(
+        &self,
+        commits: Vec<String>,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::CherryPick, commits)
+    }
+
+    fn revert(
+        &self,
+        commits: Vec<String>,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Revert, commits)
+    }
+
+    fn continue_operation(
+        &self,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, |state| {
+            state
+                .fork_operations
+                .operation_in_progress
+                .context("No Git operation in progress")?;
+            anyhow::ensure!(
+                state.unmerged_paths.is_empty(),
+                "Cannot continue with unresolved conflicts"
+            );
+            state.fork_operations.operation_in_progress = None;
+            Ok(OperationOutcome::Completed)
+        })
+    }
+
+    fn skip_operation(
+        &self,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, |state| {
+            let operation = state
+                .fork_operations
+                .operation_in_progress
+                .context("No Git operation in progress")?;
+            anyhow::ensure!(operation != GitOperation::Merge, "Cannot skip a merge");
+            state.fork_operations.operation_in_progress = None;
+            state.fork_operations.conflict_stages.clear();
+            state.unmerged_paths.clear();
+            Ok(OperationOutcome::Completed)
+        })
+    }
+
+    fn abort_operation(
+        &self,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, |state| {
+            state
+                .fork_operations
+                .operation_in_progress
+                .take()
+                .context("No Git operation in progress")?;
+            state.fork_operations.conflict_stages.clear();
+            state.unmerged_paths.clear();
+            Ok(OperationOutcome::Completed)
+        })
+    }
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        self.with_state_async(false, move |state| {
+            Ok(state
+                .fork_operations
+                .conflict_stages
+                .get(&path)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        async move {
+            let absolute = self
+                .dot_git_path
+                .parent()
+                .context("missing worktree")?
+                .join(path.as_std_path());
+            let content = self
+                .with_state_async(false, {
+                    let path = path.clone();
+                    move |state| {
+                        let stages = state
+                            .fork_operations
+                            .conflict_stages
+                            .get(&path)
+                            .context("No unresolved conflict")?;
+                        Ok(match resolution {
+                            ConflictResolution::Ours => stages.ours.clone(),
+                            ConflictResolution::Theirs => stages.theirs.clone(),
+                            ConflictResolution::Delete => None,
+                        })
+                    }
+                })
+                .await?;
+            if let Some(content) = content {
+                self.fs.write_file_internal(absolute, content, false)?;
+            } else {
+                self.fs
+                    .remove_file(
+                        &absolute,
+                        RemoveOptions {
+                            ignore_if_not_exists: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+            self.stage_paths(vec![path.clone()], environment).await?;
+            self.with_state_async(true, move |state| {
+                state.unmerged_paths.remove(&path);
+                state.fork_operations.conflict_stages.remove(&path);
+                Ok(())
+            })
+            .await
+        }
+        .boxed()
+    }
+
     fn hard_reset(
         &self,
         commit: String,
@@ -79,6 +234,27 @@ impl FakeGitRepositoryState {
 }
 
 impl FakeGitRepository {
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revisions: Vec<String>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, move |state| {
+            anyhow::ensure!(
+                state.fork_operations.operation_in_progress.is_none(),
+                "Another Git operation is in progress"
+            );
+            anyhow::ensure!(!revisions.is_empty(), "Missing revision");
+            state.fork_operations.started.push((operation, revisions));
+            if state.unmerged_paths.is_empty() {
+                Ok(OperationOutcome::Completed)
+            } else {
+                state.fork_operations.operation_in_progress = Some(operation);
+                Ok(OperationOutcome::Stopped)
+            }
+        })
+    }
+
     async fn restore_commit(&self, commit: String, detach: bool) -> Result<()> {
         let worktree = self.dot_git_path.parent().context("missing worktree")?;
         let reset = self.with_state_async(true, move |state| {
@@ -107,6 +283,8 @@ impl FakeGitRepository {
                     .insert(format!("refs/heads/{branch}"), sha.clone());
             }
             state.refs.insert("HEAD".into(), sha);
+            state.fork_operations.operation_in_progress = None;
+            state.fork_operations.conflict_stages.clear();
             state.unmerged_paths.clear();
             let removed = state
                 .index_contents
