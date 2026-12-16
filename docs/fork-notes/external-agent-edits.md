@@ -59,6 +59,8 @@ agent. With review off the adapter keeps only the settings observer. Disabling
 the setting or releasing the thread or session cancels pending work. Remote
 projects never install the observer. History and calls that began before
 recording started stay out of review, including replayed v2 content chunks.
+Rewind and refusal cancel pending reviews and discard absence checks before
+new calls can reuse the removed entries' indices.
 
 An edit announcement starts tracking an already open file without changing the
 agent's last read time. For other paths the adapter checks for absence in the
@@ -92,6 +94,11 @@ Further reports never extend it. On timeout the adapter logs the path and drops
 the batch. This replaces Lathe's 50 ms polling and unbounded settling loop.
 The session permits four concurrent opens or reconstructions, up to 64 pending
 paths, and at most 32 reports or 16 MiB per path.
+
+Two limits remain:
+
+- Locating each v2 hunk scans from the start of the file, so many hunks can take quadratic time.
+- After the adapter handles a completed call's first diff report, it ignores later diff chunks for that call.
 
 ### Upstream integration points
 

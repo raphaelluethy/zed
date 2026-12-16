@@ -1,7 +1,7 @@
 use super::{
     AcpSession, ClientContext, InboundSessionNotification, InboundSessionUpdate, acp, acp_v2,
 };
-use acp_thread::{AcpThread, ToolCall, ToolCallContent, ToolCallStatus};
+use acp_thread::{AcpThread, AcpThreadEvent, ToolCall, ToolCallContent, ToolCallStatus};
 use action_log::ActionLog;
 use agent_settings::AgentSettings;
 use anyhow::{Context as _, Result, ensure};
@@ -38,12 +38,13 @@ struct Review {
     calls: HashMap<usize, Announcement>,
     files: HashMap<PathBuf, PendingFile>,
     opens: Arc<Semaphore>,
+    _thread_events: Subscription,
     _thread_release: Subscription,
     _session_release: Subscription,
 }
 
-#[derive(Default)]
 struct Announcement {
+    id: acp_v2::ToolCallId,
     missing: HashMap<PathBuf, Task<bool>>,
 }
 
@@ -104,6 +105,17 @@ impl ExternalEdits {
             calls: HashMap::default(),
             files: HashMap::default(),
             opens: Arc::new(Semaphore::new(4)),
+            _thread_events: cx.subscribe(thread, |this, _, event, _| {
+                if let AcpThreadEvent::EntriesRemoved(range) = event
+                    && let Some(review) = &mut this.active
+                {
+                    review.first_live_entry = review.first_live_entry.min(range.start);
+                    review.handled.retain(|&index| index < range.start);
+                    // One pending file can combine reports from several removed calls.
+                    review.calls.clear();
+                    review.files.clear();
+                }
+            }),
             _thread_release: cx.observe_release(thread, |this, thread, cx| {
                 this.stop(thread.action_log(), cx);
             }),
@@ -234,7 +246,14 @@ impl Review {
         if index < self.first_live_entry || self.handled.contains(&index) {
             return;
         }
-        let mut announcement = self.calls.remove(&index).unwrap_or_default();
+        let mut announcement = self
+            .calls
+            .remove(&index)
+            .filter(|announcement| &announcement.id == id)
+            .unwrap_or_else(|| Announcement {
+                id: id.clone(),
+                missing: HashMap::default(),
+            });
         match call.status() {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress

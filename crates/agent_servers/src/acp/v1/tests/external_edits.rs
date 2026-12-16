@@ -206,6 +206,110 @@ async fn replay_remains_history_after_a_live_update(cx: &mut TestAppContext) {
     session.assert_changes(0, cx);
 }
 
+#[gpui::test]
+async fn rewind_discards_absence_proof_before_reusing_an_entry(cx: &mut TestAppContext) {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let (connection, project, _, _, _, _, agent_task) =
+        connect_fake_agent_with_handle(None, Some(sender), cx).await;
+    enable(true, cx);
+    // The ACP transport can deliver notifications but has no truncate capability.
+    let thread = cx
+        .update(|cx| {
+            Rc::new(acp_thread::StubAgentConnection::new().with_supports_load_session(true))
+                .load_session(
+                    "session".into(),
+                    project.clone(),
+                    PathList::default(),
+                    None,
+                    cx,
+                )
+        })
+        .await
+        .expect("rewindable thread");
+    cx.update(|cx| connection.register_session(&thread, None, None, None, None, cx));
+    let session = Session {
+        agent: receiver.await.expect("fake ACP agent"),
+        log: thread.read_with(cx, |thread, _| thread.action_log().clone()),
+        thread,
+        fs: project.read_with(cx, |project, _| project.fs().as_fake()),
+        project,
+        _agent_task: agent_task,
+    };
+    let client_id = acp_thread::ClientUserMessageId::new();
+    session.thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(Some(client_id.clone()), "create".into(), cx);
+    });
+    session.announce("write", "/a/new", cx);
+    session
+        .thread
+        .update(cx, |thread, cx| thread.rewind(client_id, cx))
+        .await
+        .expect("rewind");
+    session.fs.insert_file("/a/new", b"user".to_vec()).await;
+    session.thread.update(cx, |thread, cx| {
+        assert!(thread.entries().is_empty());
+        thread.push_user_content_block(None, "overwrite".into(), cx);
+    });
+    session.fs.insert_file("/a/new", b"written".to_vec()).await;
+    // Even the same tool ID can refer to a new call after rewind.
+    session.send(edit("write", "/a/new", None, "written"), cx);
+    session.reject(cx).await;
+    assert_eq!(
+        session
+            .fs
+            .load(Path::new("/a/new"))
+            .await
+            .expect("existing file"),
+        "written"
+    );
+}
+
+#[gpui::test]
+async fn refusal_allows_review_at_a_reused_entry(cx: &mut TestAppContext) {
+    let session = Session::new(false, vec![], cx).await;
+    session.thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(None, "first".into(), cx);
+    });
+    session.send(edit("disabled", "/a/file", None, "before\n"), cx);
+    enable(true, cx);
+    session.send(edit("handled", "/a/file", None, "before\n"), cx);
+    session.thread.update(cx, |thread, cx| {
+        thread.finish_local_turn(acp_v2::StopReason::Refusal, cx);
+        assert!(thread.entries().is_empty());
+        thread.push_user_content_block(None, "second".into(), cx);
+    });
+    session.fs.insert_file("/a/file", b"after\n".to_vec()).await;
+    session.send(edit("one", "/a/file", Some("before"), "after"), cx);
+    session.fs.insert_file("/a/other", b"new\n".to_vec()).await;
+    session.send(
+        edit(
+            "two",
+            "/a/other",
+            Some("\u{feff}old\r\n"),
+            "\u{feff}new\r\n",
+        ),
+        cx,
+    );
+    session.assert_changes(2, cx);
+    session.reject(cx).await;
+    assert_eq!(
+        session
+            .fs
+            .load(Path::new("/a/file"))
+            .await
+            .expect("restored"),
+        "before\n"
+    );
+    assert_eq!(
+        session
+            .fs
+            .load(Path::new("/a/other"))
+            .await
+            .expect("restored"),
+        "old\n"
+    );
+}
+
 #[gpui::test(iterations = 5)]
 async fn one_reload_for_two_writes(cx: &mut TestAppContext) {
     let session = Session::new(true, vec![], cx).await;
