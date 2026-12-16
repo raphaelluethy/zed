@@ -301,25 +301,33 @@ impl Loader {
         self.request.is_some() || matches!(self.state, State::RateLimited)
     }
 
-    pub fn refresh(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) {
+    pub fn refresh(
+        &mut self,
+        credentials: Option<(&SharedString, Zeroizing<String>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.subscriptions.is_empty() {
-            return;
+            return false;
         }
-        if token.is_some() {
-            self.request = None;
-        } else {
-            // An SSH repository snapshot can change its URL without emitting a Git event.
-            self.check_remote(cx);
-            if self.request.is_some() {
-                return;
+        // An SSH repository snapshot can change its URL without emitting a Git event.
+        self.check_remote(cx);
+        if let Some((origin, token)) = credentials {
+            if self
+                .target
+                .as_ref()
+                .is_none_or(|target| &target.origin != origin)
+            {
+                return false;
             }
+            self.start_request(Some(token), cx)
+        } else {
+            self.request.is_none() && self.start_request(None, cx)
         }
-        self.start_request(token, cx);
     }
 
-    fn start_request(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) {
+    fn start_request(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) -> bool {
         let Some(target) = self.target.clone() else {
-            return;
+            return false;
         };
         let now = cx.background_executor().now();
         self.rate_limits.retain(|(_, deadline)| *deadline > now);
@@ -331,7 +339,7 @@ impl Loader {
             self.state = State::RateLimited;
             self.schedule(*deadline, cx);
             cx.notify();
-            return;
+            return false;
         }
         self.timer = None;
         self.refresh_at = None;
@@ -345,6 +353,7 @@ impl Loader {
             }
         }));
         cx.notify();
+        true
     }
 
     fn finish(&mut self, target: &Target, result: Result<State>, cx: &mut Context<Self>) {

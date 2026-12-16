@@ -344,7 +344,8 @@ impl Render for PullRequestPanel {
                                     .on_click({
                                         let loader = loader.clone();
                                         move |_, _, cx| {
-                                            loader.update(cx, |loader, cx| loader.refresh(None, cx))
+                                            loader
+                                                .update(cx, |loader, cx| loader.refresh(None, cx));
                                         }
                                     }),
                             )

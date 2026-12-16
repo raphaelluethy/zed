@@ -344,6 +344,60 @@ async fn connect_and_refresh_only_while_visible(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn zoom_and_inactive_workspaces_pause_refresh(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        Ok(Response::new(AsyncBody::from(match request.uri().path() {
+            "/user" => r#"{"login":"alice"}"#,
+            "/repos/octo/tools/pulls" => "[]",
+            _ => panic!("unexpected request"),
+        })))
+    });
+    let credentials = Arc::new(FakeCredentialsProvider::default());
+    let (workspace, panel, cx) = setup(REMOTE, client, credentials.clone(), cx).await;
+    open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    let pane = workspace.update_in(cx, |workspace, window, cx| {
+        let item = cx.new(workspace::item::test::TestItem::new);
+        workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        workspace.active_pane().clone()
+    });
+    pane.update_in(cx, |pane, window, cx| {
+        pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, _| workspace.zoomed_item().is_some()));
+    cx.executor().advance_clock(Duration::from_secs(301));
+    cx.run_until_parked();
+    credentials.assert_reads(&[]);
+    pane.update_in(cx, |pane, window, cx| {
+        pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
+    });
+    cx.run_until_parked();
+    credentials.assert_reads(&[TOKEN_KEY]);
+
+    let multi = workspace.read_with(cx, |workspace, _| {
+        workspace
+            .multi_workspace()
+            .and_then(WeakEntity::upgrade)
+            .expect("window workspace")
+    });
+    let other = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+    multi.update_in(cx, |multi, window, cx| {
+        multi.open_sidebar(cx);
+        multi.test_add_workspace(other, window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(301));
+    cx.run_until_parked();
+    credentials.assert_reads(&[TOKEN_KEY]);
+    multi.update_in(cx, |multi, window, cx| {
+        multi.activate(workspace, None, window, cx)
+    });
+    cx.run_until_parked();
+    credentials.assert_reads(&[TOKEN_KEY, TOKEN_KEY]);
+}
+
+#[gpui::test]
 async fn enterprise_authentication_and_reconnect(cx: &mut TestAppContext) {
     let credentials = Arc::new(FakeCredentialsProvider::default());
     let requests = Arc::new(AtomicUsize::new(0));
@@ -483,6 +537,114 @@ async fn switching_repositories_cancels_the_old_list(cx: &mut TestAppContext) {
         };
         assert!(matches!(rows.as_slice(), [row] if row.title == "Studio change"));
     });
+}
+
+#[gpui::test]
+async fn connect_rejects_a_hidden_panel_or_changed_host(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    open(&workspace, &panel, cx);
+    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("sample");
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<ConnectModal>(cx).is_some()
+    }));
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    switch_repository(&workspace, "https://github.example/team/app.git", cx).await;
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<ConnectModal>(cx).is_some()
+    }));
+}
+
+#[gpui::test]
+async fn reconnect_keeps_the_token_when_a_refresh_hits_the_rate_limit(cx: &mut TestAppContext) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let client = FakeHttpClient::create(move |request| {
+        let index = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let authorization = request.headers().get(header::AUTHORIZATION).expect("PAT");
+            if index < 4 {
+                assert_eq!(authorization, "Bearer old");
+            } else {
+                assert_eq!(authorization, "Bearer replacement");
+            }
+            match (index, request.uri().path()) {
+                (0 | 4, "/user") => Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#))),
+                (1 | 3, "/repos/octo/tools/pulls") => {
+                    Ok(Response::builder().status(404).body(AsyncBody::empty())?)
+                }
+                (2, "/repos/octo/tools/pulls") => Ok(Response::builder()
+                    .status(429)
+                    .header(header::RETRY_AFTER, "60")
+                    .body(AsyncBody::empty())?),
+                (5, "/repos/octo/tools/pulls") => Ok(Response::new(AsyncBody::from("[]"))),
+                _ => panic!("unexpected request"),
+            }
+        }
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "old", cx);
+    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("replacement");
+    cx.executor().advance_clock(Duration::from_secs(300));
+    cx.run_until_parked();
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::RateLimited)));
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<ConnectModal>(cx).is_some()
+    }));
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.active_modal::<ConnectModal>(cx).is_none()
+    }));
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
+    assert_eq!(requests.load(Ordering::SeqCst), 6);
+}
+
+#[gpui::test]
+async fn rate_limit_cache_evicts_the_oldest_origin(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(request.uri().path(), "/api/v3/user");
+        Ok(Response::builder().status(429).body(AsyncBody::empty())?)
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let filesystem = project.read_with(cx, |project, _| project.fs().as_fake());
+    let change_host = |index, cx: &mut VisualTestContext| {
+        filesystem.set_remote_for_repo(
+            path!("/project/.git").as_ref(),
+            "origin",
+            format!("https://github-{index}.example/team/app.git"),
+        );
+        cx.run_until_parked();
+    };
+    for index in 0..=16 {
+        change_host(index, cx);
+        assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Disconnected)));
+        connect(&panel, "sample", cx);
+        assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::RateLimited)));
+    }
+    change_host(1, cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::RateLimited)));
+    change_host(0, cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Disconnected)));
 }
 
 #[gpui::test]

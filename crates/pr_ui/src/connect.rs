@@ -4,7 +4,7 @@ use ui_input::InputField;
 use workspace::ModalView;
 use zeroize::Zeroizing;
 
-use crate::loader::Loader;
+use crate::loader::{Loader, State};
 
 pub(super) struct ConnectModal {
     loader: Entity<Loader>,
@@ -34,16 +34,28 @@ impl ConnectModal {
             });
             return;
         }
-        self.token.update(cx, |input, cx| input.clear(window, cx));
-        self.loader.update(cx, |loader, cx| {
-            if loader
+        let token = Zeroizing::new(token.trim().to_owned());
+        let accepted = self.loader.update(cx, |loader, cx| {
+            loader.refresh(Some((&self.origin, token)), cx)
+        });
+        if !accepted {
+            let loader = self.loader.read(cx);
+            let message = if loader
                 .target
                 .as_ref()
-                .is_some_and(|target| target.origin == self.origin)
+                .is_none_or(|target| target.origin != self.origin)
             {
-                loader.refresh(Some(Zeroizing::new(token.trim().to_owned())), cx);
-            }
-        });
+                "The repository host changed. Reopen Connect for the current host."
+            } else if matches!(loader.state, State::RateLimited) {
+                "GitHub’s rate limit was reached. Try again after the next refresh."
+            } else {
+                "Open the Pull Requests panel and try again."
+            };
+            self.token
+                .update(cx, |input, cx| input.set_error(Some(message), cx));
+            return;
+        }
+        self.token.update(cx, |input, cx| input.clear(window, cx));
         cx.emit(DismissEvent);
     }
 }
