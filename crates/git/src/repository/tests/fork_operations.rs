@@ -424,25 +424,55 @@ async fn manual_commit_leaves_only_the_sequencer(cx: &mut TestAppContext) {
         .cherry_pick(commits, operation_environment())
         .await
         .expect_err("unfinished sequence");
-    repository
-        .abort_operation(operation_environment())
-        .await
-        .expect("abort sequence");
     assert_eq!(
-        repository.operation_in_progress().await.expect("aborted"),
-        None
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("continue after manual commit"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
     );
 }
 
 #[gpui::test]
 async fn detects_revert_from_sequencer_todo(cx: &mut TestAppContext) {
-    let (_directory, repository) = setup_repository(cx);
-    let sequencer = repository.git_dir.join("sequencer");
-    fs::create_dir(&sequencer).expect("create sequencer");
-    fs::write(sequencer.join("todo"), b"revert abcdef0 subject\n").expect("write todo");
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("other"), "other").expect("add other");
+    git_command(path, ["add", "other"]);
+    git_command(path, ["commit", "-m", "add other"]);
+    git_command(path, ["rm", "tracked"]);
+    git_command(path, ["commit", "-m", "delete tracked"]);
+    fs::write(path.join("tracked"), "local").expect("create collision");
+    let original = git_command_output(path, ["rev-parse", "HEAD"]);
+    repository
+        .revert(vec!["HEAD".into(), "HEAD^".into()], operation_environment())
+        .await
+        .expect_err("cannot re-add tracked");
     assert_eq!(
         repository.operation_in_progress().await.expect("state"),
         Some(GitOperation::Revert)
+    );
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("must not silently skip first revert");
+    assert_eq!(
+        error.to_string(),
+        "Git could not apply the next commit. Abort, or Skip to drop it."
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), original);
+    repository
+        .skip_operation(operation_environment())
+        .await
+        .expect("explicitly skip first revert");
+    assert!(!path.join("other").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("local file"),
+        "local"
     );
 }
 

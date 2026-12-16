@@ -190,6 +190,7 @@ impl UndoEntry {
         if log.pop_back_if(|entry| entry.pending.is_some()).is_some() {
             bail!("Cannot undo: the operation finished outside Zed");
         }
+        log.pop_back_if(|entry| entry.tip.before == entry.tip.after);
         if let Some(entry) = log.back_mut() {
             entry.stop = None;
         }
@@ -211,8 +212,14 @@ impl UndoEntry {
                     .context("Git operation is no longer stopped")?;
                 (Some(stop), ready)
             }
-            _ if tip.before == tip.after => return Ok(()),
-            Err(_) => (Stop::read(backend).await.log_err().flatten(), None),
+            Err(_) => {
+                let stop = Stop::read(backend).await.log_err().flatten();
+                if stop.is_none() && tip.before == tip.after {
+                    return Ok(());
+                }
+                (stop, None)
+            }
+            Ok(OperationOutcome::Completed) if tip.before == tip.after => return Ok(()),
             Ok(OperationOutcome::Completed) => {
                 if let Some(ready) = ready
                     && ready.send(id).is_err()
@@ -310,17 +317,30 @@ impl Repository {
                 .borrow()
                 .back()
                 .and_then(|entry| Some((entry.stop.clone()?, entry.tip.after.clone())));
-            let Some((stop, head)) = stopped else {
+            let Some((stop, recorded_head)) = stopped else {
                 return job(local).await;
             };
             let backend = local.backend.clone();
-            if Stop::read(&*backend).await? != Some(stop) || backend.undo_head().await? != head {
+            let current = Stop::read(&*backend).await?;
+            let head = backend.undo_head().await?;
+            // Continue can apply more commits after a manual resolution. Undo only
+            // what Zed applies after that commit, never the manual commit itself.
+            let manual_commit = head.reference == recorded_head.reference
+                && head.oid != recorded_head.oid
+                && matches!(
+                    stop.operation,
+                    GitOperation::CherryPick | GitOperation::Revert
+                )
+                && current.as_ref().is_some_and(|current| {
+                    current.operation == stop.operation && current.marker.is_none()
+                });
+            if !manual_commit && (current != Some(stop) || head != recorded_head) {
                 log.borrow_mut().pop_back();
                 return job(local).await;
             }
             let outcome = job(local).await;
             let after = backend.undo_head().await?;
-            if outcome.is_err() && after == head {
+            if outcome.is_err() && after == recorded_head {
                 return outcome;
             }
             let entry = log
@@ -332,7 +352,16 @@ impl Repository {
                     after.reference == head.reference,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
-                let tip = RestoreTip { after, ..entry.tip };
+                let before = if manual_commit {
+                    head
+                } else {
+                    entry.tip.before
+                };
+                let tip = RestoreTip {
+                    before,
+                    after,
+                    mode: entry.tip.mode,
+                };
                 UndoEntry::record(&log, entry.id, tip, &*backend, &outcome, entry.pending).await?;
             }
             outcome

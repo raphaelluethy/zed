@@ -15,10 +15,13 @@ Abort drops the pending entry. If Git finishes outside the fork's job queue,
 the next undo or recorded command reports that and discards the pending entry.
 A failed undo keeps the entry for retry.
 
-A failed pick or revert that moved HEAD records the partial result without a
-success toast. Undo waits for the sequencer to finish. Zed Continue updates
-the same entry, Zed Abort removes it, `--quit` leaves it usable, and an
-external abort fails the expected-tip check.
+A failed pick or revert keeps one entry while Git's sequencer is active,
+even if the first commit failed. If Git could not apply a commit, Continue
+refuses to drop it. Skip explicitly drops that commit and updates the entry.
+After a manual resolution commit, Continue can resume, and undo preserves
+that commit. Abort in Zed removes the entry. An external `--quit` keeps only
+applied changes, and an external abort after partial progress fails the
+expected-tip check. Errors never trigger a success toast.
 
 Undo checks HEAD before and after `update-ref` compares and swaps the tip.
 This narrows the window for a concurrent checkout but cannot close it.

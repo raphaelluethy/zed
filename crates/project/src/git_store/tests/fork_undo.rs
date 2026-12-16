@@ -326,6 +326,7 @@ async fn partial_multi_pick(
     path: &Path,
     repository: &Entity<Repository>,
     conflict: bool,
+    collision: &str,
     cx: &mut TestAppContext,
 ) -> String {
     let original = git(path, &["rev-parse", "HEAD"]).await;
@@ -337,7 +338,7 @@ async fn partial_multi_pick(
         git(path, &["commit", "-m", file]).await;
     }
     git(path, &["switch", "main"]).await;
-    std::fs::write(path.join("second"), "local").expect("create collision");
+    std::fs::write(path.join(collision), "local").expect("create collision");
     let picks =
         RecordedOperation::CherryPick(vec!["topic^^".into(), "topic^".into(), "topic".into()]);
     let result = repository
@@ -356,9 +357,12 @@ async fn partial_multi_pick(
             .expect_err("second pick failed");
         stopped.undo.await.expect_err("no success toast on error");
     } else {
-        result.expect_err("second pick failed");
+        result.expect_err("pick failed");
     }
-    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(
+        git(path, &["rev-parse", "HEAD"]).await == original,
+        collision == first
+    );
     assert!(
         undo(repository, cx)
             .await
@@ -374,7 +378,7 @@ async fn undo_partial_multi_pick_after_start_or_continue_fails(cx: &mut TestAppC
     for conflict in [false, true] {
         let (directory, _project, repository) = real_repository(cx).await;
         let path = directory.path();
-        let original = partial_multi_pick(path, &repository, conflict, cx).await;
+        let original = partial_multi_pick(path, &repository, conflict, "second", cx).await;
         git(path, &["cherry-pick", "--quit"]).await;
         undo(&repository, cx).await.expect("undo partial pick");
         assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
@@ -391,7 +395,7 @@ async fn partial_multi_pick_abort_preserves_the_original_tip(cx: &mut TestAppCon
     for external in [false, true] {
         let (directory, _project, repository) = real_repository(cx).await;
         let path = directory.path();
-        let original = partial_multi_pick(path, &repository, false, cx).await;
+        let original = partial_multi_pick(path, &repository, false, "second", cx).await;
         let expected = if external {
             git(path, &["cherry-pick", "--abort"]).await;
             "HEAD moved"
@@ -412,16 +416,26 @@ async fn partial_multi_pick_abort_preserves_the_original_tip(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-async fn continue_partial_multi_pick_updates_the_same_undo(cx: &mut TestAppContext) {
+async fn continue_partial_multi_pick_requires_explicit_skip(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();
-    let original = partial_multi_pick(path, &repository, false, cx).await;
+    let original = partial_multi_pick(path, &repository, false, "second", cx).await;
     let partial = git(path, &["rev-parse", "HEAD"]).await;
-    let outcome = repository
+    let error = repository
         .update(cx, |repository, cx| repository.continue_operation(cx))
         .await
         .expect("continue job")
-        .expect("continue to third pick");
+        .expect_err("cannot implicitly skip second pick");
+    assert_eq!(
+        error.to_string(),
+        "Git could not apply the next commit. Abort, or Skip to drop it."
+    );
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, partial);
+    let outcome = repository
+        .update(cx, |repository, cx| repository.skip_operation(cx))
+        .await
+        .expect("skip job")
+        .expect("explicitly skip second pick");
     assert_eq!(outcome, OperationOutcome::Completed);
     assert_ne!(git(path, &["rev-parse", "HEAD"]).await, partial);
     assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
@@ -432,6 +446,58 @@ async fn continue_partial_multi_pick_updates_the_same_undo(cx: &mut TestAppConte
         undo(&repository, cx)
             .await
             .expect_err("only one entry")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+}
+
+#[gpui::test]
+async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = partial_multi_pick(path, &repository, false, "first", cx).await;
+    repository
+        .update(cx, |repository, cx| repository.skip_operation(cx))
+        .await
+        .expect("skip job")
+        .expect("explicit skip");
+    assert_eq!(git(path, &["show", "HEAD:second"]).await, "topic");
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo picks after skip");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "?? first");
+}
+
+#[gpui::test]
+async fn continue_after_first_pick_failed_preserves_manual_commit(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "first", cx).await;
+    git(path, &["add", "first"]).await;
+    git(path, &["commit", "-m", "manual resolution"]).await;
+    let manual = git(path, &["rev-parse", "HEAD"]).await;
+    let outcome = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("manual commit");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo remaining picks");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, manual);
+    assert_eq!(git(path, &["show", "HEAD:first"]).await, "local");
+}
+
+#[gpui::test]
+async fn quit_after_first_pick_failed_leaves_no_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "first", cx).await;
+    git(path, &["cherry-pick", "--quit"]).await;
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("no commits applied")
             .to_string()
             .contains("Nothing to undo")
     );
