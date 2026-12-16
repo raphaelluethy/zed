@@ -2,7 +2,7 @@ mod permissions;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{cell::RefCell, sync::Arc};
 
 use command_palette_hooks::ProvidedCommand;
 use extension::ExtensionEvents;
@@ -41,7 +41,7 @@ struct LatheExtensions {
     extensions: Vec<WasmExtension>,
     commands: Vec<ProvidedCommand>,
     permissions: Arc<Permissions>,
-    running: Vec<Task<()>>,
+    running: RefCell<Vec<Task<()>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -97,7 +97,7 @@ fn install(handle: &HookHandle, cx: &mut App) {
         extensions: Vec::new(),
         commands: Vec::new(),
         permissions,
-        running: Vec::new(),
+        running: RefCell::default(),
         _subscriptions: subscriptions,
     });
     command_palette_hooks::register_provider(|cx| &cx.global::<LatheExtensions>().commands, cx);
@@ -111,12 +111,21 @@ fn installed(cx: &App) -> impl Iterator<Item = &WasmExtension> {
 
 fn single_line(text: &str) -> String {
     let mut line = String::with_capacity(text.len());
-    for word in text.split(|character: char| character.is_whitespace() || character.is_control()) {
-        if !word.is_empty() {
-            if !line.is_empty() {
-                line.push(' ');
+    let mut space = false;
+    for character in text.chars() {
+        match character {
+            '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}' => continue,
+            _ if character.is_whitespace() || character.is_control() => space = !line.is_empty(),
+            _ => {
+                if space {
+                    line.push(' ');
+                    space = false;
+                }
+                line.push(character);
             }
-            line.push_str(word);
         }
     }
     line
@@ -148,7 +157,7 @@ fn refresh(cx: &mut App) {
             let name = single_line(&manifest.name);
             for (id, title) in &lathe.commands {
                 commands.push(ProvidedCommand {
-                    name: format!("{name}: {title}").into(),
+                    name: format!("{name}: {}", single_line(title)).into(),
                     action: Box::new(RunCommand {
                         extension_id: manifest.id.clone(),
                         command_id: id.clone(),
@@ -221,7 +230,7 @@ fn run_command(
                 .log_err();
         }
     });
-    let running = &mut cx.global_mut::<LatheExtensions>().running;
+    let mut running = cx.global::<LatheExtensions>().running.borrow_mut();
     running.retain(|task| !task.is_ready());
     running.push(task);
 }

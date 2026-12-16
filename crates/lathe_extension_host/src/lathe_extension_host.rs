@@ -142,6 +142,7 @@ pub struct State {
     version: ApiVersion,
     extension_id: Arc<str>,
     declared: BTreeSet<Capability>,
+    logged_denials: BTreeSet<Capability>,
     commands: Option<BTreeMap<Arc<str>, Arc<str>>>,
     pub hooks: HookHandle,
     pub in_command: bool,
@@ -159,6 +160,7 @@ impl State {
             version,
             extension_id,
             declared: declared_capabilities(manifest)?,
+            logged_denials: BTreeSet::new(),
             commands: Some(BTreeMap::new()),
             hooks,
             in_command: false,
@@ -182,7 +184,7 @@ impl State {
         Ok(())
     }
 
-    pub fn require(&self, capability: Capability) -> Result<(), String> {
+    pub fn require(&mut self, capability: Capability) -> Result<(), String> {
         if capability == Capability::WorkspaceManage {
             return Err("unsupported".into());
         }
@@ -196,7 +198,7 @@ impl State {
                 hooks.request_permission(&self.extension_id, capability);
             }
         }
-        if !self.in_command {
+        if !self.in_command && self.logged_denials.insert(capability) {
             log::error!(
                 "extension {}: denied {capability:?} outside a command",
                 self.extension_id
@@ -237,7 +239,7 @@ mod tests {
 
         let hooks = HookHandle::default();
         let grants = Arc::new(Grants::default());
-        let state = State::new(ApiVersion::V0_2, "sample".into(), manifest, hooks.clone())?;
+        let mut state = State::new(ApiVersion::V0_2, "sample".into(), manifest, hooks.clone())?;
         assert!(state.require(BufferRead).is_err());
         assert!(hooks.set(grants.clone()).is_ok());
         grants.set("other".into(), [BufferRead].into());
@@ -251,7 +253,7 @@ mod tests {
         assert_eq!(state.require(WorkspaceManage), Err("unsupported".into()));
         assert!(!grants.allows("sample", WorkspaceManage));
 
-        let headless = State::new(
+        let mut headless = State::new(
             ApiVersion::V0_2,
             "sample".into(),
             manifest,

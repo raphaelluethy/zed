@@ -11,8 +11,8 @@ use crate::{
 const UNAVAILABLE: &str = "not available yet";
 const UNSUPPORTED: &str = "unsupported";
 
-fn unavailable<T>(slot: &Slot, capability: Capability) -> Result<T, String> {
-    slot.as_ref()
+fn unavailable<T>(slot: &mut Slot, capability: Capability) -> Result<T, String> {
+    slot.as_mut()
         .ok_or("permission denied")?
         .require(capability)?;
     Err(UNAVAILABLE.into())

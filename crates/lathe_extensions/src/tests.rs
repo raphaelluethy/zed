@@ -25,6 +25,11 @@ fn extension_text_stays_on_one_line() {
         single_line(" \nLathe\u{0}\t  host\u{2028}test\r"),
         "Lathe host test"
     );
+    assert_eq!(single_line("\u{202E}abc"), "abc");
+    assert_eq!(
+        single_line("a\u{2066}b\u{200F}c\u{FEFF} \u{2069} d"),
+        "abc d"
+    );
 }
 
 fn setup(cx: &mut TestAppContext) -> (Arc<AppState>, Entity<ExtensionStore>) {
@@ -342,7 +347,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     cx.run_until_parked();
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
-    cx.update(|_, cx| cx.global_mut::<LatheExtensions>().running.pop())
+    cx.update(|_, cx| cx.global::<LatheExtensions>().running.borrow_mut().pop())
         .context("dispatched RunCommand")?
         .await;
     cx.run_until_parked();
@@ -366,7 +371,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
             command_id: "read".into(),
         });
         cx.run_until_parked();
-        cx.update(|_, cx| cx.global_mut::<LatheExtensions>().running.pop())
+        cx.update(|_, cx| cx.global::<LatheExtensions>().running.borrow_mut().pop())
             .context("retried RunCommand")?
             .await;
         cx.run_until_parked();
@@ -421,6 +426,20 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
         .context("permissions picker")?;
     picker.update_in(cx, |picker, window, cx| {
         assert_eq!(picker.delegate.match_count(), 2);
+        picker.delegate.set_selected_index(1, window, cx);
+    });
+    cx.dispatch_action(RunCommand {
+        extension_id: ID.into(),
+        command_id: "read".into(),
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.global::<LatheExtensions>().running.borrow_mut().pop())
+        .context("command with picker open")?
+        .await;
+    cx.run_until_parked();
+    workspace.update(cx, |workspace, cx| workspace.clear_all_notifications(cx));
+    picker.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.delegate.selected_index(), 1);
         picker.set_query("actbuf", window, cx);
     });
     cx.run_until_parked();
