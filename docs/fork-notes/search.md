@@ -51,38 +51,47 @@ picker. Each hidden picker owns its search. Only All and Types need a row map.
 All shows five rows per source and links to each full list. Types filters the
 first 100 symbol matches, so a more specific query can reveal missing types.
 
-The host waits for the first file search before replaying Enter on the default
-selection. Editing the query, switching tabs, moving the selection or closing
-the modal cancels that intent. File Finder's create suggestion never counts as
-a search result. The helpers in `crates/file_finder/src/detached.rs` and
-`crates/command_palette/src/detached.rs` expose readiness without changing the
-standalone pickers (zero upstream lines for the getters).
+Each source keeps its last results visible while it searches. Enter confirms
+the selected row immediately. Only an empty list with a pending search waits
+for the first result. Editing the query, switching tabs, moving the selection
+or closing the modal cancels that wait. File Finder's create suggestion never
+counts as a result.
 
-Check these upstream files when syncing:
+All uses one row height because `uniform_list` measures a single row and
+symbol locations need a second line. Single-source tabs use the source's
+natural row height.
+
+Check these upstream files when syncing. Counts include tests:
 
 - `Cargo.toml` registers the member and workspace dependency (two lines).
-  `Cargo.lock` records its dependencies. `crates/zed/Cargo.toml` adds the
+  `Cargo.lock` records its dependencies (26 lines). `crates/zed/Cargo.toml` adds the
   dependency and `crates/zed/src/main.rs` calls `init` (one line each).
   `crates/zed/src/zed.rs` lists `search_everywhere` in the action namespace
   test (one line).
 - `crates/command_palette/src/command_palette.rs` keeps the standalone
-  palette's eager usage lookup and synchronous first result. Detached pickers
-  read usage in the matching task and skip the synchronous wait and local
-  query history load (ten added lines, six removed). Both paths still record
-  invocations. Read usage on each query so removing a history entry updates
-  the ranking immediately.
-- `crates/project_symbols/src/project_symbols.rs` adds two opt-in hooks for
-  detached pickers. Skip the empty query that `Picker::uniform_list` sends on
-  construction and clear old results on cancellation (eight lines). Track the
-  latest request until its future drops, including on error (four lines).
-  `src/detached.rs` holds the implementation. Keep the standalone picker's
-  initial empty search. SE4 should revisit `filter`'s synchronous fuzzy match.
+  palette's eager usage lookup and synchronous first result (+10/−6). The
+  `use_command_history` guard moved from `command_usage` to `usage_loader` in
+  `src/detached.rs` so the matching task can read usage in the background.
+  Detached pickers skip recording query history. Both paths still record
+  command invocations and read usage on each query so removing a history
+  entry updates the ranking immediately.
+- `crates/project_symbols/src/project_symbols.rs` keeps the standalone
+  picker's initial empty search and eager filtering (+11/−3). An empty query
+  cancels a detached request without refiltering the last results. Clearing
+  the visible input drops the symbols picker. `src/detached.rs` tracks the
+  latest request through cancellation and clears stale results on failure.
+  SE4 should move both `block_on` calls in `filter` off the foreground thread.
 - `assets/keymaps/default-linux.json` (eight lines),
   `assets/keymaps/default-macos.json` and `assets/keymaps/default-windows.json`
   (nine each) bind double `Shift` in Workspace and tab navigation inside
   Search Everywhere. Preserve the JetBrains command palette override.
 - `docs/src/finding-navigating.md` describes the tabs, symbol limit and
-  JetBrains opt-in binding.
+  JetBrains opt-in binding (21 lines).
+
+Delegate tests live in fork-only files: `crates/file_finder/src/detached/tests.rs`
+(+11/−4), `crates/command_palette/src/tests/detached.rs` (+63) and
+`crates/project_symbols/src/detached/tests.rs` (+73). The upstream delegate
+tests are unchanged.
 
 The detached history change reduced median open-to-first-draw time from
 54.3 ms to 40.7 ms over 20 warm runs in a Linux GPUI test window. The

@@ -191,6 +191,10 @@ async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
         1
     );
     cx.simulate_keystrokes("enter");
+    assert_opened_example(&workspace, cx);
+}
+
+fn assert_opened_example(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
     let editor = workspace.read_with(cx, |workspace, cx| {
         assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
         workspace
@@ -235,10 +239,11 @@ async fn symbol_requests_are_lazy_debounced_and_cancelled(cx: &mut TestAppContex
     assert!(!first.is_canceled());
     cx.simulate_keystrokes("d");
     assert!(first.is_canceled());
+    cx.simulate_keystrokes("backspace");
     cx.executor().advance_clock(SYMBOL_DELAY);
     cx.run_until_parked();
     let (query, second) = requests.try_recv().expect("replacement request");
-    assert_eq!(query, "abcd");
+    assert_eq!(query, "abc");
     assert!(!second.is_canceled());
     cx.simulate_keystrokes("escape");
     assert!(second.is_canceled());
@@ -247,6 +252,131 @@ async fn symbol_requests_are_lazy_debounced_and_cancelled(cx: &mut TestAppContex
         assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none())
     });
     assert!(requests.try_recv().is_err());
+}
+
+#[gpui::test]
+async fn longer_query_keeps_settled_rows_until_replaced(cx: &mut TestAppContext) {
+    let (workspace, server, cx) = setup(cx).await;
+    let mut requests =
+        server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|params, _| async move {
+            if params.query != "e" {
+                return futures::future::pending().await;
+            }
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "Example",
+                lsp::SymbolKind::STRUCT,
+            )])))
+        });
+    cx.dispatch_action(Toggle);
+    cx.simulate_keystrokes("e");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(requests.try_recv().is_ok());
+    let search = picker(&workspace, cx);
+    let rows = search.read_with(cx, |picker, _| picker.delegate.rows.clone());
+    assert!(rows.contains(&Row::File(0)));
+    assert!(rows.contains(&Row::Action(0)));
+    assert!(rows.contains(&Row::Symbol(0)));
+    cx.simulate_keystrokes("x backspace");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(requests.try_recv().is_err());
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_query("ezzzz", window, cx)
+    });
+    search.read_with(cx, |picker, _| assert_eq!(picker.delegate.rows, rows));
+    cx.run_until_parked();
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    search.update_in(cx, |picker, window, cx| {
+        let selected = picker.delegate.selected_index();
+        assert_eq!(picker.delegate.row(selected), Some(Row::Symbol(0)));
+        assert!(
+            picker
+                .delegate
+                .render_match(selected, true, window, cx)
+                .is_some()
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    assert_opened_example(&workspace, cx);
+}
+
+#[gpui::test]
+async fn types_rechecks_replacements_with_the_same_symbol_count(cx: &mut TestAppContext) {
+    let (workspace, server, cx) = setup(cx).await;
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|params, _| async move {
+        let result = match params.query.as_str() {
+            "e" => symbol("Example", lsp::SymbolKind::STRUCT),
+            "ex" => symbol("execute", lsp::SymbolKind::FUNCTION),
+            query => panic!("unexpected symbol query: {query}"),
+        };
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![result])))
+    });
+    cx.dispatch_action(Toggle);
+    let search = picker(&workspace, cx);
+    for (keys, count) in [
+        ("tab e", 1),
+        ("x", 0),
+        ("tab tab", 1),
+        ("backspace backspace", 0),
+    ] {
+        cx.simulate_keystrokes(keys);
+        cx.executor().advance_clock(SYMBOL_DELAY);
+        cx.run_until_parked();
+        assert_eq!(
+            search.read_with(cx, |picker, _| picker.delegate.match_count()),
+            count,
+            "after {keys}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn secondary_confirm_splits_and_toggle_closes(cx: &mut TestAppContext) {
+    let (workspace, _server, cx) = setup(cx).await;
+    cx.dispatch_action(Toggle);
+    let search = picker(&workspace, cx).downgrade();
+    cx.dispatch_action(Toggle);
+    assert!(search.upgrade().is_none());
+    cx.dispatch_action(Toggle);
+    picker(&workspace, cx).update_in(cx, |picker, window, cx| {
+        picker.set_query("example4.txt", window, cx)
+    });
+    cx.run_until_parked();
+    // Until the replacement arrives, the selected row still points to example4.
+    picker(&workspace, cx).update_in(cx, |picker, window, cx| {
+        picker.set_query("example5.txt", window, cx)
+    });
+    cx.dispatch_action(menu::SecondaryConfirm);
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_modal::<SearchEverywhere>(cx).is_none());
+        assert_eq!(workspace.panes().len(), 2);
+        let editor = workspace
+            .active_item_as::<Editor>(cx)
+            .expect("split editor");
+        assert_eq!(editor.read(cx).text(cx), "four");
+    });
+}
+
+#[gpui::test]
+async fn empty_list_confirms_the_first_symbol_after_debounce(cx: &mut TestAppContext) {
+    let (workspace, server, cx) = setup(cx).await;
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+            "Example",
+            lsp::SymbolKind::STRUCT,
+        )])))
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_keystrokes("tab e enter");
+    picker(&workspace, cx).read_with(cx, |picker, _| {
+        assert_eq!(picker.delegate.tab, Tab::Types);
+        assert_eq!(picker.delegate.match_count(), 0);
+    });
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert_opened_example(&workspace, cx);
 }
 
 #[gpui::test]
@@ -293,8 +423,13 @@ async fn replacing_the_query_cancels_early_confirm(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn actions_belong_to_the_original_editor(cx: &mut TestAppContext) {
-    let (workspace, _server, cx) = setup(cx).await;
+async fn confirm_original_editor_action_while_symbols_are_pending(cx: &mut TestAppContext) {
+    let (workspace, server, cx) = setup(cx).await;
+    let (sender, mut requests) = mpsc::unbounded();
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        sender.unbounded_send(()).expect("record request");
+        futures::future::pending()
+    });
     let editor = workspace.read_with(cx, |workspace, cx| {
         workspace.active_item_as::<Editor>(cx).expect("editor")
     });
@@ -315,9 +450,19 @@ async fn actions_belong_to_the_original_editor(cx: &mut TestAppContext) {
     cx.update(|window, cx| {
         assert!(!window.is_action_available(&command_palette::RemoveSelected, cx))
     });
-    cx.simulate_keystrokes("shift-tab");
-    picker(&workspace, cx).update_in(cx, |picker, window, cx| {
+    let search = picker(&workspace, cx);
+    search.update_in(cx, |picker, window, cx| {
         picker.set_query("command palette: remove selected", window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(requests.try_recv().is_ok());
+    search.read_with(cx, |picker, _| {
+        assert_eq!(
+            picker.delegate.row(picker.delegate.selected_index()),
+            Some(Row::Action(0))
+        );
     });
     cx.dispatch_action(menu::Confirm);
     assert_eq!(invoked.get(), 1);

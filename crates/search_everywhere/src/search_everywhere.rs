@@ -74,26 +74,18 @@ impl SearchEverywhere {
                     workspace: handle,
                     _subscriptions: [
                         cx.observe_in(&files, window, |picker, files, window, cx| {
-                            if picker.delegate.tab.includes(Tab::Files) {
-                                let count = file_matches(&files.read(cx).delegate);
-                                if picker.delegate.file_count != count {
-                                    picker.delegate.file_count = count;
-                                    SearchDelegate::results_changed(picker, window, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }
+                            let results = file_matches(&files.read(cx).delegate);
+                            SearchDelegate::source_updated(picker, Tab::Files, results, window, cx);
                         }),
                         cx.observe_in(&actions, window, |picker, actions, window, cx| {
-                            if picker.delegate.tab.includes(Tab::Actions) {
-                                let count = action_matches(&actions.read(cx).delegate);
-                                if picker.delegate.action_count != count {
-                                    picker.delegate.action_count = count;
-                                    SearchDelegate::results_changed(picker, window, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }
+                            let results = action_matches(&actions.read(cx).delegate);
+                            SearchDelegate::source_updated(
+                                picker,
+                                Tab::Actions,
+                                results,
+                                window,
+                                cx,
+                            );
                         }),
                         cx.subscribe_in(&project, window, |picker, _, event, window, cx| {
                             FileFinderDelegate::handle_project_event(
@@ -111,9 +103,9 @@ impl SearchEverywhere {
                     symbol_delay: None,
                     tab: Tab::All,
                     query: String::new(),
-                    file_count: None,
-                    action_count: None,
-                    symbol_count: Some(0),
+                    file_results: Results::default(),
+                    action_results: Results::default(),
+                    symbol_results: Results::default(),
                     rows: Vec::new(),
                     count: 0,
                     selected: 0,
@@ -210,6 +202,12 @@ enum Row {
     More(Tab, SharedString),
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct Results {
+    count: usize,
+    pending: bool,
+}
+
 struct SearchDelegate {
     modal: WeakEntity<SearchEverywhere>,
     workspace: WeakEntity<Workspace>,
@@ -221,9 +219,9 @@ struct SearchDelegate {
     _subscriptions: [Subscription; 3],
     tab: Tab,
     query: String,
-    file_count: Option<usize>,
-    action_count: Option<usize>,
-    symbol_count: Option<usize>,
+    file_results: Results,
+    action_results: Results,
+    symbol_results: Results,
     // Only All and Types need an index mapping. Single-source tabs can be arbitrarily long.
     rows: Vec<Row>,
     count: usize,
@@ -233,6 +231,10 @@ struct SearchDelegate {
 }
 
 impl SearchDelegate {
+    fn is_searching(&self) -> bool {
+        self.file_results.pending || self.action_results.pending || self.symbol_results.pending
+    }
+
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         if self.tab != tab {
             self.tab = tab;
@@ -247,29 +249,27 @@ impl SearchDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let needed = self.tab.includes(Tab::Symbols) && !self.query.trim().is_empty();
-        if !query_changed
-            && needed
-            && (self.symbol_delay.is_some()
-                || self
-                    .symbols
-                    .as_ref()
-                    .is_some_and(|(picker, _)| picker.read(cx).query(cx) == self.query))
-        {
+        if !self.tab.includes(Tab::Symbols) || self.query.trim().is_empty() {
+            self.symbol_delay = None;
+            self.symbols = None;
+            self.symbol_results = Results::default();
             return;
         }
-        self.symbol_count = (!needed).then_some(0);
-        if self.symbol_delay.take().is_none()
-            && let Some((symbols, _)) = &self.symbols
-            && !symbols.read(cx).query(cx).is_empty()
-        {
-            // Replacing the hidden picker's query drops the old request immediately,
-            // rather than letting it run through the next debounce interval.
-            symbols.update(cx, |picker, cx| picker.set_query("", window, cx));
-        }
-        if !needed {
+        if !query_changed && (self.symbol_delay.is_some() || self.symbols.is_some()) {
             return;
         }
+        self.symbol_delay = None;
+        if let Some((symbols, _)) = &self.symbols {
+            if symbols.read(cx).delegate.is_updating_matches() {
+                // Cancel the old request before starting the next debounce interval.
+                symbols.update(cx, |picker, cx| picker.set_query("", window, cx));
+            } else if symbols.read(cx).query(cx) == self.query {
+                // Backspacing during debounce can restore the last settled query.
+                self.symbol_results.pending = false;
+                return;
+            }
+        }
+        self.symbol_results.pending = true;
         self.symbol_delay = Some(cx.spawn_in(window, async move |picker, cx| {
             cx.background_executor().timer(SYMBOL_DELAY).await;
             picker
@@ -287,15 +287,21 @@ impl SearchDelegate {
                         });
                         let subscription =
                             cx.observe_in(&symbols, window, |picker, symbols, window, cx| {
-                                if picker.delegate.tab.includes(Tab::Symbols)
-                                    && picker.delegate.symbol_delay.is_none()
-                                    && !symbols.read(cx).delegate.is_updating_matches()
+                                let symbols = &symbols.read(cx).delegate;
+                                if picker.delegate.symbol_delay.is_none()
+                                    && !symbols.is_updating_matches()
                                 {
-                                    let count = Some(symbols.read(cx).delegate.match_count());
-                                    if picker.delegate.symbol_count != count {
-                                        picker.delegate.symbol_count = count;
-                                        SearchDelegate::results_changed(picker, window, cx);
-                                    }
+                                    let results = Results {
+                                        count: symbols.match_count(),
+                                        pending: false,
+                                    };
+                                    SearchDelegate::source_updated(
+                                        picker,
+                                        Tab::Symbols,
+                                        results,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             });
                         (symbols, subscription)
@@ -332,12 +338,18 @@ impl SearchDelegate {
         }
     }
 
+    fn counts(&self) -> [usize; 3] {
+        [
+            self.file_results.count,
+            self.symbol_results.count,
+            self.action_results.count,
+        ]
+    }
+
     fn rebuild(&mut self, cx: &App) -> usize {
         let previous = self.row(self.selected).filter(|_| self.selection_moved);
         self.rows.clear();
-        let files = self.file_count.unwrap_or_default();
-        let actions = self.action_count.unwrap_or_default();
-        let symbol_count = self.symbol_count.unwrap_or_default();
+        let [files, symbol_count, actions] = self.counts();
         self.count = match self.tab {
             Tab::All => {
                 self.add_group(Tab::Files, files, Row::File);
@@ -368,8 +380,8 @@ impl SearchDelegate {
             Tab::Symbols => symbol_count,
             Tab::Actions => actions,
         };
-        // A late group can move an explicitly selected row. With no navigation,
-        // Enter should still land on the first result, regardless of arrival order.
+        // Enter confirms the selected row, even while another source is pending.
+        // Only an empty list waits for the first result.
         let retained = previous.and_then(|row| match self.tab {
             Tab::All | Tab::Types => self.rows.iter().position(|candidate| *candidate == row),
             _ => (self.selected < self.count).then_some(self.selected),
@@ -378,18 +390,37 @@ impl SearchDelegate {
         retained.unwrap_or(usize::from(self.tab == Tab::All && self.count > 0))
     }
 
-    fn results_changed(
+    fn source_updated(
         picker: &mut Picker<Self>,
+        source: Tab,
+        results: Results,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        let selected = picker.delegate.rebuild(cx);
-        if picker.delegate.selection_moved {
-            picker.set_selected_index(selected, None, true, window, cx);
-        } else {
-            picker.delegate.selected = selected;
+        if !picker.delegate.tab.includes(source) {
+            return;
+        }
+        let previous = match source {
+            Tab::Files => &mut picker.delegate.file_results,
+            Tab::Actions => &mut picker.delegate.action_results,
+            Tab::Symbols => &mut picker.delegate.symbol_results,
+            Tab::All | Tab::Types => return,
+        };
+        if *previous == results {
+            return;
         }
         cx.notify();
+        // Types can change even when the total number of symbols stays the same.
+        let rebuild = previous.count != results.count || picker.delegate.tab == Tab::Types;
+        *previous = results;
+        if rebuild {
+            let selected = picker.delegate.rebuild(cx);
+            if picker.delegate.selection_moved {
+                picker.set_selected_index(selected, None, true, window, cx);
+            } else {
+                picker.delegate.selected = selected;
+            }
+        }
         if let Some(secondary) = picker.delegate.pending_confirm.take() {
             picker.delegate.confirm(secondary, window, cx);
         }
@@ -411,10 +442,7 @@ impl PickerDelegate for SearchDelegate {
         Some(
             if matches!(self.tab, Tab::Types | Tab::Symbols) && self.query.trim().is_empty() {
                 "Type to search project symbols"
-            } else if self.file_count.is_none()
-                || self.action_count.is_none()
-                || self.symbol_count.is_none()
-            {
+            } else if self.is_searching() {
                 "Searching…"
             } else {
                 "No matches"
@@ -448,21 +476,26 @@ impl PickerDelegate for SearchDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let changed = self.query != query;
+        let counts = self.counts();
         self.query = query;
         self.selection_moved = false;
         self.pending_confirm = None;
-        self.file_count = if self.tab.includes(Tab::Files) {
+        self.file_results = if self.tab.includes(Tab::Files) {
             query_source(&self.files, &self.query, file_matches, window, cx)
         } else {
-            Some(0)
+            Results::default()
         };
-        self.action_count = if self.tab.includes(Tab::Actions) {
+        self.action_results = if self.tab.includes(Tab::Actions) {
             query_source(&self.actions, &self.query, action_matches, window, cx)
         } else {
-            Some(0)
+            Results::default()
         };
         self.update_symbols(changed, window, cx);
-        self.selected = self.rebuild(cx);
+        self.selected = if changed && self.counts() == counts {
+            usize::from(self.tab == Tab::All && self.count > 0)
+        } else {
+            self.rebuild(cx)
+        };
         Task::ready(())
     }
 
@@ -478,12 +511,8 @@ impl PickerDelegate for SearchDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if !self.selection_moved && self.file_count.is_none() {
-            self.pending_confirm = Some(secondary);
-            return;
-        }
         let Some(row) = self.row(self.selected) else {
-            if self.action_count.is_none() || self.symbol_count.is_none() {
+            if self.is_searching() {
                 self.pending_confirm = Some(secondary);
             }
             return;
@@ -563,33 +592,44 @@ impl PickerDelegate for SearchDelegate {
             Row::Symbol(index) => render(&self.symbols.as_ref()?.0, index, selected, window, cx)?,
             Row::Action(index) => render(&self.actions, index, selected, window, cx)?,
         };
-        // Symbols include a second line for their location. Uniform lists measure one row.
-        Some(h_flex().h(rems(3.25)).overflow_hidden().child(item))
+        // All measures a single row for the entire list, including two-line symbols.
+        Some(
+            h_flex()
+                .when(self.tab == Tab::All, |row| row.h(rems(3.25)))
+                .overflow_hidden()
+                .child(item),
+        )
     }
 }
 
-fn file_matches(files: &FileFinderDelegate) -> Option<usize> {
-    (!files.is_updating_matches()).then(|| files.existing_match_count())
+fn file_matches(files: &FileFinderDelegate) -> Results {
+    Results {
+        count: files.existing_match_count(),
+        pending: files.is_updating_matches(),
+    }
 }
 
-fn action_matches(actions: &CommandPaletteDelegate) -> Option<usize> {
-    (!actions.is_updating_matches()).then(|| actions.match_count())
+fn action_matches(actions: &CommandPaletteDelegate) -> Results {
+    Results {
+        count: actions.match_count(),
+        pending: actions.is_updating_matches(),
+    }
 }
 
 fn query_source<D: PickerDelegate>(
     source: &Entity<Picker<D>>,
     query: &str,
-    count: fn(&D) -> Option<usize>,
+    matches: fn(&D) -> Results,
     window: &mut Window,
     cx: &mut App,
-) -> Option<usize> {
+) -> Results {
     source.update(cx, |picker, cx| {
+        let mut results = matches(&picker.delegate);
         if picker.query(cx) != query {
             picker.set_query(query, window, cx);
-            None
-        } else {
-            count(&picker.delegate)
+            results.pending = true;
         }
+        results
     })
 }
 
