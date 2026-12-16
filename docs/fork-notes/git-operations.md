@@ -127,19 +127,29 @@ tracked paths and moves new files to the system trash. Unstaged rows use the
 index, including newly added files with unstaged edits. A failed backup stops
 the discard. Remote projects reject the job rather than discard without undo.
 
-For tracked changes, `git stash create` needs a trusted project and an existing
-HEAD. It saves the index without changing `refs/stash`. The backup commit
-points to that stash as its parent. Its own tree holds the selected working
-files, including untracked files, without applying Git filters. Untracked-only
-backups work before the first commit. Undo compares the affected paths with
-their post-discard state before restoring raw bytes and staging. It refuses
-later edits, path obstructions and branch changes, and leaves other paths alone.
+During a merge or rebase you can discard unrelated files. The panel rejects
+conflicted selections before confirmation. Checkout requires trust because
+Git can run smudge filters. Only a checkout from HEAD needs a first commit.
+GO3 keeps a stopped operation above the discard so Continue and Abort can
+still find it. Undo skips a pending stop only to restore a discard.
 
-The undo entry pins `refs/zed/discard/<uuid>`. Undo, eviction or repository
-release schedules deletion using the expected commit ID. A crash or failed
-discard can leave a ref behind. On partial failure the error names the ref.
-Use `git ls-tree -r <ref>` to inspect the saved files and `git show <ref>:<path>`
-to recover one. For a tracked discard the original index is at `<ref>^^2`.
+`git stash create` processes unrelated tracked files, and `git write-tree`
+on the real index fails when any file has conflicts. Instead, two writes to
+a temporary index save just the selected stage-zero entries and raw working
+files, including untracked files. Neither write changes `refs/stash`.
+Undo checks the selected files and staging against their post-discard state
+and checks the branch when the discard depended on HEAD. If a check fails,
+retry after resolving the mismatch or choose **Drop Undo Entry** to reach
+older entries. A partial undo removes the entry automatically.
+
+Both dropping an entry and a partial failure leave a recovery ref named in
+the error. Inspect it with `git ls-tree -r <ref>`. Use `git show <ref>:<path>`
+for working bytes and `git show <ref>^:<path>` for staged bytes.
+Recover promptly: on the first discard of a session, Zed removes backups
+older than seven days under `refs/zed/discard/<worktree-hash>/` if it can
+lock the worktree exclusively. Each active session holds a shared lock.
+Normal undo and eviction release refs by expected commit ID. Closing a
+repository or quitting batches deletions with `git update-ref --stdin`.
 
 Upstream files to check during a sync:
 

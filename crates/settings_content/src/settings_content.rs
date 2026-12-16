@@ -969,7 +969,8 @@ pub struct GitPanelSettingsContent {
     pub collapse_untracked_diff: Option<bool>,
 
     /// Back up files before discarding changes in the Git Panel so Git Undo
-    /// can restore them. Local repositories only.
+    /// can restore them. Local repositories only. During a merge or rebase,
+    /// you can discard files without conflicts. Resolve conflicts in selected files first.
     ///
     /// Default: false
     pub stash_before_discard: Option<bool>,
