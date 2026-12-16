@@ -15,15 +15,30 @@ impl CommitContextMenuData {
         if source != CommitContextMenuSource::GitGraph {
             return menu;
         }
-        let pair = self.comparison_pair;
-        let local = repository
-            .and_then(WeakEntity::upgrade)
-            .and_then(|repository| repository.read(cx).git_store())
-            .is_some_and(|store| store.read(cx).is_local());
-        let entry = compare_entry(local, pair, cx);
-        let Some((pair, repository)) = pair.zip(repository.cloned()) else {
-            return menu.item(entry);
+        let entry = ContextMenuEntry::new("Compare Commits");
+        let local_repository = repository.filter(|repository| {
+            repository
+                .upgrade()
+                .and_then(|repository| repository.read(cx).git_store())
+                .is_some_and(|store| store.read(cx).is_local())
+        });
+        let Some((repository, pair)) = local_repository.zip(self.comparison_pair) else {
+            let hint = if local_repository.is_none() {
+                "Comparing commits is only available in local repositories."
+            } else if cx.platform_info().is_mac() {
+                "Cmd-click two commits to compare them."
+            } else {
+                "Ctrl-click two commits to compare them."
+            };
+            return menu.item(
+                entry
+                    .disabled(true)
+                    .documentation_aside(DocumentationSide::Left, move |_| {
+                        Label::new(hint).into_any_element()
+                    }),
+            );
         };
+        let repository = repository.clone();
         let workspace = workspace.clone();
         menu.item(entry.handler(move |window, cx| {
             if let Some((repository, workspace)) = repository.upgrade().zip(workspace.upgrade()) {
@@ -31,24 +46,6 @@ impl CommitContextMenuData {
             }
         }))
     }
-}
-
-fn compare_entry(local: bool, pair: Option<[Oid; 2]>, cx: &App) -> ContextMenuEntry {
-    let entry = ContextMenuEntry::new("Compare Commits");
-    let hint = if !local {
-        "Comparing commits is only available in local repositories."
-    } else if pair.is_some() {
-        return entry;
-    } else if cx.platform_info().is_mac() {
-        "Cmd-click two commits to compare them."
-    } else {
-        "Ctrl-click two commits to compare them."
-    };
-    entry
-        .disabled(true)
-        .documentation_aside(DocumentationSide::Left, move |_| {
-            Label::new(hint).into_any_element()
-        })
 }
 
 pub(super) struct Comparison {
@@ -104,10 +101,6 @@ impl Comparison {
 }
 
 impl CommitView {
-    pub(super) fn shows_single_commit(&self, sha: &str) -> bool {
-        self.comparison.is_none() && self.commit.sha.as_ref() == sha
-    }
-
     fn open_range(
         pair: [Oid; 2],
         repository: Entity<Repository>,
@@ -145,16 +138,26 @@ impl CommitView {
     ) -> Option<Entity<Self>> {
         let comparison = self.comparison.as_ref()?;
         let workspace = self.workspace.upgrade()?;
+        let style = self.editor.read(cx).diff_view_style();
         // Swap clears the current multibuffer, so the split needs its own copy.
         Some(cx.new(|cx| {
-            Self::new_range(
+            let view = Self::new_range(
                 comparison.pair,
                 self.repository.clone(),
                 self.project.clone(),
                 workspace,
                 window,
                 cx,
-            )
+            );
+            // SplittableEditor applies the global style in a deferred callback.
+            cx.defer_in(window, move |view, window, cx| {
+                if view.editor.read(cx).diff_view_style() != style {
+                    view.editor.update(cx, |editor, cx| {
+                        editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+                    });
+                }
+            });
+            view
         }))
     }
 
@@ -215,9 +218,8 @@ impl CommitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit.sha = pair[1].to_string().into();
         self.comparison = Some(Box::new(Comparison::new(pair)));
-        let head = self.commit.sha.clone();
+        let head = pair[1].to_string();
         let repository = self.repository.clone();
         let project = self.project.clone();
         let languages = project.read(cx).languages().clone();
@@ -290,20 +292,94 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
-    fn remote_comparison_is_not_selectable(cx: &mut TestAppContext) {
-        let cx = cx.add_empty_window();
+    async fn comparison_toolbar_hides_single_commit_actions(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (view, cx) = open_test_commit_view(None, cx).await;
+        view.update(cx, |view, _| {
+            view.remote = Some(GitRemote {
+                host: Arc::new(git_hosting_providers::Github::public_instance()),
+                owner: "owner".into(),
+                repo: "repo".into(),
+            });
+        });
+        let (toolbar, cx) = cx.add_window_view(|_, _| CommitViewToolbar {
+            commit_view: Some(view.downgrade()),
+        });
+        assert!(cx.debug_bounds("ICON-GitGraph").is_some());
+        assert!(cx.debug_bounds("ICON-Github").is_some());
+
         let pair = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("commit ID"));
-        for local in [false, true] {
-            let menu = cx.update(|window, cx| {
-                ContextMenu::build(window, cx, |menu, _, cx| {
-                    menu.item(compare_entry(local, Some(pair), cx))
-                })
-            });
-            menu.update_in(cx, |menu, window, cx| {
-                menu.select_first(&menu::SelectFirst, window, cx);
-                assert_eq!(menu.selected_index(), local.then_some(0));
-            });
-        }
+        view.update(cx, |view, _| {
+            view.comparison = Some(Box::new(Comparison::new(pair)))
+        });
+        toolbar.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ICON-MagnifyingGlass").is_some());
+        assert!(cx.debug_bounds("ICON-GitGraph").is_none());
+        assert!(cx.debug_bounds("ICON-Github").is_none());
+    }
+
+    #[gpui::test]
+    async fn remote_comparison_is_not_selectable(cx: &mut TestAppContext) {
+        use project::git_store::GitStore;
+
+        init_test(cx);
+        let (view, cx) = open_test_commit_view(None, cx).await;
+        let (client, worktrees, buffers, workspace) = view.read_with(cx, |view, cx| {
+            let project = view.project.read(cx);
+            (
+                project.client(),
+                project.worktree_store(),
+                project.buffer_store().clone(),
+                view.workspace.clone(),
+            )
+        });
+        let server = client::test::FakeServer::for_client(1, &client, cx).await;
+        let upstream = client::AnyProtoClient::from(client.clone());
+        GitStore::init(&upstream);
+        let store = cx.new(|cx| GitStore::remote(&worktrees, buffers, upstream, 1, cx));
+        let _subscription = client
+            .subscribe_to_entity(1)
+            .expect("remote store")
+            .set_entity(&store, &cx.to_async());
+        server.send(client::proto::UpdateRepository {
+            project_id: 1,
+            id: 2,
+            abs_path: "/remote".into(),
+            is_last_update: true,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let repository = store.read_with(cx, |store, _| {
+            store.active_repository().expect("remote repository")
+        });
+        let pair = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("commit ID"));
+        let commit = CommitContextMenuData {
+            sha: pair[1],
+            comparison_pair: Some(pair),
+            tag_names: Vec::new(),
+        };
+        let menu = cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, cx| {
+                commit
+                    .add_compare_entry(
+                        menu,
+                        CommitContextMenuSource::GitGraph,
+                        Some(&repository.downgrade()),
+                        &workspace,
+                        cx,
+                    )
+                    .entry("Copy SHA", None, |_, _| {})
+            })
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            assert_eq!(
+                menu.selected_index(),
+                Some(1),
+                "skip disabled Compare Commits"
+            );
+        });
     }
 
     #[gpui::test]

@@ -276,15 +276,14 @@ impl CommitView {
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
-                                commit_view.is_some_and(|view| {
-                                    view.read(cx).shows_single_commit(&commit_sha)
-                                })
+                                commit_view
+                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).shows_single_commit(&commit_sha))
+                                    .find(|view| view.read(cx).commit.sha == commit_sha)
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -1585,13 +1584,15 @@ impl Render for CommitViewToolbar {
         };
 
         let commit_view_ref = commit_view.read(cx);
-        let is_stash = commit_view_ref.stash.is_some();
+        let is_single_commit =
+            commit_view_ref.stash.is_none() && commit_view_ref.comparison.is_none();
 
         let (additions, deletions) = commit_view_ref.calculate_changed_lines(cx);
 
         let commit_sha = commit_view_ref.commit.sha.clone();
 
-        let remote_info = commit_view_ref.remote.as_ref().map(|remote| {
+        let remote = commit_view_ref.remote.as_ref().filter(|_| is_single_commit);
+        let remote_info = remote.map(|remote| {
             let provider = remote.host.name();
             let parsed_remote = ParsedGitRemote {
                 owner: remote.owner.as_ref().into(),
@@ -1638,7 +1639,7 @@ impl Render for CommitViewToolbar {
                         );
                     }),
             )
-            .when(!is_stash, |this| {
+            .when(is_single_commit, |this| {
                 this.child(
                     IconButton::new("show-in-git-graph", IconName::GitGraph)
                         .icon_size(IconSize::Small)

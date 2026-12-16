@@ -78,6 +78,43 @@ async fn marks_follow_commits_when_head_moves(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn comparison_follows_graph_order_and_marks_belong_to_one_repo(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [first, second] = [1, 2].map(test_oid);
+    let (project, graph, cx) = open_git_graph_with_history(&fs, &[second, first], cx).await;
+    fs.insert_tree(
+        Path::new("/project/nested"),
+        json!({".git": {}, "file": ""}),
+    )
+    .await;
+    reload_git_graph(&project, &graph, cx).await;
+    graph.update(cx, |graph, cx| {
+        graph.marked_commits.extend([first, second]);
+        assert_eq!(graph.comparison_pair(cx), Some([first, second]));
+        // FakeGitRepository returns the same rows for both log orders.
+        graph.log_order = LogOrder::ReverseChronological;
+        graph.invalidate_state(cx);
+        graph.fetch_initial_graph_data(cx);
+    });
+    cx.run_until_parked();
+    graph.update(cx, |graph, cx| {
+        assert_eq!(graph.comparison_pair(cx), Some([second, first]));
+        let other = graph
+            .git_store
+            .read(cx)
+            .repositories()
+            .keys()
+            .copied()
+            .find(|id| *id != graph.repo_id)
+            .expect("nested repository");
+        graph.set_repo_id(other, cx);
+        assert_eq!(graph.repo_id, other);
+        assert!(graph.selected_commits().is_empty());
+    });
+}
+
+#[gpui::test]
 async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
     use askpass::AskPassDelegate;
     use git::repository::CommitOptions;
@@ -168,7 +205,7 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
                 pane.active_item().expect("active tab").item_id(),
                 view.entity_id()
             );
-            assert_eq!(view.read(cx).commit_sha().as_ref(), head.to_string());
+            assert!(view.read(cx).commit_sha().is_empty());
             assert_eq!(
                 view.read(cx).tab_content_text(0, cx).as_ref(),
                 format!("{} → {}", base.display_short(), head.display_short())
@@ -200,6 +237,14 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
     cx.simulate_click(swap.center(), Modifiers::default());
     check(head, base, "before\n", cx);
 
+    let source_style = cx.update(|window, cx| {
+        item.act_as::<editor::SplittableEditor>(cx)
+            .expect("diff editor")
+            .update(cx, |editor, cx| {
+                editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+                editor.diff_view_style()
+            })
+    });
     let split = workspace
         .update_in(cx, |workspace, window, cx| {
             workspace.split_and_clone(pane.clone(), workspace::SplitDirection::Right, window, cx)
@@ -215,6 +260,13 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
     cx.simulate_click(swap.center(), Modifiers::default());
     split.read_with(cx, |split, cx| {
         let copy = split.active_item().expect("split tab");
+        assert_eq!(
+            copy.act_as::<editor::SplittableEditor>(cx)
+                .expect("split diff editor")
+                .read(cx)
+                .diff_view_style(),
+            source_style
+        );
         let copy_editor = copy.act_as::<Editor>(cx).expect("split editor");
         let buffers = copy_editor.read(cx).buffer().read(cx).all_buffers();
         assert_eq!(buffers.len(), 1);
@@ -226,9 +278,9 @@ async fn compare_two_marks_and_swap_in_place(cx: &mut TestAppContext) {
             copy.downcast::<CommitView>()
                 .expect("split comparison")
                 .read(cx)
-                .commit_sha()
+                .tab_content_text(0, cx)
                 .as_ref(),
-            head.to_string()
+            format!("{} → {}", base.display_short(), head.display_short())
         );
     });
     pane.update_in(cx, |pane, window, cx| {
