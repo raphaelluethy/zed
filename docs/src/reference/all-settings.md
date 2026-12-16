@@ -7357,6 +7357,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "sort_by": "path",
     "group_by": "status",
     "collapse_untracked_diff": false,
+    "stash_before_discard": false,
     "tree_view": false,
     "scrollbar": {
       "show": null
@@ -7383,6 +7384,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 - `sort_by`: How to sort entries in the git panel. Can be `path` or `name`
 - `group_by`: How to group entries in the git panel. Can be `none` or `status`
 - `collapse_untracked_diff`: Whether to collapse untracked files in the diff panel
+- `stash_before_discard`: Enable **Panels > Git Panel > Stash Before Discard** to back up files you discard or trash in the Git Panel. Choose **Undo** in the notification or run {#action git::Undo} while the repository is open. Backups stay out of the stash list. Undo refuses to overwrite later edits. This setting requires a local repository. To back up tracked changes, trust the project and make at least one commit first.
 - `tree_view`: Whether to show entries in tree or flat view in the panel
 - `scrollbar`: When to show the scrollbar in the git panel
 - `starts_open`: Whether the git panel should open on startup

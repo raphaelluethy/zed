@@ -3,9 +3,9 @@
 ## GO3: Undo a recorded operation
 
 GO5 and the GM2 through GM4 menus use `git_ui::undo::run_recorded`.
-Upstream commands do not create entries. The helper shows one Undo toast, even
-when another view later continues a stopped operation. `git: undo` uses the
-active repository.
+GO4 uses the same helper for opt-in discard backups. Upstream commands do
+not create entries by default. The helper shows one Undo toast, even when
+another view later continues a stopped operation. `git: undo` uses the active repository.
 A toast targets its original repository and refuses to undo a newer operation.
 
 `Repository::run_recorded` reads HEAD before and after the command in one
@@ -117,3 +117,43 @@ The other hooks are in fork files: GB2a shares its merge result handling and
 GO3 stores a single entry for the whole job. The upstream switch helpers allow
 Git to overwrite ignored files, so Git Flow uses `--no-overwrite-ignore` without
 changing those helpers. GO5 fixes no upstream bug and adds no RPC.
+
+## GO4: Back up discarded files
+
+**Panels > Git Panel > Stash Before Discard** is off by default. When enabled,
+each confirmed discard runs as one local `RecordedOperation::Discard` job.
+The job checks for unsaved buffers, backs up the selection, then checks out
+tracked paths and moves new files to the system trash. Unstaged rows use the
+index, including newly added files with unstaged edits. A failed backup stops
+the discard. Remote projects reject the job rather than discard without undo.
+
+For tracked changes, `git stash create` needs a trusted project and an existing
+HEAD. It saves the index without changing `refs/stash`. The backup commit
+points to that stash as its parent. Its own tree holds the selected working
+files, including untracked files, without applying Git filters. Untracked-only
+backups work before the first commit. Undo compares the affected paths with
+their post-discard state before restoring raw bytes and staging. It refuses
+later edits, path obstructions and branch changes, and leaves other paths alone.
+
+The undo entry pins `refs/zed/discard/<uuid>`. Undo, eviction or repository
+release schedules deletion using the expected commit ID. A crash or failed
+discard can leave a ref behind. On partial failure the error names the ref.
+Use `git ls-tree -r <ref>` to inspect the saved files and `git show <ref>:<path>`
+to recover one. For a tracked discard the original index is at `<ref>^^2`.
+
+Upstream files to check during a sync:
+
+- `crates/git/src/repository.rs` loads the discard backend and exports its
+  selection and backup types. `crates/git/Cargo.toml` makes `tempfile` available
+  outside tests to prepare restores without overwriting newly created files.
+- `crates/git_ui/src/git_panel.rs` passes the confirmed selection to the
+  adapter before staging, checkout or trash. Bulk tracked restore and bulk
+  untracked trash bypass the selection handler and need their own hooks.
+- `assets/settings/default.json`, `crates/settings_content/src/settings_content.rs`
+  and `crates/git_ui/src/git_panel_settings.rs` define and read the default.
+  `crates/settings_ui/src/page_data.rs` registers the toggle and
+  `docs/src/reference/all-settings.md` describes it.
+
+GO4 changes no upstream behavior with the setting off. Unlike Lathe's stash
+push, the backup keeps staged edits intact during an unstaged discard, covers
+trash operations, and never relies on a stash message or position for undo.
