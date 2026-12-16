@@ -603,10 +603,12 @@ impl GitBinary {
                 OperationOutcome::Completed
             });
         }
-        // Retrying the same empty pick needs Git's guidance, not another stop.
-        let same_pick = previous_pick.is_some() && previous_pick == self.cherry_pick_head()?;
         // A failed commit hook can leave the same markers as a conflict.
-        if output.status.code() == Some(1) && active.is_some() && !same_pick {
+        if output.status.code() == Some(1)
+            && active.is_some()
+            // Retrying the same empty pick needs Git's guidance, not another stop.
+            && (previous_pick.is_none() || previous_pick != self.cherry_pick_head()?)
+        {
             if self.cached_diff_has_changes(&["--diff-filter=U"]).await? {
                 return Ok(OperationOutcome::Stopped);
             }
