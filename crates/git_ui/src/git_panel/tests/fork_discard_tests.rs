@@ -67,6 +67,46 @@ async fn bulk_trash_requires_confirmation_and_offers_undo(cx: &mut TestAppContex
         std::fs::read(root.join("second")).expect("restored second"),
         b"two"
     );
+    let repository = project.read_with(&*cx, |project, cx| {
+        project.active_repository(cx).expect("repository")
+    });
+    repository
+        .update(cx, |repository, cx| {
+            repository.run_recorded(
+                project::git_store::fork_undo::RecordedOperation::Discard(
+                    git::repository::DiscardPaths {
+                        untracked: vec![repo_path("first")],
+                        ..Default::default()
+                    },
+                ),
+                cx,
+            )
+        })
+        .await
+        .expect("discard job")
+        .expect("discard");
+    std::fs::write(root.join("first"), "later").expect("new file");
+    cx.dispatch_action(crate::undo::Undo);
+    cx.run_until_parked();
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    cx.run_until_parked();
+    cx.dispatch_action(zed_actions::toast::RunAction);
+    cx.run_until_parked();
+    let error = repository
+        .update(cx, |repository, cx| repository.undo(None, cx))
+        .await
+        .expect("undo job")
+        .expect_err("dropped");
+    assert!(error.to_string().contains("Nothing to undo"), "{error:#}");
+    assert_eq!(std::fs::read(root.join("first")).expect("later"), b"later");
+    let refs = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["for-each-ref", "refs/zed/discard"])
+        .output()
+        .expect("list refs");
+    assert_eq!(String::from_utf8_lossy(&refs.stdout).lines().count(), 1);
 }
 
 #[gpui::test]

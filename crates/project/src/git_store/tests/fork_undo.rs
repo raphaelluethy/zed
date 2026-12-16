@@ -152,6 +152,71 @@ async fn real_repository(
     (directory, project, repository)
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .expect("uid")
+        .stdout
+        == b"0\n"
+    {
+        return;
+    }
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    let parent = path.join("dir");
+    std::fs::create_dir(&parent).expect("dir");
+    for file in ["a", "dir/gone"] {
+        std::fs::write(path.join(file), "base").expect("write base");
+    }
+    git(path, &["add", "."]).await;
+    git(path, &["commit", "-m", "base"]).await;
+    std::fs::write(path.join("a"), "staged").expect("edit");
+    git(path, &["add", "a"]).await;
+    git(path, &["rm", "dir/gone"]).await;
+    record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            all: vec![repo_path("a"), repo_path("dir/gone")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    let refs = ["for-each-ref", "--format=%(refname)", "refs/zed/discard"];
+    let reference = git(path, &refs).await;
+    assert!(!reference.is_empty());
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).expect("lock");
+    let error = undo(&repository, cx).await.expect_err("cannot remove file");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+    assert!(
+        error.to_string().contains("Undo stopped partway"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains(&reference));
+    assert_eq!(git(path, &["show", ":a"]).await, "staged");
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("popped")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+    assert_eq!(git(path, &refs).await, reference);
+}
+
 #[gpui::test]
 async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
     cx: &mut TestAppContext,

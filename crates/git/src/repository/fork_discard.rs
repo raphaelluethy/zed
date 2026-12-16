@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::ensure;
 use std::fs;
+use std::sync::atomic::Ordering;
 use tempfile::{NamedTempFile, TempPath};
 use util::paths::PathExt as _;
 
@@ -39,6 +40,7 @@ pub struct DiscardBackup {
     index: Files,
     before: Files,
     after: Option<Files>,
+    keep: AtomicBool,
 }
 
 impl DiscardBackup {
@@ -48,6 +50,14 @@ impl DiscardBackup {
 
     pub fn reference(&self) -> &str {
         &self.reference
+    }
+
+    pub fn keep_for_recovery(&self) {
+        self.keep.store(true, Ordering::Release);
+    }
+
+    pub fn kept_for_recovery(&self) -> bool {
+        self.keep.load(Ordering::Acquire)
     }
 
     pub fn existed(&self, path: &RepoPath) -> bool {
@@ -158,6 +168,7 @@ impl DiscardBackup {
             index,
             before,
             after: None,
+            keep: AtomicBool::new(false),
         })
     }
 
@@ -262,46 +273,61 @@ impl DiscardBackup {
             metadata.insert(path, fs::symlink_metadata(git.checked_file(path)?)?);
         }
         check().await?;
-        if args.len() > 2 {
-            git.run(&args).await?;
-        }
-        for path in self.paths.iter() {
-            let destination = git.checked_file(path)?;
-            if let Some(expected) = metadata.get(path) {
-                let current = fs::symlink_metadata(&destination)?;
-                let unchanged = current.file_type() == expected.file_type()
-                    && current.len() == expected.len()
-                    && current.modified()? == expected.modified()?;
-                #[cfg(unix)]
-                let unchanged = {
-                    use std::os::unix::fs::MetadataExt as _;
-                    unchanged
-                        && current.dev() == expected.dev()
-                        && current.ino() == expected.ino()
-                        && current.mode() == expected.mode()
-                };
-                ensure!(
-                    unchanged,
-                    "Cannot undo discard: {path:?} changed during undo"
-                );
+        self.keep_for_recovery();
+        let result: Result<()> = async {
+            if args.len() > 2 {
+                git.run(&args).await?;
             }
-            if let Some(file) = prepared.remove(path) {
-                if after.contains_key(path) {
-                    file.persist(destination)?;
-                } else {
-                    file.persist_noclobber(destination)?;
+            for path in self.paths.iter() {
+                let destination = git.checked_file(path)?;
+                if let Some(expected) = metadata.get(path) {
+                    let current = fs::symlink_metadata(&destination)?;
+                    let unchanged = current.file_type() == expected.file_type()
+                        && current.len() == expected.len()
+                        && current.modified()? == expected.modified()?;
+                    #[cfg(unix)]
+                    let unchanged = {
+                        use std::os::unix::fs::MetadataExt as _;
+                        unchanged
+                            && current.dev() == expected.dev()
+                            && current.ino() == expected.ino()
+                            && current.mode() == expected.mode()
+                    };
+                    ensure!(
+                        unchanged,
+                        "Cannot undo discard: {path:?} changed during undo"
+                    );
                 }
-            } else if !self.before.contains_key(path) && after.contains_key(path) {
-                fs::remove_file(destination)?;
+                if let Some(file) = prepared.remove(path) {
+                    if after.contains_key(path) {
+                        file.persist(destination)?;
+                    } else {
+                        fs::create_dir_all(
+                            destination.parent().context("Missing parent directory")?,
+                        )?;
+                        file.persist_noclobber(destination)?;
+                    }
+                } else if !self.before.contains_key(path) && after.contains_key(path) {
+                    fs::remove_file(destination)?;
+                }
             }
+            Ok(())
         }
+        .await;
+        result.map_err(|error| {
+            anyhow!(
+                "Undo stopped partway: {error:#}. Backup kept at {}",
+                self.reference
+            )
+        })?;
+        self.keep.store(false, Ordering::Release);
         Ok(())
     }
 }
 
 impl Drop for DiscardBackup {
     fn drop(&mut self) {
-        if self.after.is_none() {
+        if self.after.is_none() || self.kept_for_recovery() {
             return;
         }
         let git = self.git.clone();
@@ -347,8 +373,13 @@ impl GitBinary {
                 continue;
             }
             let destination = self.checked_file(path)?;
-            let parent = destination.parent().context("Missing parent directory")?;
-            fs::create_dir_all(parent)?;
+            // Stage on the same filesystem without creating directories until
+            // the second check has ruled out edits across the whole selection.
+            let parent = destination
+                .ancestors()
+                .skip(1)
+                .find(|path| path.is_dir())
+                .context("Missing parent directory")?;
             stdin
                 .write_all(format!("{}\n", blob.oid).as_bytes())
                 .await?;

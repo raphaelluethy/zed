@@ -1,6 +1,51 @@
 use super::*;
 
+#[derive(Debug)]
+pub struct DiscardRefusal {
+    pub id: UndoId,
+    pub(super) reference: String,
+    pub(super) error: anyhow::Error,
+}
+
+impl std::fmt::Display for DiscardRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{:#}. Backup kept at {}",
+            self.error, self.reference
+        )
+    }
+}
+
+impl std::error::Error for DiscardRefusal {}
+
 impl Repository {
+    pub fn drop_discard_undo(&mut self, id: UndoId, cx: &mut Context<Self>) {
+        let Some(log) = self.undo_log.clone() else {
+            return;
+        };
+        let job = self.local_mutation(
+            "drop_discard_undo",
+            "Drop Undo Entry".into(),
+            cx,
+            async move |_| {
+                let mut log = log.borrow_mut();
+                if let Some(index) = log.iter().position(|entry| entry.id == id)
+                    && let Some(UndoEntry {
+                        restore: Restore::Discard(backup),
+                        ..
+                    }) = log.get(index)
+                {
+                    backup.keep_for_recovery();
+                    log.remove(index);
+                }
+                Ok(())
+            },
+        );
+        cx.spawn(async move |_, _| job.await?)
+            .detach_and_log_err(cx);
+    }
+
     pub fn check_discard_buffers<'a>(
         &self,
         paths: impl Iterator<Item = &'a RepoPath>,

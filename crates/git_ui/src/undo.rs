@@ -4,8 +4,9 @@ use gpui::{App, Entity, Task, WeakEntity, actions};
 use notifications::status_toast::StatusToast;
 use project::git_store::{
     Repository,
-    fork_undo::{RecordedOperation, UndoId},
+    fork_undo::{DiscardRefusal, RecordedOperation, UndoId},
 };
+use util::ResultExt as _;
 use workspace::Workspace;
 
 actions!(
@@ -95,6 +96,11 @@ fn undo(
     let job = repository.update(cx, |repository, cx| repository.undo(expected, cx));
     cx.spawn(async move |cx| {
         let result: Result<()> = async { job?.await? }.await;
+        let refused = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<DiscardRefusal>())
+            .map(|refusal| refusal.id);
         let message = match result {
             Ok(()) => "Git operation undone".into(),
             Err(error) => {
@@ -104,7 +110,14 @@ fn undo(
         };
         workspace
             .update(cx, |workspace, cx| {
-                let toast = StatusToast::new(message, cx, |toast, _| toast);
+                let toast = StatusToast::new(message, cx, |toast, _| {
+                    let Some(id) = refused else { return toast };
+                    toast.action("Drop Undo Entry", move |_, cx| {
+                        repository
+                            .update(cx, |repository, cx| repository.drop_discard_undo(id, cx))
+                            .log_err();
+                    })
+                });
                 workspace.toggle_status_toast(toast, cx);
             })
             .ok();

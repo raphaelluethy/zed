@@ -1,6 +1,7 @@
 mod discard;
 
 use super::*;
+pub use discard::DiscardRefusal;
 use git::repository::{
     DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
     RestoreMode, UndoHead,
@@ -470,14 +471,14 @@ impl Repository {
                     "Continue or abort the current Git operation before undoing"
                 );
                 UndoEntry::discard_external_stop(&log)?;
-                let restore = {
+                let (id, restore) = {
                     let log = log.borrow();
                     let entry = log.back().context("Nothing to undo in this repository")?;
                     anyhow::ensure!(
                         expected.is_none_or(|id| id == entry.id),
                         "This is no longer the latest Git operation"
                     );
-                    entry.restore.clone()
+                    (entry.id, entry.restore.clone())
                 };
                 match restore {
                     Restore::Tip(tip) => tip.restore(local).await?,
@@ -485,10 +486,25 @@ impl Repository {
                         local.backend.undo_flow(*flow, local.environment).await?
                     }
                     Restore::Discard(backup) => {
-                        repository.read_with(&async_cx, |repository, cx| {
-                            repository.check_discard_buffers(backup.paths().iter(), cx)
-                        })??;
-                        local.backend.restore_discard(backup).await?;
+                        let result = async {
+                            repository.read_with(&async_cx, |repository, cx| {
+                                repository.check_discard_buffers(backup.paths().iter(), cx)
+                            })??;
+                            local.backend.restore_discard(backup.clone()).await
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            if backup.kept_for_recovery() {
+                                log.borrow_mut().pop_back();
+                                return Err(error);
+                            }
+                            return Err(DiscardRefusal {
+                                id,
+                                reference: backup.reference().to_owned(),
+                                error,
+                            }
+                            .into());
+                        }
                     }
                 }
                 log.borrow_mut().pop_back();
