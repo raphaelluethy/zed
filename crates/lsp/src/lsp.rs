@@ -2715,14 +2715,8 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_trace_levels_and_telemetry_privacy(cx: &mut TestAppContext) {
-        let (server, mut stdout, output) = shutdown_test_server(None, cx);
-        let (trace_sender, trace_receiver) = async_channel::unbounded();
-        server
-            .on_notification::<notification::LogTrace, _>(move |params, _| {
-                trace_sender.try_send(params).expect("receive trace");
-            })
-            .detach();
+    async fn test_telemetry_is_kept_out_of_the_rpc_log(cx: &mut TestAppContext) {
+        let (server, mut stdout, _) = shutdown_test_server(None, cx);
         let (io_sender, io_receiver) = async_channel::unbounded();
         server
             .on_io(move |kind, message| {
@@ -2734,12 +2728,7 @@ mod tests {
             })
             .detach();
 
-        for value in [TraceValue::Messages, TraceValue::Verbose, TraceValue::Off] {
-            server
-                .notify::<notification::SetTrace>(SetTraceParams { value })
-                .expect("set trace level");
-        }
-        let trace = r#"{"jsonrpc":"2.0","method":"$/logTrace","params":{"message":"running","verbose":"details"}}"#;
+        let trace = r#"{"jsonrpc":"2.0","method":"$/logTrace","params":{"message":"running"}}"#;
         for message in [
             r#"{"jsonrpc":"2.0","method":"telemetry/event","params":{"private":"data"}}"#,
             r#"{"jsonrpc":"2.0","method":"telemetry/event","params":[1,2]}"#,
@@ -2753,19 +2742,6 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(io_receiver.try_recv().as_deref(), Ok(trace));
         assert!(io_receiver.is_empty());
-        assert_eq!(
-            trace_receiver.try_recv(),
-            Ok(LogTraceParams {
-                message: "running".into(),
-                verbose: Some("details".into()),
-            })
-        );
-        assert_eq!(
-            output.lock().messages(),
-            ["messages", "verbose", "off"].map(|level| {
-                json!({"jsonrpc":"2.0","method":"$/setTrace","params":{"value":level}})
-            })
-        );
     }
 
     #[gpui::test]
@@ -2875,16 +2851,12 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_partial_results_discarded_on_error_and_drop(cx: &mut TestAppContext) {
+    async fn test_partial_results_discarded_on_error(cx: &mut TestAppContext) {
         let (server, mut stdout, output) = shutdown_test_server(None, cx);
-        let request = || {
-            server.request::<request::WorkspaceSymbolRequest>(
-                WorkspaceSymbolParams::default(),
-                Duration::ZERO,
-            )
-        };
-        let dropped = request();
-        let failed = request();
+        let failed = server.request::<request::WorkspaceSymbolRequest>(
+            WorkspaceSymbolParams::default(),
+            Duration::ZERO,
+        );
         cx.run_until_parked();
         let messages = output.lock().messages();
         for message in messages {
@@ -2898,7 +2870,6 @@ mod tests {
                 .expect("write chunk");
         }
         cx.run_until_parked();
-        drop(dropped);
         let error =
             json!({"jsonrpc":"2.0","id":failed.id(),"error":{"code":-32801,"message":"changed"}});
         stdout

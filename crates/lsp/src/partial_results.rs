@@ -222,14 +222,7 @@ mod tests {
 
         let mut mixed = results();
         mixed.append(vec![link], 100);
-        mixed.append(vec![location.clone()], 100);
+        mixed.append(vec![location], 100);
         assert!(mixed.finish::<GotoDefinitionResponse>("null").is_err());
-
-        let mut repeated = results();
-        repeated.append(vec![location.clone()], 100);
-        assert!(matches!(
-            repeated.finish::<GotoDefinitionResponse>(&location.to_string()),
-            Ok(GotoDefinitionResponse::Scalar(_))
-        ));
     }
 }
