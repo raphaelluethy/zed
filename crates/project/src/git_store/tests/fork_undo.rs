@@ -787,6 +787,21 @@ async fn skip_after_external_reset_keeps_undo(cx: &mut TestAppContext) {
 async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();
+    let file = path.join("discarded");
+    std::fs::write(&file, "local edits").expect("create untracked file");
+    let discard = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("discarded")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    let id = discard
+        .undo
+        .await
+        .expect("record discard without moving HEAD");
     let original = partial_multi_pick(path, &repository, false, "first", cx).await;
     repository
         .update(cx, |repository, cx| repository.skip_operation(cx))
@@ -798,6 +813,12 @@ async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
     undo(&repository, cx).await.expect("undo picks after skip");
     assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
     assert_eq!(git(path, &["status", "--porcelain"]).await, "?? first");
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("earlier discard survives the sequencer");
+    assert_eq!(std::fs::read(file).expect("restore file"), b"local edits");
 }
 
 #[gpui::test]
