@@ -7139,6 +7139,7 @@ See [Agent Panel](#agent-panel) for width, flexible sizing, and Threads Sidebar 
 | `default_profile`                      | `"write"`                                       | Default Zed Agent profile.                                                                                        |
 | `profiles`                             | Built-in `write`, `ask`, and `minimal` profiles | Named profiles controlling models and available tools.                                                            |
 | `single_file_review`                   | `false`                                         | Show edit-review controls in individual files as well as the review multibuffer.                                  |
+| `review_external_agent_edits`          | `false`                                         | Review edits external agents report writing directly to disk in local projects.                                   |
 | `auto_compact.enabled`                 | `true`                                          | Summarize earlier messages automatically at the configured context threshold.                                     |
 | `auto_compact.threshold`               | `"90%"`                                         | Percentage of context capacity, positive tokens-used count, or negative tokens-remaining count.                   |
 | `enable_feedback`                      | `true`                                          | Show feedback controls where supported and permitted by organization policy.                                      |
