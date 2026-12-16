@@ -51,10 +51,10 @@ Connect validates a personal access token with one `/user` request. The scoped
 key-value store maps the provider origin to the active login. The credentials
 provider stores the token under that origin and login. The panel never requests
 an environment token. One list call supplies all rows, including draft status.
-Reopening the same repository reuses the last page for five minutes. Hiding the
-panel cancels requests and timers. Rate limits survive hiding and switching
-repositories. The loader remembers up to 16 origins and bounds the retry delay
-to 30 seconds through one hour.
+Reopening the panel on the same repository reuses the last page for five
+minutes. Hiding the panel cancels requests and timers. Rate limits survive
+hiding and switching repositories. The loader remembers up to 16 origins and
+bounds the retry delay to 30 seconds through one hour.
 
 Upstream files to check during a sync:
 
@@ -65,6 +65,7 @@ Upstream files to check during a sync:
   to the settings schema and deserializer using `PanelSettingsContent`.
 - `crates/settings/src/vscode_import.rs` leaves this field unset on import.
 - `assets/settings/default.json` sets the dock, width and status bar button.
+  At 360 px the panel matches the Git Panel and fits more of each title.
 - `crates/settings_ui/src/page_data.rs` includes the panel settings section
   defined in `crates/settings_ui/src/page_data/pull_request_panel.rs`.
 - `crates/git_hosting_providers/src/providers/github_pull_requests.rs` shares
