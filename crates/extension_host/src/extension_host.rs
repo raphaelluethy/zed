@@ -980,12 +980,21 @@ impl ExtensionStore {
     }
 
     pub fn install_latest_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
+        self.install_latest_extension_task(extension_id, cx)
+            .detach_and_log_err(cx);
+    }
+
+    pub fn install_latest_extension_task(
+        &mut self,
+        extension_id: Arc<str>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         log::info!("installing extension {extension_id} latest version");
 
         let schema_versions = schema_version_range();
         let wasm_api_versions = wasm_api_version_range(ReleaseChannel::global(cx));
 
-        let Some(url) = self
+        let url = match self
             .http_client
             .build_zed_api_url(
                 &format!("/extensions/{extension_id}/download"),
@@ -999,9 +1008,10 @@ impl ExtensionStore {
                     ("max_wasm_api_version", &wasm_api_versions.end().to_string()),
                 ],
             )
-            .log_err()
-        else {
-            return;
+            .context("building extension download URL")
+        {
+            Ok(url) => url,
+            Err(error) => return Task::ready(Err(error)),
         };
 
         self.install_or_upgrade_extension_at_endpoint(
@@ -1010,7 +1020,6 @@ impl ExtensionStore {
             ExtensionOperation::Install,
             cx,
         )
-        .detach_and_log_err(cx);
     }
 
     pub fn upgrade_extension(
