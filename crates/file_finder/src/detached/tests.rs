@@ -86,6 +86,7 @@ async fn worktree_update_during_history_load_does_not_delay_first_search(cx: &mu
     let picker = workspace.update_in(cx, |workspace, window, cx| {
         let delegate = FileFinderDelegate::new_detached(workspace, cx);
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
+        assert!(picker.read(cx).delegate.is_updating_matches());
         let worktree = project
             .read(cx)
             .worktrees(cx)
@@ -98,10 +99,10 @@ async fn worktree_update_during_history_load_does_not_delay_first_search(cx: &mu
         picker
     });
     cx.run_until_parked();
-    assert_eq!(
-        picker.read_with(cx, |picker, _| picker.delegate.match_count()),
-        1
-    );
+    picker.read_with(cx, |picker, _| {
+        assert!(!picker.delegate.is_updating_matches());
+        assert_eq!(picker.delegate.match_count(), 1);
+    });
 }
 
 #[gpui::test]

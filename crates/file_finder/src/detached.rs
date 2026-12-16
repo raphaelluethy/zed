@@ -20,6 +20,11 @@ impl FileFinderDelegate {
         delegate
     }
 
+    pub fn is_updating_matches(&self) -> bool {
+        self.pending_history_query.is_some()
+            || self.search_in_flight.load(atomic::Ordering::Acquire)
+    }
+
     pub(super) fn load_detached_history(
         &mut self,
         window: &mut Window,
