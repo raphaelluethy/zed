@@ -111,6 +111,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     extension_suggestions::init(cx);
+    extension_management::recommendations::init(cx);
 
     cx.observe_new(move |workspace: &mut Workspace, window, _cx| {
         if window.is_none() {
@@ -553,9 +554,10 @@ impl ExtensionsPage {
                 }
                 Some(search) => {
                     if let Some(extension_id) = search.strip_prefix("id:") {
+                        let ids = extension_management::search_ids(extension_id);
                         installed_extensions
                             .into_iter()
-                            .filter(|extension| extension.manifest.id.as_ref() == extension_id)
+                            .filter(|extension| ids.binary_search(&extension.manifest.id).is_ok())
                             .collect()
                     } else {
                         let match_candidates = installed_extensions
@@ -684,6 +686,9 @@ impl ExtensionsPage {
                     .as_deref()
                     .and_then(|search| search.strip_prefix("id:"))
                 {
+                    if id.contains(',') {
+                        return extension_management::fetch_id_list(id, extension_store, cx);
+                    }
                     let versions = extension_store
                         .update(cx, |store, cx| store.fetch_extension_versions(id, cx));
                     cx.foreground_executor().spawn(async move {

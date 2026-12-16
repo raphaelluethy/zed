@@ -1,9 +1,89 @@
+pub(super) mod recommendations;
+
 use std::sync::Arc;
 
+use cloud_api_types::ExtensionMetadata;
 use extension_host::{ExtensionSettings, ExtensionStore};
-use gpui::{App, Entity, SharedString, Window};
+use gpui::{App, Context, Entity, SharedString, Task, Window};
+use release_channel::ReleaseChannel;
 use settings::{Settings, update_settings_file};
 use ui::{ContextMenu, ContextMenuEntry, prelude::*};
+
+use crate::ExtensionsPage;
+
+const MAX_IDS: usize = 100;
+
+fn registry_ids<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<Arc<str>> {
+    let mut ids = ids
+        .map(str::trim)
+        .filter(|id| {
+            (1..=128).contains(&id.len())
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+                && !ExtensionStore::is_suppressed(id)
+        })
+        .map(Arc::from)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+pub(super) fn search_ids(query: &str) -> Vec<Arc<str>> {
+    if !query.contains(',') {
+        return vec![Arc::from(query)];
+    }
+    if query.split(',').nth(MAX_IDS).is_some() {
+        return Vec::new();
+    }
+    registry_ids(query.split(','))
+}
+
+pub(super) fn fetch_id_list(
+    ids: &str,
+    store: &Entity<ExtensionStore>,
+    cx: &mut Context<ExtensionsPage>,
+) -> Task<anyhow::Result<Vec<ExtensionMetadata>>> {
+    let ids = search_ids(ids);
+    let release_channel = ReleaseChannel::global(cx);
+    let store = store.clone();
+    cx.spawn(async move |_, cx| {
+        let mut results = Vec::new();
+        let mut failure = None;
+        for batch in ids.chunks(4) {
+            let requests = store.update(cx, |store, cx| {
+                batch
+                    .iter()
+                    .map(|id| store.fetch_extension_versions(id, cx))
+                    .collect::<Vec<_>>()
+            });
+            for (id, request) in batch.iter().zip(requests) {
+                match request.await {
+                    Ok(versions) => results.extend(
+                        versions
+                            .into_iter()
+                            .filter(|version| {
+                                version.id == *id
+                                    && extension_host::is_version_compatible(
+                                        release_channel,
+                                        version,
+                                    )
+                            })
+                            .max_by_key(|version| version.published_at),
+                    ),
+                    Err(error) => failure = Some(error),
+                }
+            }
+        }
+        if results.is_empty()
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        Ok(results)
+    })
+}
 
 fn set_disabled(id: Arc<str>, disabled: bool, cx: &App) {
     let fs = ExtensionStore::global(cx).read(cx).fs.clone();
