@@ -1,4 +1,5 @@
 mod fork_operations;
+mod fork_rebase;
 
 use std::path::Path;
 

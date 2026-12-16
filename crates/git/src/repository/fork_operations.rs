@@ -2,7 +2,7 @@ use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_FILTER_STDERR_BYTES: u64 = 64 * 1024;
+const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictResolution {
@@ -53,7 +53,7 @@ pub enum OperationOutcome {
     Stopped,
 }
 
-fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
+pub(super) fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
     // A stopped rebase can also leave the marker for an individual pick.
     for (entry, operation) in [
         (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
@@ -102,7 +102,7 @@ impl BlobBudget {
     }
 }
 
-pub trait ForkGitOperations {
+pub trait ForkGitOperations: ForkRebase {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
     fn merge(
@@ -328,6 +328,8 @@ impl RealGitRepository {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 let operation = operation_in_progress(&git.git_directory)?
                     .context("No Git operation in progress")?;
+                let _cleanup = (operation == GitOperation::Rebase)
+                    .then(|| util::defer(|| git.cleanup_finished_rebase()));
                 anyhow::ensure!(
                     flag != "--skip" || operation != GitOperation::Merge,
                     "Cannot skip a merge"
@@ -335,7 +337,7 @@ impl RealGitRepository {
                 // A failed abort leaves the original conflict in place. It is
                 // never a new stop, so propagate the command failure directly.
                 if flag == "--abort" {
-                    git.run(&[operation.command(), flag]).await?;
+                    git.run_cancellable(&[operation.command(), flag]).await?;
                     return Ok(OperationOutcome::Completed);
                 }
                 let mut previous_pick = None;
@@ -348,13 +350,23 @@ impl RealGitRepository {
                         previous_pick = git.cherry_pick_head()?;
                     }
                 }
-                let command = git.build_command(&[operation.command(), flag]);
+                let arguments = [operation.command(), flag];
+                let command = if operation == GitOperation::Rebase {
+                    // After a failed or cancelled abort, both Continue and Skip can
+                    // accept a rejected todo under Git's default missingCommitsCheck.
+                    git.build_command_with_config(
+                        &[("rebase.missingCommitsCheck", "error")],
+                        &arguments,
+                    )
+                } else {
+                    git.build_command(&arguments)
+                };
                 git.run_operation(command, previous_pick).await
             })
             .boxed()
     }
 
-    fn start_operation(
+    pub(super) fn start_operation(
         &self,
         operation: GitOperation,
         revisions: Vec<String>,
@@ -376,7 +388,12 @@ impl RealGitRepository {
                     operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let mut command = git.build_command(&[operation.command(), "--no-edit"]);
+                let mut command = git.build_command(&[operation.command()]);
+                if operation == GitOperation::Rebase {
+                    git.clear_rebase_files()?;
+                } else {
+                    command.arg("--no-edit");
+                }
                 command.args(revisions);
                 git.run_operation(command, None).await
             })
@@ -439,7 +456,7 @@ impl RealGitRepository {
                     .kill_on_drop(true)
                     .spawn()?;
                 let stdout = child.stdout.take().context("git cat-file has no stdout")?;
-                let mut stderr = child.stderr.take().context("git cat-file has no stderr")?;
+                let stderr = child.stderr.take().context("git cat-file has no stderr")?;
                 let mut bytes = Vec::new();
                 let read_stage = async {
                     stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
@@ -452,19 +469,10 @@ impl RealGitRepository {
                     );
                     anyhow::Ok(())
                 };
-                let read_stderr = async {
-                    let mut diagnostic = Vec::new();
-                    (&mut stderr)
-                        .take(MAX_FILTER_STDERR_BYTES)
-                        .read_to_end(&mut diagnostic)
-                        .await?;
-                    // A filter may block on a full pipe before it finishes writing stdout.
-                    futures::io::copy(stderr, &mut futures::io::sink()).await?;
-                    anyhow::Ok(diagnostic)
-                };
-                let (_, diagnostic, status) = futures::try_join!(read_stage, read_stderr, async {
-                    child.status().await.context("waiting for git cat-file")
-                })?;
+                let (_, diagnostic, status) =
+                    futures::try_join!(read_stage, read_diagnostic(stderr), async {
+                        child.status().await.context("waiting for git cat-file")
+                    })?;
                 anyhow::ensure!(
                     status.success(),
                     "git cat-file failed for {path:?} ({status}): {}",
@@ -521,7 +529,42 @@ impl RealGitRepository {
     }
 }
 
+pub(super) async fn read_diagnostic(
+    mut stderr: impl futures::io::AsyncRead + Unpin,
+) -> Result<Vec<u8>> {
+    let mut diagnostic = Vec::new();
+    (&mut stderr)
+        .take(MAX_DIAGNOSTIC_BYTES)
+        .read_to_end(&mut diagnostic)
+        .await?;
+    // A child can block on a full stderr pipe before it finishes writing stdout.
+    futures::io::copy(stderr, &mut futures::io::sink()).await?;
+    Ok(diagnostic)
+}
+
+pub(super) fn decode_git_output(stdout: Vec<u8>) -> String {
+    String::from_utf8(stdout)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
 impl GitBinary {
+    pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
+        let output = self
+            .build_command(arguments)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            GitBinaryCommandError {
+                stdout: decode_git_output(output.stdout),
+                stderr: decode_git_output(output.stderr),
+                status: output.status,
+            }
+        );
+        Ok(decode_git_output(output.stdout))
+    }
+
     // A gitlink occupies a stage but has no blob to load.
     async fn unmerged_objects(&self, path: &RepoPath) -> Result<SmallVec<[(u8, Option<Oid>); 3]>> {
         anyhow::ensure!(!path.is_empty(), "Expected a file path");
@@ -589,12 +632,16 @@ impl GitBinary {
         }
     }
 
-    async fn run_operation(
+    pub(super) async fn run_operation(
         &self,
         mut command: util::command::Command,
         previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = command.env("GIT_EDITOR", "true").output().await?;
+        let output = command
+            .env("GIT_EDITOR", "true")
+            .kill_on_drop(true)
+            .output()
+            .await?;
         let active = operation_in_progress(&self.git_directory)?;
         if output.status.success() {
             return Ok(if active.is_some() {
