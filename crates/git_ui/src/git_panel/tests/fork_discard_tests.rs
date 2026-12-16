@@ -101,10 +101,11 @@ async fn bulk_trash_requires_confirmation_and_offers_undo(cx: &mut TestAppContex
         .expect_err("dropped");
     assert!(error.to_string().contains("Nothing to undo"), "{error:#}");
     assert_eq!(std::fs::read(root.join("first")).expect("later"), b"later");
-    let refs = std::process::Command::new("git")
+    let refs = util::command::new_command("git")
         .current_dir(root)
         .args(["for-each-ref", "refs/zed/discard"])
         .output()
+        .await
         .expect("list refs");
     assert_eq!(String::from_utf8_lossy(&refs.stdout).lines().count(), 1);
 }

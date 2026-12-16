@@ -32,23 +32,26 @@ impl GitPanel {
             return Ok(None);
         }
         let repository = self.active_repository.as_ref().ok_or(())?;
-        let refuse = |error, cx: &mut App| self.show_error_toast("discard", error, cx);
+        let refuse = |error, cx: &mut App| {
+            self.show_error_toast("discard", error, cx);
+            Err(())
+        };
         if !self.project.read(cx).is_local() {
-            return Err(refuse(
+            return refuse(
                 anyhow::anyhow!("Discard backups require a local repository"),
                 cx,
-            ));
+            );
         }
         let mut paths = DiscardPaths::default();
         for target in targets {
             if target.entry.status.is_conflicted() {
-                return Err(refuse(
+                return refuse(
                     anyhow::anyhow!(
                         "Resolve the conflict in {:?} before discarding",
                         target.entry.repo_path
                     ),
                     cx,
-                ));
+                );
             }
             let group = if target.entry.status.is_untracked() {
                 &mut paths.untracked
@@ -62,21 +65,20 @@ impl GitPanel {
             group.push(target.entry.repo_path);
         }
         if paths.needs_checkout() && !repository.read(cx).is_trusted() {
-            return Err(refuse(
+            return refuse(
                 anyhow::anyhow!("Trust this project before checking out files"),
                 cx,
-            ));
+            );
         }
         if !paths.all.is_empty() && repository.read(cx).head_commit.is_none() {
-            return Err(refuse(
+            return refuse(
                 anyhow::anyhow!("Cannot check out files before the first commit"),
                 cx,
-            ));
+            );
         }
-        repository
-            .read(cx)
-            .check_discard_buffers(paths.iter(), cx)
-            .map_err(|error| refuse(error, cx))?;
+        if let Err(error) = repository.read(cx).check_discard_buffers(paths.iter(), cx) {
+            return refuse(error, cx);
+        }
         Ok(Some(PendingDiscard {
             repository: repository.clone(),
             workspace: self.workspace.clone(),

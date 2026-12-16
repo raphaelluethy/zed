@@ -157,9 +157,11 @@ async fn real_repository(
 async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    if std::process::Command::new("id")
+    cx.executor().allow_parking();
+    if util::command::new_command("id")
         .arg("-u")
         .output()
+        .await
         .expect("uid")
         .stdout
         == b"0\n"
