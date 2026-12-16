@@ -83,6 +83,10 @@ pub trait GitHostingProvider {
     /// Returns the base URL of the provider.
     fn base_url(&self) -> Url;
 
+    fn pull_requests(&self) -> Option<&dyn crate::pull_requests::PullRequestHost> {
+        None
+    }
+
     /// Returns a permalink to a Git commit on this hosting provider.
     fn build_commit_permalink(
         &self,
