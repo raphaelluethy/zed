@@ -53,7 +53,7 @@ pub enum OperationOutcome {
     Stopped,
 }
 
-fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
+pub(super) fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
     // A stopped rebase can also leave the marker for an individual pick.
     for (entry, operation) in [
         (crate::REBASE_MERGE_DIR, GitOperation::Rebase),
@@ -328,6 +328,8 @@ impl RealGitRepository {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 let operation = operation_in_progress(&git.git_directory)?
                     .context("No Git operation in progress")?;
+                let _cleanup = (operation == GitOperation::Rebase)
+                    .then(|| util::defer(|| git.cleanup_finished_rebase()));
                 anyhow::ensure!(
                     flag != "--skip" || operation != GitOperation::Merge,
                     "Cannot skip a merge"
@@ -335,7 +337,7 @@ impl RealGitRepository {
                 // A failed abort leaves the original conflict in place. It is
                 // never a new stop, so propagate the command failure directly.
                 if flag == "--abort" {
-                    git.run(&[operation.command(), flag]).await?;
+                    git.run_cancellable(&[operation.command(), flag]).await?;
                     return Ok(OperationOutcome::Completed);
                 }
                 let mut previous_pick = None;
@@ -377,7 +379,9 @@ impl RealGitRepository {
                     "Another Git operation is in progress"
                 );
                 let mut command = git.build_command(&[operation.command()]);
-                if operation != GitOperation::Rebase {
+                if operation == GitOperation::Rebase {
+                    git.clear_rebase_files()?;
+                } else {
                     command.arg("--no-edit");
                 }
                 command.args(revisions);
@@ -592,7 +596,7 @@ impl GitBinary {
         }
     }
 
-    async fn run_operation(
+    pub(super) async fn run_operation(
         &self,
         mut command: util::command::Command,
         previous_pick: Option<Oid>,

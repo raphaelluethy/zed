@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::{GitOperation, OperationOutcome, RebaseCommit, RebasePlan};
+use git::repository::{GitOperation, OperationOutcome, RebaseAction, RebaseCommit, RebasePlan};
 
 pub(super) fn sample_plan() -> RebasePlan {
     let head = Oid::from_bytes(&[1; 20]).expect("head");
@@ -17,10 +17,11 @@ pub(super) fn sample_plan() -> RebasePlan {
 }
 
 #[gpui::test]
-async fn rebase_plan_reads_the_local_backend(cx: &mut TestAppContext) {
+async fn interactive_rebase_checks_the_plan_when_the_job_runs(cx: &mut TestAppContext) {
     init_test(cx);
     let (fs, _project, repository) = setup_repository(cx, &[]).await;
-    fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+    let dot_git = Path::new(util::path!("/project/.git"));
+    fs.with_git_state(dot_git, false, |state| {
         state.fork_operations.rebase_plan = Some(sample_plan());
     })
     .expect("seed plan");
@@ -31,6 +32,53 @@ async fn rebase_plan_reads_the_local_backend(cx: &mut TestAppContext) {
         .await
         .expect("plan");
     assert_eq!(plan, sample_plan());
+    let actions = vec![(plan.head, RebaseAction::Edit)];
+    let enqueue = |repository: &mut Repository, cx: &mut Context<Repository>| {
+        repository.rebase_interactive(plan.clone(), actions.clone(), cx)
+    };
+    let (release, held) = oneshot::channel::<()>();
+    let blocker = repository.update(cx, |repository, _| {
+        repository.send_job("hold", None, move |_, _| held)
+    });
+    let rebase = repository.update(cx, enqueue);
+    cx.run_until_parked();
+    fs.with_git_state(dot_git, false, |state| {
+        state.fork_operations.rebase_plan = None;
+    })
+    .expect("invalidate plan");
+    release.send(()).expect("release job");
+    blocker.await.expect("job").expect("released");
+    let error = rebase.await.expect("rebase job").expect_err("stale plan");
+    assert!(error.to_string().contains("stale"));
+    fs.with_git_state(dot_git, false, |state| {
+        assert!(state.fork_operations.started.is_empty());
+        state.fork_operations.rebase_plan = Some(plan.clone());
+    })
+    .expect("restore plan");
+    assert_eq!(
+        repository
+            .update(cx, enqueue)
+            .await
+            .expect("job")
+            .expect("edit"),
+        OperationOutcome::Stopped
+    );
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.merge.operation, Some(GitOperation::Rebase))
+    });
+    fs.with_git_state(dot_git, false, |state| {
+        assert_eq!(state.fork_operations.rebase_actions, actions)
+    })
+    .expect("actions");
+    assert_eq!(
+        repository
+            .update(cx, |repository, cx| repository.continue_operation(cx))
+            .await
+            .expect("job")
+            .expect("continue"),
+        OperationOutcome::Completed
+    );
 }
 
 #[gpui::test]

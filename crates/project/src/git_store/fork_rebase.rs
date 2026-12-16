@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::{OperationOutcome, RebasePlan};
+use git::repository::{OperationOutcome, RebaseAction, RebasePlan};
 
 impl Repository {
     pub fn rebase(
@@ -46,5 +46,24 @@ impl Repository {
             let _permit = object_read_limiter.acquire_arc().await;
             local.backend.rebase_plan(upstream).await
         })
+    }
+
+    pub fn rebase_interactive(
+        &mut self,
+        plan: RebasePlan,
+        actions: Vec<(Oid, RebaseAction)>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "rebase_interactive",
+            format!("git rebase -i {}", plan.upstream).into(),
+            cx,
+            async move |local| {
+                local
+                    .backend
+                    .rebase_interactive(plan, actions, local.environment)
+                    .await
+            },
+        )
     }
 }

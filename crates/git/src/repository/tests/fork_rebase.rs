@@ -139,4 +139,317 @@ async fn plan_excludes_other_branches_and_identifies_merges(cx: &mut TestAppCont
         .map(|commit| commit.sha)
         .collect::<Vec<_>>();
     assert_eq!(merges, [plan.head]);
+    let picks = plan
+        .commits
+        .iter()
+        .map(|commit| (commit.sha, RebaseAction::Pick))
+        .collect();
+    let error = repository
+        .rebase_interactive(plan, picks, operation_environment())
+        .await
+        .expect_err("would flatten merge");
+    assert!(error.to_string().contains("merge commits"));
+    assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn interactive_rebase_reorders_combines_drops_and_stops_for_edit(cx: &mut TestAppContext) {
+    use RebaseAction::*;
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["branch", "base"]);
+    for name in ["first", "second", "combine", "fix", "remove", "last"] {
+        fs::write(path.join(name), name).expect("write");
+        git_command(path, ["add", name]);
+        git_command(path, ["commit", "-m", name]);
+    }
+    let plan = repository.rebase_plan("base".into()).await.expect("plan");
+    let [first, second, combine, fix, remove, last] = plan.commits.as_ref() else {
+        panic!("unexpected plan")
+    };
+    let actions = vec![
+        (second.sha, Pick),
+        (first.sha, Pick),
+        (combine.sha, Squash),
+        (fix.sha, Fixup),
+        (remove.sha, Drop),
+        (last.sha, Edit),
+    ];
+    assert_eq!(
+        repository
+            .rebase_interactive(plan, actions, operation_environment())
+            .await
+            .expect("edit"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Rebase)
+    );
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("continue"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["log", "--format=%s"]),
+        "last\nfirst\nsecond\ninitial"
+    );
+    assert_eq!(
+        git_command_output(path, ["log", "-1", "--format=%B", "HEAD^"]),
+        "first\n\ncombine"
+    );
+    assert_eq!(
+        git_command_output(path, ["ls-files"]),
+        "combine\nfirst\nfix\nlast\nsecond\ntracked"
+    );
+    assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_preserves_message_bytes_in_a_quoted_linked_worktree(cx: &mut TestAppContext) {
+    let (directory, main) = setup_repository(cx);
+    let name = if cfg!(windows) {
+        "topic 'with spaces'"
+    } else {
+        "topic 'with spaces' \"$(touch expanded)\""
+    };
+    git_command(directory.path(), ["worktree", "add", "-b", "topic", name]);
+    let path = directory.path().join(name);
+    git_command(&path, ["commit", "--allow-empty", "-m", "original"]);
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open worktree");
+    let plan = repository.rebase_plan("main".into()).await.expect("plan");
+    let message =
+        "It's \"literal\" $(touch expanded) `touch backticks`\n\n# body\ntrailing spaces  \n\n";
+    let actions = vec![(plan.head, RebaseAction::Reword(message.into()))];
+    assert_eq!(
+        repository
+            .rebase_interactive(plan, actions, operation_environment())
+            .await
+            .expect("reword"),
+        OperationOutcome::Completed
+    );
+    let commit = repository
+        .git_binary_in_worktree()
+        .expect("git")
+        .run_raw(&["cat-file", "commit", "HEAD"])
+        .await
+        .expect("commit");
+    assert_eq!(commit.split_once("\n\n").expect("message").1, message);
+    assert!(!path.join("expanded").exists());
+    assert!(!path.join("backticks").exists());
+    assert!(!repository.git_dir.join("zed-rebase").exists());
+    assert!(!main.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_survives_conflict_until_abort_skip_or_continue(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    let plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let files = repository.git_dir.join("zed-rebase");
+    let run = || {
+        fs::read_dir(&files)
+            .expect("rebase files")
+            .next()
+            .expect("run")
+            .expect("entry")
+            .path()
+    };
+    let start = || {
+        repository.rebase_interactive(
+            plan.clone(),
+            vec![(plan.head, RebaseAction::Reword("rewritten".into()))],
+            operation_environment(),
+        )
+    };
+    fs::write(path.join("tracked"), "dirty\n").expect("dirty worktree");
+    start().await.expect_err("dirty worktree");
+    assert!(!files.exists());
+    git_command(path, ["restore", "tracked"]);
+    assert_eq!(start().await.expect("conflict"), OperationOutcome::Stopped);
+    let message = run().join(plan.head.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            run().metadata().expect("metadata").permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&message).expect("saved message"),
+        "rewritten"
+    );
+    repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("unresolved");
+    assert!(message.exists());
+    repository
+        .abort_operation(operation_environment())
+        .await
+        .expect("abort");
+    assert!(!files.exists());
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD"]),
+        plan.head.to_string()
+    );
+
+    assert_eq!(start().await.expect("conflict"), OperationOutcome::Stopped);
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("skip"),
+        OperationOutcome::Completed
+    );
+    assert!(!files.exists());
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD"]),
+        plan.upstream_oid.to_string()
+    );
+    git_command(path, ["reset", "--hard", &plan.head.to_string()]);
+
+    assert_eq!(start().await.expect("conflict"), OperationOutcome::Stopped);
+    let external = run();
+    git_command(path, ["rebase", "--abort"]);
+    assert!(external.exists());
+    assert_eq!(
+        start().await.expect("reuse after external abort"),
+        OperationOutcome::Stopped
+    );
+    assert!(!external.exists());
+    fs::write(path.join("tracked"), "resolved\n").expect("resolve");
+    git_command(path, ["add", "tracked"]);
+    let message = run().join(plan.head.to_string());
+    let saved = fs::read(&message).expect("message survived conflict");
+    fs::remove_file(&message).expect("simulate failed amend");
+    repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("missing message");
+    fs::write(&message, saved).expect("restore message");
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("continue"),
+        OperationOutcome::Completed
+    );
+    assert!(!files.exists());
+    assert_eq!(
+        git_command_output(path, ["log", "--format=%s"]),
+        "rewritten\ntopic change\ninitial"
+    );
+}
+
+#[gpui::test]
+async fn empty_reword_does_not_amend_the_upstream_cherry_pick(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["checkout", "-b", "topic"]);
+    fs::write(path.join("tracked"), "new\n").expect("write");
+    git_command(path, ["commit", "-am", "change"]);
+    git_command(path, ["checkout", "main"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "other"]);
+    git_command(path, ["cherry-pick", "topic"]);
+    git_command(path, ["checkout", "topic"]);
+    for setting in [
+        "rebase.autoSquash",
+        "rebase.updateRefs",
+        "rebase.rebaseMerges",
+    ] {
+        git_command(path, ["config", setting, "true"]);
+    }
+    let plan = repository.rebase_plan("main".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::Reword("must not appear".into()))];
+    let target = plan.upstream_oid;
+    assert_eq!(
+        repository
+            .rebase_interactive(plan, actions, operation_environment())
+            .await
+            .expect("empty pick"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD"]),
+        target.to_string()
+    );
+}
+
+#[gpui::test]
+async fn stale_and_invalid_plans_do_not_start_a_rebase(cx: &mut TestAppContext) {
+    use RebaseAction::*;
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    git_command(path, ["commit", "--allow-empty", "-m", "extra"]);
+    let plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let [first, last] = plan.commits.as_ref() else {
+        panic!("unexpected plan")
+    };
+    for actions in [
+        vec![(first.sha, Pick)],
+        vec![(first.sha, Pick), (first.sha, Drop)],
+        vec![(first.sha, Drop), (last.sha, Fixup)],
+        vec![(first.sha, Squash), (last.sha, Pick)],
+        vec![(first.sha, Pick), (plan.upstream_oid, Pick)],
+        vec![(first.sha, Reword(" \n".into())), (last.sha, Pick)],
+    ] {
+        repository
+            .rebase_interactive(plan.clone(), actions, operation_environment())
+            .await
+            .expect_err("invalid actions");
+    }
+    let stale = || {
+        repository.rebase_interactive(
+            plan.clone(),
+            vec![(first.sha, Drop), (last.sha, Pick)],
+            operation_environment(),
+        )
+    };
+    git_command(path, ["checkout", "-b", "other"]);
+    assert!(
+        stale()
+            .await
+            .expect_err("switched branch")
+            .to_string()
+            .contains("stale")
+    );
+    git_command(path, ["checkout", "main"]);
+    git_command(path, ["branch", "-f", "topic", "topic^"]);
+    assert!(
+        stale()
+            .await
+            .expect_err("moved upstream, same range")
+            .to_string()
+            .contains("stale")
+    );
+    git_command(
+        path,
+        ["branch", "-f", "topic", &plan.upstream_oid.to_string()],
+    );
+    git_command(path, ["commit", "--allow-empty", "-m", "new tip"]);
+    let before = git_command_output(path, ["show-ref", "--head"]);
+    assert!(
+        stale()
+            .await
+            .expect_err("new commit")
+            .to_string()
+            .contains("stale")
+    );
+    assert_eq!(git_command_output(path, ["show-ref", "--head"]), before);
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+    assert!(!repository.git_dir.join("zed-rebase").exists());
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        None
+    );
 }

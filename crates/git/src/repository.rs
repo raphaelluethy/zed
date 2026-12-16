@@ -48,7 +48,7 @@ pub use fork_operations::{
     ConflictResolution, ConflictStages, ConflictStagesTooLarge, ForkGitOperations, GitOperation,
     OperationOutcome, RangeDiffTooLarge,
 };
-pub use fork_rebase::{ForkRebase, RebaseCommit, RebasePlan};
+pub use fork_rebase::{ForkRebase, RebaseAction, RebaseCommit, RebasePlan};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 

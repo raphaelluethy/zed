@@ -1,4 +1,7 @@
+use super::fork_operations::operation_in_progress;
 use super::*;
+use std::fmt::Write as _;
+use std::fs;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebasePlan {
@@ -18,6 +21,56 @@ pub struct RebaseCommit {
     pub is_merge: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    Reword(String),
+    Edit,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebasePlan {
+    pub fn validate_actions(&self, actions: &[(Oid, RebaseAction)]) -> Result<()> {
+        anyhow::ensure!(!actions.is_empty(), "Empty rebase plan");
+        anyhow::ensure!(
+            !self.commits.iter().any(|commit| commit.is_merge),
+            "Interactive rebase would flatten merge commits"
+        );
+        let mut remaining: HashSet<_> = self.commits.iter().map(|commit| commit.sha).collect();
+        let mut has_previous = false;
+        for (sha, action) in actions {
+            anyhow::ensure!(
+                remaining.remove(sha),
+                "Unknown or repeated rebase commit {sha}"
+            );
+            match action {
+                RebaseAction::Drop => continue,
+                RebaseAction::Squash | RebaseAction::Fixup => {
+                    anyhow::ensure!(
+                        has_previous,
+                        "Cannot squash or fix up without a previous commit"
+                    );
+                }
+                RebaseAction::Reword(message) => {
+                    anyhow::ensure!(
+                        !message.trim().is_empty() && !message.contains('\0'),
+                        "Invalid reword message for {sha}"
+                    );
+                }
+                RebaseAction::Pick | RebaseAction::Edit => {}
+            }
+            has_previous = true;
+        }
+        anyhow::ensure!(
+            remaining.is_empty(),
+            "Missing rebase commits; use Drop to remove them"
+        );
+        Ok(())
+    }
+}
+
 pub trait ForkRebase {
     fn rebase(
         &self,
@@ -34,6 +87,14 @@ pub trait ForkRebase {
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
     fn rebase_plan(&self, upstream: String) -> BoxFuture<'_, Result<RebasePlan>>;
+
+    /// `actions` lists every commit from `plan` once, in the desired replay order.
+    fn rebase_interactive(
+        &self,
+        plan: RebasePlan,
+        actions: Vec<(Oid, RebaseAction)>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
 }
 
 impl ForkRebase for RealGitRepository {
@@ -60,14 +121,140 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move { git?.rebase_plan(upstream).await })
             .boxed()
     }
+
+    fn rebase_interactive(
+        &self,
+        plan: RebasePlan,
+        actions: Vec<(Oid, RebaseAction)>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                anyhow::ensure!(
+                    git.rebase_plan(plan.upstream.clone()).await? == plan,
+                    "Rebase plan is stale; reload it before rebasing"
+                );
+                plan.validate_actions(&actions)?;
+                let upstream = plan.upstream_oid.to_string();
+                ensure_revision_is_not_an_option(&upstream)?;
+
+                anyhow::ensure!(
+                    operation_in_progress(&git.git_directory)?.is_none(),
+                    "Another Git operation is in progress"
+                );
+                git.clear_rebase_files()?;
+                let directory = git.git_directory.join("zed-rebase");
+                let builder = &mut fs::DirBuilder::new();
+                #[cfg(unix)]
+                std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
+                builder.create(&directory)?;
+                let _cleanup = util::defer(|| git.cleanup_finished_rebase());
+                let run = Uuid::new_v4();
+                let directory = directory.join(run.to_string());
+                builder.create(&directory)?;
+                let todo = write_todo(&directory, run, actions)?;
+                // Keep Git's original todo in sync with rev-list regardless of user settings.
+                let mut command = git.build_command_with_config(
+                    &[
+                        ("rebase.missingCommitsCheck", "error"),
+                        ("rebase.autoSquash", "false"),
+                        ("rebase.updateRefs", "false"),
+                        ("rebase.rebaseMerges", "false"),
+                        // Otherwise Continue silently drops a failed amend.
+                        ("rebase.rescheduleFailedExec", "true"),
+                    ],
+                    &[
+                        "rebase",
+                        "--interactive",
+                        "--no-fork-point",
+                        "--reapply-cherry-picks",
+                        "--empty=drop",
+                        &upstream,
+                    ],
+                );
+                command
+                    .env("ZED_REBASE_TODO", todo)
+                    .env("GIT_SEQUENCE_EDITOR", r#"cp "$ZED_REBASE_TODO""#);
+                git.run_operation(command, None).await
+            })
+            .boxed()
+    }
+}
+
+fn write_todo(directory: &Path, run: Uuid, actions: Vec<(Oid, RebaseAction)>) -> Result<PathBuf> {
+    let mut todo = String::new();
+    for (sha, action) in actions {
+        let command = match action {
+            RebaseAction::Pick => "pick",
+            RebaseAction::Edit => "edit",
+            RebaseAction::Squash => "squash",
+            RebaseAction::Fixup => "fixup",
+            RebaseAction::Drop => "drop",
+            RebaseAction::Reword(message) => {
+                fs::write(directory.join(sha.to_string()), message)?;
+                // Skip and empty picks still run the next exec. Never amend their predecessor.
+                writeln!(
+                    todo,
+                    "exec dir=$(git rev-parse --git-path 'zed-rebase/{run}') && \
+                     git rev-parse HEAD > \"$dir/before\""
+                )?;
+                writeln!(todo, "pick {sha}")?;
+                writeln!(
+                    todo,
+                    "exec dir=$(git rev-parse --git-path 'zed-rebase/{run}') && \
+                     before=$(cat \"$dir/before\") && head=$(git rev-parse HEAD) && \
+                     {{ test \"$before\" = \"$head\" || \
+                     git commit --amend --allow-empty --cleanup=verbatim -F \"$dir/{sha}\"; }}"
+                )?;
+                continue;
+            }
+        };
+        writeln!(todo, "{command} {sha}")?;
+    }
+    let path = directory.join("todo");
+    fs::write(&path, todo)?;
+    Ok(path)
 }
 
 impl GitBinary {
+    pub(super) fn cleanup_finished_rebase(&self) {
+        if matches!(
+            operation_in_progress(&self.git_directory).log_err(),
+            Some(None)
+        ) {
+            self.clear_rebase_files().log_err();
+        }
+    }
+
+    pub(super) fn clear_rebase_files(&self) -> Result<()> {
+        let directory = self.git_directory.join("zed-rebase");
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) => {
+                anyhow::ensure!(metadata.is_dir(), "Expected a directory at {directory:?}")
+            }
+        }
+        // A rebase finished in a terminal can leave files behind. Only remove our own files.
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_string_lossy().parse::<Uuid>().is_ok()
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
+        fs::remove_dir(directory)?;
+        Ok(())
+    }
+
     async fn rebase_plan(&self, upstream: String) -> Result<RebasePlan> {
         ensure_revision_is_not_an_option(&upstream)?;
         // A branch switch or an upstream advance can leave the commit list unchanged.
         let tips = self
-            .rebase_output(&[
+            .run_cancellable(&[
                 "rev-parse",
                 "--revs-only",
                 "HEAD",
@@ -88,19 +275,19 @@ impl GitBinary {
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
         let output = self
-            .rebase_output(&[
+            .run_cancellable(&[
                 "rev-list",
                 "--reverse",
                 "--topo-order",
                 "--no-commit-header",
-                "--format=%H%x00%P%x00%s",
+                "--format=%H%x00%P%x00%s%x00",
                 &range,
                 "--",
             ])
             .await?;
         let mut commits = Vec::new();
-        for line in output.lines() {
-            let (sha, rest) = line.split_once('\0').context("Missing commit ID")?;
+        for record in output.split_terminator("\0\n") {
+            let (sha, rest) = record.split_once('\0').context("Missing commit ID")?;
             let (parents, subject) = rest.split_once('\0').context("Missing commit subject")?;
             commits.push(RebaseCommit {
                 sha: sha.parse()?,
@@ -117,7 +304,7 @@ impl GitBinary {
         })
     }
 
-    async fn rebase_output(&self, arguments: &[&str]) -> Result<String> {
+    pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
         let output = self
             .build_command(arguments)
             .kill_on_drop(true)
@@ -125,8 +312,11 @@ impl GitBinary {
             .await?;
         anyhow::ensure!(
             output.status.success(),
-            "Failed to plan rebase: {}",
-            String::from_utf8_lossy(&output.stderr)
+            GitBinaryCommandError {
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                status: output.status,
+            }
         );
         Ok(String::from_utf8(output.stdout)?)
     }

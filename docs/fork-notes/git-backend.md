@@ -90,3 +90,37 @@ Upstream files to check during a sync:
   `git_store/fork_operations.rs`.
 
 GB2a fixes no upstream bug.
+
+## GB2b: Rebase
+
+`rebase(target)` replays the current branch. `rebase_branch(target, source)`
+switches to `source` and rebases it in one Git command. Both use GB2a's local
+job queue, operation state and conflict handling. Remote repositories reject
+all four rebase methods without queuing jobs.
+
+`rebase_plan(upstream)` resolves the two tips and the checked-out ref, then
+reads `upstream..HEAD` with `rev-list --reverse --topo-order`. It includes
+merge commits so callers can warn about them. `rebase_interactive` refuses to
+flatten merges. Pass the original plan and a separate list of `(Oid, RebaseAction)`
+pairs in replay order. Every commit must appear once, including explicit drops.
+The queued operation recomputes the plan before writing anything. It pins the
+upstream by ID and sets `rebase.missingCommitsCheck=error` so Git also checks
+the replacement todo.
+
+The sequence editor copies the todo from a quoted environment variable. A
+reword reads the message from `<worktree git dir>/zed-rebase/<run>/<commit ID>`.
+Two `exec` steps compare HEAD before and after the pick so an empty or skipped
+pick cannot amend its predecessor. GB2a's Continue, Skip and Abort keep those
+files through stops and remove them when the rebase ends. If a terminal finishes
+the rebase, the next rebase started here clears leftover files.
+
+Upstream files to check during a sync:
+
+- `crates/git/src/repository.rs` loads the rebase implementation and tests and
+  re-exports the types. `ForkRebase` extends the existing supertrait chain in
+  `repository/fork_operations.rs` without changing `GitRepository`.
+- `crates/fs/src/fake_git_repo.rs` loads the fake rebase implementation.
+- `crates/project/src/git_store.rs` loads the local methods and queue tests.
+  No snapshot or RPC changes are needed.
+
+GB2b fixes no upstream bug.
