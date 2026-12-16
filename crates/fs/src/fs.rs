@@ -1063,7 +1063,7 @@ impl Fs for RealFs {
         let path = std::path::absolute(path).context("Could not make the path absolute")?;
 
         let entry = smol::unblock(move || {
-            let is_dir = path.is_dir();
+            let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir());
             trash::delete_with_info(path).map(|item| TrashedEntry::new(item, is_dir))
         })
         .await
