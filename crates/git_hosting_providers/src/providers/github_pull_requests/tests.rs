@@ -12,7 +12,9 @@ use futures::executor::block_on;
 use git::{
     GitHostingProvider, ParsedGitRemote, pull_requests::*, repository::RepoPath, status::StatusCode,
 };
-use http_client::{AsyncBody, FakeHttpClient, RedirectPolicy, Response, http::header};
+use http_client::{
+    AsyncBody, FakeHttpClient, RedirectPolicy, RequestTimeout, Response, http::header,
+};
 use serde_json::json;
 
 use crate::Github;
@@ -187,6 +189,10 @@ fn follows_renames_and_resolves_links_against_the_final_url() -> Result<()> {
     let host = provider.pull_requests().context("GitHub API")?;
     let client = FakeHttpClient::create(|request| async move {
         assert_eq!(
+            request.extensions().get::<RequestTimeout>(),
+            Some(&RequestTimeout(Duration::from_secs(30)))
+        );
+        assert_eq!(
             request.extensions().get::<RedirectPolicy>(),
             Some(&RedirectPolicy::NoFollow)
         );
@@ -297,6 +303,100 @@ fn bounds_success_and_error_bodies() -> Result<()> {
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_oversized_content_length_only_for_unencoded_bodies() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let oversized = 16 * 1024 * 1024 + 1;
+    for (length, encoded) in [(oversized, false), (oversized, true), (1, false)] {
+        let client = FakeHttpClient::create(move |_| async move {
+            let mut response = Response::builder().header(header::CONTENT_LENGTH, length);
+            if encoded {
+                response = response.header(header::CONTENT_ENCODING, "gzip");
+            }
+            Ok(response.body(AsyncBody::from(r#"{"login":"alice"}"#))?)
+        });
+        let result = block_on(host.authenticated_login(Some("test"), client.as_ref()));
+        if encoded || length == 1 {
+            assert_eq!(result?, "alice");
+        } else {
+            assert_eq!(
+                result.expect_err("declared length").to_string(),
+                "GitHub response exceeds 16777216 bytes"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn surfaces_timeouts_while_reading_the_body() -> Result<()> {
+    use futures::TryStreamExt as _;
+
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let client = FakeHttpClient::create(|_| async {
+        let stream = futures::stream::iter([
+            Ok(b"{"),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request timed out",
+            )),
+        ]);
+        Ok(Response::new(AsyncBody::from_reader(
+            stream.into_async_read(),
+        )))
+    });
+    let error =
+        block_on(host.authenticated_login(Some("test"), client.as_ref())).expect_err("timeout");
+    assert_eq!(error.to_string(), "request timed out");
+    Ok(())
+}
+
+#[test]
+fn preserves_typed_errors_for_oversized_proxy_pages() -> Result<()> {
+    let provider = Github::new("Work", "https://code.example:9443".parse()?);
+    let host = provider.pull_requests().context("GitHub API")?;
+    let filter = PullRequestFilter {
+        author: Some("alice".into()),
+        ..Default::default()
+    };
+    for status in [401, 404, 422, 429, 403] {
+        let client = FakeHttpClient::create(move |_| async move {
+            let body = "<html>SSO</html>".repeat(5000);
+            let mut response = Response::builder()
+                .status(status)
+                .header(header::CONTENT_LENGTH, body.len());
+            if status == 403 {
+                response = response.header(header::RETRY_AFTER, "90");
+            }
+            Ok(response.body(AsyncBody::from(body))?)
+        });
+        let error = block_on(host.list_pull_requests(
+            &remote(),
+            &filter,
+            None,
+            Some("test"),
+            client.as_ref(),
+        ))
+        .expect_err("proxy error");
+        let origin = match (status, error.downcast::<PullRequestError>()?) {
+            (401, PullRequestError::Authentication { host }) => host,
+            (404 | 422, PullRequestError::NotFound { host }) => host,
+            (403 | 429, PullRequestError::RateLimited { host, retry_after }) => {
+                assert_eq!(
+                    retry_after,
+                    (status == 403).then_some(Duration::from_secs(90))
+                );
+                host
+            }
+            (_, error) => anyhow::bail!("unexpected error for {status}: {error}"),
+        };
+        assert_eq!(origin, "code.example:9443");
     }
     Ok(())
 }

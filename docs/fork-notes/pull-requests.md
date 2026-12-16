@@ -25,8 +25,10 @@ Upstream `Github::from_remote_url` infers only the hostname and assumes HTTPS.
 
 To support renamed private repositories, the client sends authorization on up
 to three redirects within the same API origin and path. It rejects redirects
-and pagination links outside that boundary. It limits each response body to
-16 MiB on success and 64 KiB on error.
+and pagination links outside that boundary. Each request, including each
+redirect hop, has a 30-second timeout. The client skips bodies for errors it
+can identify from the status and headers. It limits other error bodies to
+64 KiB and successful responses to 16 MiB.
 
 Each collection returns one page per call. Pass `next_page` back with the same
 request and the current account's token. Checks load one page each of check

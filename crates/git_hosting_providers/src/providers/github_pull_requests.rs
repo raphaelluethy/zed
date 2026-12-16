@@ -29,6 +29,7 @@ use super::Github;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 3;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct GithubApi<'a> {
     client: &'a dyn HttpClient,
@@ -125,6 +126,7 @@ impl<'a> GithubApi<'a> {
             self.validate_url(&url)?;
             let mut request = Request::get(url.as_str())
                 .follow_redirects(RedirectPolicy::NoFollow)
+                .timeout(REQUEST_TIMEOUT)
                 .header(header::ACCEPT, "application/vnd.github+json");
             if let Some(authorization) = &self.authorization {
                 request = request.header(header::AUTHORIZATION, authorization);
@@ -150,35 +152,20 @@ impl<'a> GithubApi<'a> {
             url.set_fragment(None);
             redirects += 1;
         };
-        let limit = if parts.status.is_success() {
-            MAX_RESPONSE_BYTES
-        } else {
-            MAX_ERROR_BYTES
-        };
-        let mut bytes = Vec::new();
-        body.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
-        ensure!(
-            bytes.len() <= limit,
-            "GitHub response exceeds {limit} bytes"
-        );
         if !parts.status.is_success() {
             // Search rejects inaccessible repositories and out-of-range pages with the same status.
-            if parts.status == HttpStatus::UNPROCESSABLE_ENTITY
-                && cursor.is_none()
-                && endpoint.path().strip_prefix(self.base.path()) == Some("search/issues")
-            {
-                return Err(PullRequestError::NotFound {
-                    host: self.host.clone(),
-                }
-                .into());
-            }
+            let first_search_page = cursor.is_none()
+                && endpoint.path().strip_prefix(self.base.path()) == Some("search/issues");
             return Err(response_error(
                 &self.host,
                 parts.status,
                 &parts.headers,
-                &bytes,
-            ));
+                first_search_page,
+                body,
+            )
+            .await);
         }
+        let bytes = read_body(body, &parts.headers, MAX_RESPONSE_BYTES).await?;
         let value = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid GitHub response for {}", url.path()))?;
         Ok((value, parts.headers, url))
@@ -235,11 +222,46 @@ fn next_link(headers: &HeaderMap, current: &Url) -> Result<Option<Url>> {
     Ok(None)
 }
 
-fn response_error(
+async fn read_body(body: AsyncBody, headers: &HeaderMap, limit: usize) -> Result<Vec<u8>> {
+    let mut initial = 8192;
+    if !headers.contains_key(header::CONTENT_ENCODING)
+        && let Some(length) = headers.get(header::CONTENT_LENGTH)
+        && let Ok(length) = length.to_str()?.parse::<u64>()
+    {
+        ensure!(
+            length <= limit as u64,
+            "GitHub response exceeds {limit} bytes"
+        );
+        initial = length as usize + 1;
+    }
+
+    // read_to_end doubles the allocation just to probe for EOF at the limit.
+    let mut body = body.take(limit as u64 + 1);
+    let mut bytes = vec![0; initial];
+    let mut filled = 0;
+    loop {
+        debug_assert!(bytes.capacity() <= limit + 1);
+        let count = body.read(&mut bytes[filled..]).await?;
+        if count == 0 {
+            bytes.truncate(filled);
+            return Ok(bytes);
+        }
+        filled += count;
+        ensure!(filled <= limit, "GitHub response exceeds {limit} bytes");
+        if filled == bytes.len() {
+            let capacity = (filled * 2).min(limit) + 1;
+            bytes.try_reserve_exact(capacity - filled)?;
+            bytes.resize(capacity, 0);
+        }
+    }
+}
+
+async fn response_error(
     host: &str,
     status: HttpStatus,
     headers: &HeaderMap,
-    body: &[u8],
+    first_search_page: bool,
+    body: AsyncBody,
 ) -> anyhow::Error {
     if status == HttpStatus::UNAUTHORIZED {
         return PullRequestError::Authentication {
@@ -247,55 +269,65 @@ fn response_error(
         }
         .into();
     }
-    if status == HttpStatus::NOT_FOUND {
+    if status == HttpStatus::NOT_FOUND
+        || (first_search_page && status == HttpStatus::UNPROCESSABLE_ENTITY)
+    {
         return PullRequestError::NotFound {
             host: host.to_owned(),
         }
         .into();
     }
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        message: String,
-    }
-    let message = serde_json::from_slice::<ErrorBody>(body)
-        .ok()
-        .map(|error| error.message);
-    let retry_after = headers.get(header::RETRY_AFTER);
     let exhausted = headers
         .get("x-ratelimit-remaining")
         .is_some_and(|value| value == "0");
     if status == HttpStatus::TOO_MANY_REQUESTS
         || (status == HttpStatus::FORBIDDEN
-            && (exhausted
-                || retry_after.is_some()
-                || message.as_ref().is_some_and(|message| {
-                    message
-                        .to_ascii_lowercase()
-                        .contains("secondary rate limit")
-                })))
+            && (exhausted || headers.contains_key(header::RETRY_AFTER)))
     {
-        return PullRequestError::RateLimited {
-            host: host.to_owned(),
-            retry_after: retry_after
-                .and_then(|value| value.to_str().ok()?.parse().ok())
-                .map(Duration::from_secs)
-                .or_else(|| {
-                    let reset = headers
-                        .get("x-ratelimit-reset")?
-                        .to_str()
-                        .ok()?
-                        .parse()
-                        .ok()?;
-                    let reset = UNIX_EPOCH.checked_add(Duration::from_secs(reset))?;
-                    Some(reset.duration_since(SystemTime::now()).unwrap_or_default())
-                }),
-        }
-        .into();
+        return rate_limit_error(host, headers);
     }
-    match message {
-        Some(message) => anyhow::anyhow!("GitHub request to {host} failed ({status}): {message}"),
-        None => anyhow::anyhow!("GitHub request to {host} failed ({status})"),
+
+    #[derive(Deserialize)]
+    struct ErrorBody {
+        message: String,
     }
+    let bytes = match read_body(body, headers, MAX_ERROR_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
+    let Ok(ErrorBody { message }) = serde_json::from_slice(&bytes) else {
+        return anyhow::anyhow!("GitHub request to {host} failed ({status})");
+    };
+    if status == HttpStatus::FORBIDDEN
+        && message
+            .to_ascii_lowercase()
+            .contains("secondary rate limit")
+    {
+        return rate_limit_error(host, headers);
+    }
+    anyhow::anyhow!("GitHub request to {host} failed ({status}): {message}")
+}
+
+fn rate_limit_error(host: &str, headers: &HeaderMap) -> anyhow::Error {
+    let retry_after = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .map(Duration::from_secs)
+        .or_else(|| {
+            let reset = headers
+                .get("x-ratelimit-reset")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()?;
+            let reset = UNIX_EPOCH.checked_add(Duration::from_secs(reset))?;
+            Some(reset.duration_since(SystemTime::now()).unwrap_or_default())
+        });
+    PullRequestError::RateLimited {
+        host: host.to_owned(),
+        retry_after,
+    }
+    .into()
 }
 
 #[derive(Deserialize)]
