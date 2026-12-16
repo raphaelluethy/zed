@@ -35,7 +35,6 @@ Upstream files to check during a sync:
 - `crates/extension_host/src/extension_host.rs` exposes the existing latest-version install as a task. Other callers still detach it. Install All awaits each task and reports failed IDs after trying the rest.
 - `crates/extensions_ui/Cargo.toml` uses `serde_json` to encode connection identities. It and `Cargo.lock` list the workspace dependencies for building a test extension archive in memory.
 - `crates/extensions_ui/src/extensions_ui.rs` registers the workspace observer and handles comma-separated `id:` searches in both local and remote results.
-- `crates/extensions_ui/src/extension_suggestions.rs` shares the existing GPUI test setup and disk installation helper.
 - `docs/src/extensions/installing-extensions.md` explains the prompt and dismissal.
 - `docs/src/reference/all-settings.md` documents the project setting, limit and user opt-out.
 
@@ -43,6 +42,8 @@ The fork's `extension_management/recommendations.rs` coalesces workspace open, w
 
 Only a visible prompt subscribes to `ExtensionsUpdated`. It drops IDs installed elsewhere and closes when none remain. Zed skips IDs the user has set to install automatically and checks `suggest_extensions` again before showing the prompt.
 
-The notification and KV store share a key made from the root path and explicit local, SSH, WSL or Docker identity. Dismiss and Install All close matching prompts in every window. Only one Install All run can hold a given key at a time. Zed reads and writes KV in the background. The saved value is the sorted, deduplicated list of valid recommended IDs, including installed ones. Installing one extension therefore leaves a dismissal intact.
+The notification and KV store share a key made from the root path and explicit local, SSH, WSL or Docker identity. Dismiss and Install All close matching prompts in every window. Zed reads and writes KV in the background. The saved value is the sorted, deduplicated list of valid recommended IDs, including installed ones. Installing one extension therefore leaves a dismissal intact.
+
+A per-project guard prevents overlapping Install All runs across windows. Serial installs wait for each index reload, so N successful installs cost N index rebuilds.
 
 `extension_management.rs` limits lists to 100 entries. The gallery API doesn't search multiple exact IDs in one query, so for multiple IDs View Extensions fetches versions in batches of four and shows each ID's latest compatible release. Single IDs still use upstream's search. Neither path runs an update check.

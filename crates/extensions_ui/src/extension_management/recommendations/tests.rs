@@ -1,6 +1,6 @@
 use super::*;
-use crate::extension_suggestions::tests::{init_test, install_extension_on_disk};
 use async_compression::futures::bufread::GzipEncoder;
+use extension::ExtensionHostProxy;
 use futures::AsyncReadExt;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use http_client::{HttpClient as _, Response};
@@ -9,8 +9,77 @@ use project::{
     trusted_worktrees::{self, PathTrust, TrustedWorktrees},
 };
 use serde_json::json;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 use util::{path, test::TempTree};
+
+#[derive(Clone, Default)]
+pub(super) struct KvReadCounter(Arc<AtomicUsize>);
+
+impl Global for KvReadCounter {}
+
+impl KvReadCounter {
+    pub(super) fn record(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+    cx.update(|cx| {
+        let state = AppState::test(cx);
+        // Watching a missing directory falls back to polling on a timer the tests never reach.
+        let installed_dir = paths::extensions_dir().join("installed");
+        cx.foreground_executor()
+            .block_on(state.fs.create_dir(&installed_dir))
+            .expect("create installed extensions directory");
+        AppState::set_global(state.clone(), cx);
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| {
+                content
+                    .extension
+                    .auto_install_extensions
+                    .insert("html".into(), false);
+            });
+        });
+        cx.set_global(db::AppDatabase::test_new());
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        extension::init(cx);
+        extension_host::init(
+            Arc::new(ExtensionHostProxy::new()),
+            state.fs.clone(),
+            state.client.clone(),
+            state.managed_resources.clone(),
+            cx,
+        );
+        editor::init(cx);
+        crate::init(cx);
+        state
+    })
+}
+
+async fn install_extension_on_disk(id: &str, state: &AppState, cx: &mut TestAppContext) {
+    state
+        .fs
+        .as_fake()
+        .insert_tree(
+            paths::extensions_dir().join("installed").join(id),
+            json!({
+                "extension.toml": format!(
+                    "id = '{id}'\nname = '{id}'\nversion = '0.0.1'\nschema_version = 1\n"
+                ),
+            }),
+        )
+        .await;
+    advance(cx, extension_host::RELOAD_DEBOUNCE_DURATION);
+    assert!(cx.read(|cx| {
+        ExtensionStore::global(cx)
+            .read(cx)
+            .installed_extensions()
+            .contains_key(id)
+    }));
+}
 
 async fn recommend(state: &AppState, ids: &[&str]) {
     let settings = json!({"recommended_extensions": ids}).to_string();
@@ -104,6 +173,58 @@ fn button_position(label: &str, cx: &mut VisualTestContext) -> gpui::Point<gpui:
             px((bounds.y0 + bounds.y1) as f32 / 2.),
         )
     })
+}
+
+#[gpui::test]
+async fn startup_without_recommendations_skips_the_index_and_kv(cx: &mut TestAppContext) {
+    let reads = KvReadCounter::default();
+    cx.set_global(reads.clone());
+    let state = cx.update(|cx| {
+        let state = AppState::test(cx);
+        super::init(cx);
+        state
+    });
+    state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/project"), json!({}))
+        .await;
+    let (workspace, cx) = open(&state, cx).await;
+    advance(cx, DEBOUNCE);
+    assert!(cx.update(|_, cx| ExtensionStore::try_global(cx).is_none()));
+    assert_eq!(reads.0.load(Ordering::Relaxed), 0);
+    assert!(!offered(&workspace, cx));
+}
+
+#[gpui::test]
+async fn unrelated_settings_changes_do_not_repeat_viewed_recommendations(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    let reads = KvReadCounter::default();
+    cx.set_global(reads.clone());
+    recommend(&state, &["emmet"]).await;
+    let (workspace, cx) = open(&state, cx).await;
+    advance(cx, DEBOUNCE);
+    assert_eq!(reads.0.load(Ordering::Relaxed), 1);
+    state
+        .client
+        .http_client()
+        .as_fake()
+        .replace_handler(|_, _| async { Ok(Response::new(r#"{"data":[]}"#.into())) });
+    click("View Extensions", cx);
+    assert!(!offered(&workspace, cx));
+    state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/project"),
+            json!({
+                ".zed": {"settings.json": r#"{"recommended_extensions":["emmet"],"tab_size":2}"#}
+            }),
+        )
+        .await;
+    advance(cx, DEBOUNCE);
+    assert!(!offered(&workspace, cx));
+    assert_eq!(reads.0.load(Ordering::Relaxed), 1);
 }
 
 #[gpui::test]

@@ -55,6 +55,11 @@ pub(crate) fn init(cx: &mut App) {
         let observer = project.read(cx).settings_observer().clone();
         let checked = Rc::new(RefCell::new(BTreeMap::default()));
         let pending = Rc::new(Cell::new(check(checked.clone(), cx)));
+        cx.on_release({
+            let pending = pending.clone();
+            move |_, _| pending.set(Task::ready(()))
+        })
+        .detach();
         cx.subscribe(project, {
             let checked = checked.clone();
             let pending = pending.clone();
@@ -149,8 +154,16 @@ fn check(checked: Rc<RefCell<CheckedLists>>, cx: &mut Context<Workspace>) -> Tas
             }
             let database = cx.update(|cx| KeyValueStore::global(cx));
             let key = list.key.clone();
+            #[cfg(test)]
+            let reads = cx.update(|cx| cx.try_global::<tests::KvReadCounter>().cloned());
             let Some(saved) = cx
-                .background_spawn(async move { database.read_kvp(&key).log_err() })
+                .background_spawn(async move {
+                    #[cfg(test)]
+                    if let Some(reads) = reads {
+                        reads.record();
+                    }
+                    database.read_kvp(&key).log_err()
+                })
                 .await
             else {
                 continue;

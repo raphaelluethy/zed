@@ -994,7 +994,7 @@ impl ExtensionStore {
         let schema_versions = schema_version_range();
         let wasm_api_versions = wasm_api_version_range(ReleaseChannel::global(cx));
 
-        let url = match self
+        let Some(url) = self
             .http_client
             .build_zed_api_url(
                 &format!("/extensions/{extension_id}/download"),
@@ -1008,10 +1008,9 @@ impl ExtensionStore {
                     ("max_wasm_api_version", &wasm_api_versions.end().to_string()),
                 ],
             )
-            .context("building extension download URL")
-        {
-            Ok(url) => url,
-            Err(error) => return Task::ready(Err(error)),
+            .log_err()
+        else {
+            return Task::ready(Err(anyhow!("failed to build extension download URL")));
         };
 
         self.install_or_upgrade_extension_at_endpoint(

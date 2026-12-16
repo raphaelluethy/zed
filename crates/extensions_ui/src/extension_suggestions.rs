@@ -249,7 +249,7 @@ fn disable_extension_suggestions(cx: &mut App) {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use extension::ExtensionHostProxy;
     use extension_host::RELOAD_DEBOUNCE_DURATION;
@@ -790,7 +790,7 @@ pub(crate) mod tests {
         assert_eq!(notification_ids(&workspace, cx), Vec::new());
     }
 
-    pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+    fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         cx.update(|cx| {
             let app_state = AppState::test(cx);
             // The extension store watches this directory, and watching a missing
@@ -828,7 +828,7 @@ pub(crate) mod tests {
         install_extension_on_disk(EMMET_EXTENSION_ID, app_state, cx).await;
     }
 
-    pub(crate) async fn install_extension_on_disk(
+    async fn install_extension_on_disk(
         extension_id: &str,
         app_state: &Arc<AppState>,
         cx: &mut TestAppContext,
