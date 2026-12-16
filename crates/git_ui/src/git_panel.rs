@@ -9060,6 +9060,11 @@ impl GitPanel {
                             .size(LabelSize::Small),
                     ),
             )
+            .when(section == Section::Conflict, |row| {
+                row.children(crate::conflict_resolution::resolve_button(
+                    self.project.read(cx),
+                ))
+            })
             .when(file_count > 0, |this| {
                 this.child(Chip::new(file_count.to_string()).label_color(Color::Muted))
             })
