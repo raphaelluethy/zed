@@ -89,6 +89,7 @@ pub struct FakeGitRepositoryState {
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
+    pub stash_paths_calls: Vec<(Vec<RepoPath>, Option<String>)>,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
@@ -123,6 +124,7 @@ impl FakeGitRepositoryState {
             commit_data: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
+            stash_paths_calls: Vec::new(),
             fetches: Arc::default(),
             commit_template: None,
         }
@@ -1270,11 +1272,14 @@ impl GitRepository for FakeGitRepository {
 
     fn stash_paths(
         &self,
-        _paths: Vec<RepoPath>,
-        _message: Option<String>,
+        paths: Vec<RepoPath>,
+        message: Option<String>,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        unimplemented!()
+        self.with_state_async(false, move |state| {
+            state.stash_paths_calls.push((paths, message));
+            Ok(())
+        })
     }
 
     fn stash_staged(
