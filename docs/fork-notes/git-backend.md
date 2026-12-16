@@ -17,9 +17,12 @@ uncapped.
 Upstream files to check during a sync:
 
 - `crates/git/src/repository.rs` adds the `ForkGitOperations` supertrait and
-  loads the real implementation and its tests. `load_commit` and
-  `load_range_diff` share the raw diff parser and `cat-file --batch` loop.
-  Only `load_commit` checks for shallow boundaries.
+  loads the real implementation and its tests. The fork shares the raw diff
+  parser and binary detection but owns its `cat-file --batch` loop so it can
+  enforce the byte limit before allocation and skip `cat-file` for blob-free diffs.
+  When upstream changes `load_commit`, `load_commit_object` or `read_commit_blob`,
+  check `load_range_files` in `repository/fork_operations.rs` and run
+  `cargo test -p git range_diff_matches_load_commit` to compare both readers.
 - `crates/fs/src/fake_git_repo.rs` loads the fake implementation for tests.
 - `crates/project/src/git_store.rs` loads the local repository methods and
   their tests. Mutations use the existing job queue and request a status scan.

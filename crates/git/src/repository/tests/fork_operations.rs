@@ -14,6 +14,20 @@ fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepos
     (directory, repository)
 }
 
+fn set_gitlink(path: &Path, commit: &str) {
+    git_command(
+        path,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            crate::commit::GITLINK_MODE,
+            commit,
+            "modules/example",
+        ],
+    );
+}
+
 #[gpui::test]
 async fn hard_reset_moves_branch_and_discards_staged_and_unstaged_changes(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
@@ -166,26 +180,13 @@ async fn range_diff_compares_branch_tips_instead_of_the_merge_base(cx: &mut Test
 async fn range_diff_splits_renames_and_includes_mode_and_gitlink_changes(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
-    let set_gitlink = |commit: &str| {
-        git_command(
-            path,
-            [
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                crate::commit::GITLINK_MODE,
-                commit,
-                "modules/example",
-            ],
-        );
-    };
     fs::write(path.join("before"), "moved\n").expect("write file to rename");
     git_command(path, ["add", "before"]);
-    set_gitlink("1111111111111111111111111111111111111111");
+    set_gitlink(path, "1111111111111111111111111111111111111111");
     git_command(path, ["commit", "-m", "base"]);
     git_command(path, ["mv", "before", "after"]);
     git_command(path, ["update-index", "--chmod=+x", "tracked"]);
-    set_gitlink("2222222222222222222222222222222222222222");
+    set_gitlink(path, "2222222222222222222222222222222222222222");
     git_command(path, ["commit", "-m", "head"]);
 
     let diff = repository
@@ -243,18 +244,116 @@ async fn range_budget_counts_both_sides_across_files(cx: &mut TestAppContext) {
         .load_range_diff_with_limit("HEAD^".into(), "HEAD".into(), 15)
         .await
         .expect("exactly at budget");
+    assert_eq!(range.files.len(), 2);
+}
+
+#[gpui::test]
+async fn range_diff_matches_load_commit(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("deleted"), "gone\n").expect("write deleted file");
+    fs::write(path.join("link"), "regular file\n").expect("write regular file");
+    git_command(path, ["add", "."]);
+    set_gitlink(path, &git_command_output(path, ["rev-parse", "HEAD"]));
+    git_command(path, ["commit", "-m", "base"]);
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+    let target = git_command_output(path, ["rev-parse", "HEAD:tracked"]);
+
+    fs::write(path.join("tracked"), "edited\n").expect("edit tracked file");
+    fs::write(path.join("binary"), b"data\0bytes").expect("write binary file");
+    fs::write(path.join("latin1"), b"caf\xe9\n").expect("write non-UTF-8 file");
+    git_command(path, ["rm", "deleted"]);
+    git_command(path, ["add", "."]);
+    git_command(
+        path,
+        ["update-index", "--cacheinfo", "120000", &target, "link"],
+    );
+    set_gitlink(path, &base);
+    git_command(path, ["commit", "-m", "mixed changes"]);
+
+    let range = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect("read range");
     let commit = repository
         .load_commit("HEAD".into(), false, cx.to_async())
         .await
         .expect("read single commit");
-    assert_eq!(range.files.len(), 2);
-    assert_eq!(commit.files.len(), 2);
+    assert_eq!(commit.files.len(), 6);
+    assert_eq!(range.files.len(), commit.files.len());
+    assert_eq!(range.is_shallow_boundary, commit.is_shallow_boundary);
     for (actual, expected) in range.files.iter().zip(&commit.files) {
         assert_eq!(actual.path, expected.path);
         assert_eq!(actual.old_content, expected.old_content);
         assert_eq!(actual.new_content, expected.new_content);
         assert_eq!(actual.is_binary, expected.is_binary);
     }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn range_diff_only_starts_cat_file_for_blobs_and_checks_its_exit(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, mut repository) = setup_repository(cx);
+    let path = directory.path();
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+    set_gitlink(path, &base);
+    git_command(path, ["commit", "-m", "gitlink only"]);
+    let wrapper = path.join("git-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = cat-file ]; then
+        echo started >> cat-file-log
+        if [ -f truncate ]; then
+            read -r oid
+            printf '8\nshort'
+            exit 0
+        fi
+        git "$@" || exit $?
+        exit 42
+    fi
+done
+exec git "$@"
+"#,
+    )
+    .expect("write git wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make wrapper executable");
+    repository.any_git_binary_path = wrapper;
+
+    for (base, count) in [("HEAD", 0), ("HEAD~1", 1)] {
+        let range = repository
+            .load_range_diff(base.into(), "HEAD".into())
+            .await
+            .expect("read without cat-file");
+        assert_eq!(range.files.len(), count);
+    }
+    let log = path.join("cat-file-log");
+    assert!(!log.exists());
+    fs::write(path.join("tracked"), "changed\n").expect("edit tracked file");
+    git_command(path, ["commit", "-m", "edit", "--", "tracked"]);
+    let error = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect_err("cat-file failed after returning both blobs");
+    assert!(error.to_string().contains("42"));
+    assert_eq!(fs::read_to_string(log).expect("cat-file log"), "started\n");
+
+    fs::write(path.join("truncate"), "").expect("request truncated output");
+    let error = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect_err("unexpected EOF during a blob");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .expect("read error")
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
 }
 
 #[gpui::test]

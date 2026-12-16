@@ -43,7 +43,6 @@ use util::{ResultExt, paths};
 use uuid::Uuid;
 
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
-use fork_operations::RangeDiffBudget;
 pub use fork_operations::{ForkGitOperations, RangeDiffTooLarge};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
@@ -575,7 +574,6 @@ async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
     info_line: &mut String,
     newline: &mut [u8; 1],
-    budget: Option<&mut RangeDiffBudget>,
 ) -> Result<LoadedCommitObject> {
     info_line.clear();
     stdout.read_line(info_line).await?;
@@ -584,9 +582,6 @@ async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
         .trim_end()
         .parse()
         .with_context(|| format!("invalid object size output from cat-file {info_line}"))?;
-    if let Some(budget) = budget {
-        budget.charge(len)?;
-    }
 
     let mut bytes = vec![0; len];
     stdout.read_exact(&mut bytes).await?;
@@ -605,7 +600,6 @@ async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
     stdout: &mut R,
     info_line: &mut String,
     newline: &mut [u8; 1],
-    budget: Option<&mut RangeDiffBudget>,
 ) -> Result<Option<LoadedCommitObject>> {
     match object {
         Some(object) if object.kind == CommitDiffObjectKind::Gitlink => {
@@ -614,102 +608,9 @@ async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
                 is_binary: false,
             }))
         }
-        Some(_) => Ok(Some(
-            read_commit_blob(stdout, info_line, newline, budget).await?,
-        )),
+        Some(_) => Ok(Some(read_commit_blob(stdout, info_line, newline).await?)),
         None => Ok(None),
     }
-}
-
-async fn load_raw_diff(
-    git: &GitBinary,
-    output: &[u8],
-    mut budget: Option<RangeDiffBudget>,
-) -> Result<CommitDiff> {
-    let raw_diff = String::from_utf8_lossy(output);
-    let changes = parse_git_diff_raw(&raw_diff);
-
-    let mut command = git.build_command(&["cat-file", "--batch=%(objectsize)"]);
-    if budget.is_some() {
-        // A range read can stop mid-blob, even when the caller is still waiting.
-        command.stderr(Stdio::null()).kill_on_drop(true);
-    } else {
-        command.stderr(Stdio::piped());
-    }
-    let mut cat_file_process = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("starting git cat-file process")?;
-
-    let mut files = Vec::<CommitFile>::new();
-    let stdin = cat_file_process
-        .stdin
-        .take()
-        .context("git cat-file process has no stdin")?;
-    let stdout = cat_file_process
-        .stdout
-        .take()
-        .context("git cat-file process has no stdout")?;
-    let mut stdin = BufWriter::with_capacity(512, stdin);
-    let mut stdout = BufReader::new(stdout);
-    let mut info_line = String::new();
-    let mut newline = [b'\0'];
-    for change in changes {
-        let change = change?;
-        let path = change.path;
-        // Git outputs `/`-delimited paths even on Windows.
-        let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
-            continue;
-        };
-
-        let objects = [change.new_object, change.old_object];
-        let mut has_blobs = false;
-        for object in objects.iter().flatten() {
-            if object.kind == CommitDiffObjectKind::Blob {
-                stdin.write_all(object.oid.as_bytes()).await?;
-                stdin.write_all(b"\n").await?;
-                has_blobs = true;
-            }
-        }
-        if has_blobs {
-            stdin.flush().await?;
-        }
-
-        let [new_object, old_object] = objects;
-        let new_object = load_commit_object(
-            new_object,
-            &mut stdout,
-            &mut info_line,
-            &mut newline,
-            budget.as_mut(),
-        )
-        .await?;
-        let old_object = load_commit_object(
-            old_object,
-            &mut stdout,
-            &mut info_line,
-            &mut newline,
-            budget.as_mut(),
-        )
-        .await?;
-        let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
-            || old_object.as_ref().is_some_and(|object| object.is_binary);
-        let new_content = new_object.map(|object| object.content);
-        let old_content = old_object.map(|object| object.content);
-
-        files.push(CommitFile {
-            path: RepoPath(Arc::from(rel_path)),
-            old_content,
-            new_content,
-            is_binary,
-        })
-    }
-
-    Ok(CommitDiff {
-        files,
-        is_shallow_boundary: false,
-    })
 }
 
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
@@ -1602,7 +1503,75 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&show_output.stderr)
             );
 
-            load_raw_diff(&git, &show_output.stdout, None).await
+            let show_stdout = String::from_utf8_lossy(&show_output.stdout);
+            let changes = parse_git_diff_raw(&show_stdout);
+
+            let mut cat_file_process = git
+                .build_command(&["cat-file", "--batch=%(objectsize)"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("starting git cat-file process")?;
+
+            let mut files = Vec::<CommitFile>::new();
+            let stdin = cat_file_process
+                .stdin
+                .take()
+                .context("git cat-file process has no stdin")?;
+            let stdout = cat_file_process
+                .stdout
+                .take()
+                .context("git cat-file process has no stdout")?;
+            let mut stdin = BufWriter::with_capacity(512, stdin);
+            let mut stdout = BufReader::new(stdout);
+            let mut info_line = String::new();
+            let mut newline = [b'\0'];
+            for change in changes {
+                let change = change?;
+                let path = change.path;
+                // git-show outputs `/`-delimited paths even on Windows.
+                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+                    continue;
+                };
+
+                let objects = [change.new_object, change.old_object];
+                let mut has_blobs = false;
+                for object in objects.iter().flatten() {
+                    if object.kind == CommitDiffObjectKind::Blob {
+                        stdin.write_all(object.oid.as_bytes()).await?;
+                        stdin.write_all(b"\n").await?;
+                        has_blobs = true;
+                    }
+                }
+                if has_blobs {
+                    stdin.flush().await?;
+                }
+
+                let [new_object, old_object] = objects;
+                let new_object =
+                    load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline)
+                        .await?;
+                let old_object =
+                    load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline)
+                        .await?;
+                let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
+                    || old_object.as_ref().is_some_and(|object| object.is_binary);
+                let new_content = new_object.map(|object| object.content);
+                let old_content = old_object.map(|object| object.content);
+
+                files.push(CommitFile {
+                    path: RepoPath(Arc::from(rel_path)),
+                    old_content,
+                    new_content,
+                    is_binary,
+                })
+            }
+
+            Ok(CommitDiff {
+                files,
+                is_shallow_boundary: false,
+            })
         })
         .boxed()
     }
@@ -4479,7 +4448,6 @@ fn git_bool_is_false(value: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     mod fork_operations;
-
     use std::{
         ffi::{OsStr, OsString},
         fs,
@@ -4913,7 +4881,6 @@ mod tests {
                 &mut smol::io::Cursor::new(output),
                 &mut String::new(),
                 &mut [0],
-                None,
             ))
             .unwrap();
 

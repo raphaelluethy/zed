@@ -10,13 +10,13 @@ pub struct RangeDiffTooLarge {
     pub limit_bytes: u64,
 }
 
-pub(super) struct RangeDiffBudget {
+struct RangeDiffBudget {
     total_bytes: u64,
     limit_bytes: u64,
 }
 
 impl RangeDiffBudget {
-    pub(super) fn charge(&mut self, bytes: usize) -> Result<()> {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
         self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
         if self.total_bytes > self.limit_bytes {
             return Err(RangeDiffTooLarge {
@@ -139,7 +139,97 @@ impl RealGitRepository {
                 total_bytes: 0,
                 limit_bytes,
             };
-            load_raw_diff(&git, &output.stdout, Some(budget)).await
+            load_range_files(&git, &output.stdout, budget).await
         })
     }
+}
+
+async fn load_range_files(
+    git: &GitBinary,
+    output: &[u8],
+    mut budget: RangeDiffBudget,
+) -> Result<CommitDiff> {
+    let mut files = Vec::new();
+    let mut batch = None;
+    let mut info_line = String::new();
+    let raw_diff = String::from_utf8_lossy(output);
+    for change in parse_git_diff_raw(&raw_diff) {
+        let change = change?;
+        let Some(path) = RelPath::from_unix_str(change.path).log_err() else {
+            continue;
+        };
+        let file = files.push_mut(CommitFile {
+            path: RepoPath(Arc::from(path)),
+            old_content: None,
+            new_content: None,
+            is_binary: false,
+        });
+        let mut blobs = SmallVec::<[_; 2]>::new();
+        for (object, content) in [
+            (change.new_object, &mut file.new_content),
+            (change.old_object, &mut file.old_content),
+        ] {
+            let Some(object) = object else { continue };
+            match object.kind {
+                CommitDiffObjectKind::Gitlink => {
+                    *content = Some(format!("Subproject commit {}\n", object.oid).into_bytes());
+                }
+                CommitDiffObjectKind::Blob => blobs.push((object.oid, content)),
+            }
+        }
+
+        if blobs.is_empty() {
+            continue;
+        }
+        let (_, stdin, stdout) = match &mut batch {
+            Some(batch) => batch,
+            None => {
+                let mut child = git
+                    .build_command(&["cat-file", "--batch=%(objectsize)"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .context("starting git cat-file process")?;
+                let stdin = child.stdin.take().context("git cat-file has no stdin")?;
+                let stdout = child.stdout.take().context("git cat-file has no stdout")?;
+                batch.insert((
+                    child,
+                    BufWriter::with_capacity(512, stdin),
+                    BufReader::new(stdout),
+                ))
+            }
+        };
+        for (oid, _) in &blobs {
+            stdin.write_all(oid.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        stdin.flush().await?;
+        for (_, content) in blobs {
+            info_line.clear();
+            stdout.read_line(&mut info_line).await?;
+            let len = info_line
+                .trim_end()
+                .parse()
+                .with_context(|| format!("invalid object size output from cat-file {info_line}"))?;
+            budget.charge(len)?;
+            let mut bytes = vec![0; len];
+            stdout.read_exact(&mut bytes).await?;
+            stdout.read_exact(&mut [0]).await?;
+            file.is_binary |=
+                is_binary_content(&bytes) || decode_byte_header(&bytes).1 == ByteContent::Binary;
+            *content = Some(bytes);
+        }
+    }
+    if let Some((mut child, stdin, stdout)) = batch {
+        drop(stdin);
+        drop(stdout);
+        let status = child.status().await?;
+        anyhow::ensure!(status.success(), "git cat-file failed: {status}");
+    }
+    Ok(CommitDiff {
+        files,
+        is_shallow_boundary: false,
+    })
 }
