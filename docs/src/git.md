@@ -32,6 +32,14 @@ In the panel you can see the state of your project at a glance: which repository
 
 Zed monitors your repository so that changes you make on the command line are instantly reflected.
 
+### Git Explorer {#git-explorer}
+
+Open **Explorer** next to **History** in the Git Panel to browse the active repository. Under **Local**, a checkmark marks the current branch. A globe means a remote has a branch with the same name or the branch tracks an existing remote branch. **Remote** groups branches by remote.
+
+Click a branch to reveal its latest commit in the Git Graph without checking it out. Focus stays in Explorer so you can keep browsing. Click a [worktree](#git-worktrees) to switch to it or a [stash](#stash-diff-view) to view its diff. Guests in a shared project can't switch worktrees.
+
+Use the up and down arrows to move between rows, left and right to collapse and expand folders, and {#kb menu::Confirm} to open a row. The filter matches parts of full branch names, worktree paths, and stash messages, even inside collapsed folders. Clear the filter to return to the tree.
+
 ### Configuration
 
 Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to customize Git behavior. Settings are spread across two pages:
