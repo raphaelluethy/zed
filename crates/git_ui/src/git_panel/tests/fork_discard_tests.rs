@@ -110,6 +110,36 @@ async fn bulk_trash_requires_confirmation_and_offers_undo(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn conflicted_selection_stops_before_confirmation(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(enable_backup);
+    let (fs, panel, mut cx) =
+        setup_git_panel_with_index_contents(cx, &[], &[], json!({".git": {}, "conflict": "local"}))
+            .await;
+    let status = FileStatus::Unmerged(UnmergedStatus {
+        first_head: UnmergedStatusCode::Updated,
+        second_head: UnmergedStatusCode::Updated,
+    });
+    panel.update_in(&mut cx, |panel, window, cx| {
+        let entry = GitStatusEntry {
+            repo_path: repo_path("conflict"),
+            status,
+            staging: status.staging(),
+            diff_stat: None,
+        };
+        panel.revert_entries(
+            vec![DiscardTarget::new(entry, DiscardScope::All)],
+            false,
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(worktree_and_index(&fs, "conflict").await.0, "local");
+}
+
+#[gpui::test]
 async fn backup_failure_never_falls_back_to_discard(cx: &mut TestAppContext) {
     init_test(cx);
     cx.update(enable_backup);
