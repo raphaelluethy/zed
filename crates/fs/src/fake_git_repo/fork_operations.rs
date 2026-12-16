@@ -234,7 +234,7 @@ impl FakeGitRepositoryState {
 }
 
 impl FakeGitRepository {
-    fn start_operation(
+    pub(super) fn start_operation(
         &self,
         operation: GitOperation,
         revisions: Vec<String>,

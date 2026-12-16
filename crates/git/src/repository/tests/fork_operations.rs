@@ -1,6 +1,6 @@
 use super::*;
 
-fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepository) {
+pub(super) fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepository) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("create repository directory");
     let path = directory.path();
@@ -71,7 +71,7 @@ async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
     );
 }
 
-fn operation_environment() -> Arc<HashMap<String, String>> {
+pub(super) fn operation_environment() -> Arc<HashMap<String, String>> {
     Arc::new(HashMap::from_iter([
         ("GIT_CONFIG_GLOBAL".into(), String::new()),
         ("GIT_CONFIG_SYSTEM".into(), String::new()),
@@ -90,7 +90,7 @@ fn create_topic(path: &Path) {
     git_command(path, ["checkout", "main"]);
 }
 
-fn diverge(path: &Path) {
+pub(super) fn diverge(path: &Path) {
     create_topic(path);
     fs::write(path.join("tracked"), "main\n").expect("write main");
     git_command(path, ["commit", "-am", "main change"]);

@@ -102,7 +102,7 @@ impl BlobBudget {
     }
 }
 
-pub trait ForkGitOperations {
+pub trait ForkGitOperations: ForkRebase {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
     fn merge(
@@ -354,7 +354,7 @@ impl RealGitRepository {
             .boxed()
     }
 
-    fn start_operation(
+    pub(super) fn start_operation(
         &self,
         operation: GitOperation,
         revisions: Vec<String>,
@@ -376,7 +376,10 @@ impl RealGitRepository {
                     operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let mut command = git.build_command(&[operation.command(), "--no-edit"]);
+                let mut command = git.build_command(&[operation.command()]);
+                if operation != GitOperation::Rebase {
+                    command.arg("--no-edit");
+                }
                 command.args(revisions);
                 git.run_operation(command, None).await
             })
@@ -594,7 +597,11 @@ impl GitBinary {
         mut command: util::command::Command,
         previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = command.env("GIT_EDITOR", "true").output().await?;
+        let output = command
+            .env("GIT_EDITOR", "true")
+            .kill_on_drop(true)
+            .output()
+            .await?;
         let active = operation_in_progress(&self.git_directory)?;
         if output.status.success() {
             return Ok(if active.is_some() {

@@ -1,6 +1,7 @@
 mod conflict_set;
 pub mod diff_buffer_list;
 mod fork_operations;
+mod fork_rebase;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
@@ -12038,6 +12039,7 @@ fn blame_entry_for_rows(
 #[cfg(test)]
 mod tests {
     mod fork_operations;
+    mod fork_rebase;
 
     use super::*;
     use crate::Project;

@@ -52,7 +52,7 @@ impl Repository {
         Some(receiver)
     }
 
-    fn local_mutation<T: Send + 'static>(
+    pub(super) fn local_mutation<T: Send + 'static>(
         &mut self,
         description: &'static str,
         status: SharedString,
