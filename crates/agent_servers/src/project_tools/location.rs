@@ -180,15 +180,34 @@ pub(super) fn position(
     }
     let (offset, note) = match (column, symbol) {
         (_, Some(symbol)) => {
-            let occurrences = line_text
+            let mut occurrences = line_text
                 .match_indices(symbol)
                 .map(|(offset, _)| (offset, line_text[..offset].chars().count() as u32 + 1))
                 .collect::<Vec<_>>();
-            // min_by_key keeps the first of equally near occurrences.
+            // Prefer whole identifiers, so "value" doesn't match inside "format_value".
+            let is_word = |character: char| character.is_alphanumeric() || character == '_';
+            let whole = occurrences
+                .iter()
+                .copied()
+                .filter(|(offset, _)| {
+                    (!symbol.starts_with(is_word) || !line_text[..*offset].ends_with(is_word))
+                        && (!symbol.ends_with(is_word)
+                            || !line_text[offset + symbol.len()..].starts_with(is_word))
+                })
+                .collect::<Vec<_>>();
+            if !whole.is_empty() {
+                occurrences = whole;
+            }
+            let length = symbol.chars().count() as u32;
+            // A column inside an occurrence selects it; min_by_key keeps the first of ties.
             let (offset, used_column) = match column {
-                Some(column) => occurrences
-                    .iter()
-                    .min_by_key(|(_, occurrence)| occurrence.abs_diff(column)),
+                Some(column) => occurrences.iter().min_by_key(|(_, start)| {
+                    let end = start + length - 1;
+                    (
+                        column.saturating_sub(end).max(start.saturating_sub(column)),
+                        start.abs_diff(column),
+                    )
+                }),
                 None => occurrences.first(),
             }
             .copied()
@@ -364,6 +383,12 @@ mod tests {
                 position(buffer, 1, Some(19), Some("value")).expect("column off by two");
             assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 20));
         });
+        let buffer = cx.new(|cx| Buffer::local("let long_name = long_name;", cx));
+        buffer.read_with(cx, |buffer, _| {
+            let (anchor, _) =
+                position(buffer, 1, Some(12), Some("long_name")).expect("column inside symbol");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 4));
+        });
     }
 
     #[gpui::test]
@@ -377,6 +402,12 @@ mod tests {
                 note.as_deref(),
                 Some("Used \"value\" at column 4. It also occurs at column 12 on line 1.")
             );
+        });
+        let buffer = cx.new(|cx| Buffer::local("fn format_value(value: usize)", cx));
+        buffer.read_with(cx, |buffer, _| {
+            let (anchor, note) = position(buffer, 1, None, Some("value")).expect("whole word");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 16));
+            assert_eq!(note, None);
         });
     }
 }
