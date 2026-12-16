@@ -8165,6 +8165,7 @@ impl GitPanel {
         }
         self.hide_explorer(cx);
         self.active_tab = tab;
+        self.activation_focus_handle(cx).focus(window, cx);
         match tab {
             GitPanelTab::Explorer => self.open_explorer(window, cx),
             GitPanelTab::History => {
@@ -8176,7 +8177,6 @@ impl GitPanel {
                 self._repo_subscriptions.clear();
             }
         }
-        self.activation_focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 

@@ -61,8 +61,7 @@ Upstream files to check during a sync:
 
 - `crates/git_ui/src/git_panel.rs` adds the tab, action, focus routing, dock
   visibility hook and test module. History must test for its own tab explicitly.
-  In `set_active_tab`, keep the focus call after the match so Explorer creates
-  its focus handle before the panel uses it. Branch mode still belongs to Changes.
+  Branch mode still belongs to Changes.
 - `crates/git_ui/src/git_graph.rs` lets Explorer reveal a commit without moving
   focus, including when the selected commit has scrolled out of view. Existing
   callers keep the original focus behavior.

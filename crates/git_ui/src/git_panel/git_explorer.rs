@@ -792,15 +792,17 @@ impl GitPanel {
         self.set_commit_history(CommitHistory::Loading, cx);
         self._repo_subscriptions.clear();
         if self.explorer.is_none() {
-            self.explorer = Some(cx.new(|cx| {
+            let explorer = cx.new(|cx| {
                 GitExplorer::new(self.project.clone(), self.workspace.clone(), window, cx)
-            }));
+            });
             cx.on_focus(&self.focus_handle, window, |this, window, cx| {
                 if let Some(focus) = this.explorer_focus_handle(cx) {
                     focus.focus(window, cx);
                 }
             })
             .detach();
+            explorer.focus_handle(cx).focus(window, cx);
+            self.explorer = Some(explorer);
         }
     }
 

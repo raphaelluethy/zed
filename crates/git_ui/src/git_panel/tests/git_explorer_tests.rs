@@ -64,6 +64,18 @@ async fn clicking_active_tab_keeps_navigation_in_explorer(cx: &mut TestAppContex
         panel.read_with(cx, |panel, _| panel.selected_entry),
         changes_selection
     );
+    let explorer_selection = explorer.read_with(cx, |explorer, _| explorer.selection_for_test());
+    cx.dispatch_action(ActivateChangesTab);
+    draw_panel_frames(cx);
+    cx.simulate_keystrokes("down");
+    assert_ne!(
+        panel.read_with(cx, |panel, _| panel.selected_entry),
+        changes_selection
+    );
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
+        explorer_selection
+    );
 }
 
 #[gpui::test]
