@@ -57,9 +57,9 @@ for the first result. Editing the query, switching tabs, moving the selection
 or closing the modal cancels that wait. File Finder's create suggestion never
 counts as a result.
 
-All uses one row height because `uniform_list` measures a single row and
-symbol locations need a second line. Single-source tabs use the source's
-natural row height.
+The All tab uses one-line rows until it has symbol matches. Then every row
+grows to fit the second line for symbol locations because `uniform_list`
+measures a single row. Single-source tabs use the source's natural row height.
 
 Check these upstream files when syncing. Counts include tests:
 
@@ -69,14 +69,14 @@ Check these upstream files when syncing. Counts include tests:
   `crates/zed/src/zed.rs` lists `search_everywhere` in the action namespace
   test (one line).
 - `crates/command_palette/src/command_palette.rs` keeps the standalone
-  palette's eager usage lookup and synchronous first result (+10/−6). The
+  palette's eager usage lookup and synchronous first result (+12/−5). The
   `use_command_history` guard moved from `command_usage` to `usage_loader` in
   `src/detached.rs` so the matching task can read usage in the background.
-  Detached pickers skip recording query history. Both paths still record
-  command invocations and read usage on each query so removing a history
-  entry updates the ranking immediately.
+  Search Everywhere records the command invocation with an empty query.
+  It counts toward usage ranking, but `list_recent_queries` excludes empty
+  queries, so Up in the command palette recalls only palette searches.
 - `crates/project_symbols/src/project_symbols.rs` keeps the standalone
-  picker's initial empty search and eager filtering (+11/−3). An empty query
+  picker's initial empty search and eager filtering (+10/−1). An empty query
   cancels a detached request without refiltering the last results. Clearing
   the visible input drops the symbols picker. `src/detached.rs` tracks the
   latest request through cancellation and clears stale results on failure.

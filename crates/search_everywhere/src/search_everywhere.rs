@@ -595,7 +595,14 @@ impl PickerDelegate for SearchDelegate {
         // All measures a single row for the entire list, including two-line symbols.
         Some(
             h_flex()
-                .when(self.tab == Tab::All, |row| row.h(rems(3.25)))
+                .when(self.tab == Tab::All, |row| {
+                    let height = if self.symbol_results.count > 0 {
+                        3.25
+                    } else {
+                        2.
+                    };
+                    row.h(rems(height))
+                })
                 .overflow_hidden()
                 .child(item),
         )
