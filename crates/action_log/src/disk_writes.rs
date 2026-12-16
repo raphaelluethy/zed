@@ -7,6 +7,8 @@ use std::sync::Arc;
 use text::{BufferSnapshot, Edit, LineEnding, Patch, Rope};
 
 const MAX_UPDATES: usize = 32;
+const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
 fn push_recent<T>(queue: &mut VecDeque<T>, item: T) {
     if queue.len() == MAX_UPDATES {
@@ -36,6 +38,12 @@ struct UserUpdate {
     text_before: Rope,
     base_before: Rope,
     base_after: Rope,
+}
+
+impl UserUpdate {
+    fn bytes(&self) -> usize {
+        self.text_before.len() + self.base_before.len() + self.base_after.len()
+    }
 }
 
 impl ActionLog {
@@ -105,9 +113,26 @@ impl ActionLog {
         {
             return Task::ready(false);
         }
-        let initial = !self.tracked_buffers.contains_key(&buffer);
+        let tracked = self.tracked_buffers.get(&buffer);
+        let initial = tracked.is_none();
         if !initial && before_text.is_none() {
             return Task::ready(false);
+        }
+        if let Some(before) = &before_text {
+            let mut remaining = MAX_PENDING_BYTES;
+            if let Some(writes) = tracked.and_then(|tracked| tracked.disk_writes.as_ref()) {
+                if writes.pending.len() == MAX_UPDATES {
+                    return Task::ready(false);
+                }
+                remaining -= writes
+                    .pending
+                    .iter()
+                    .map(|write| write.before.len())
+                    .sum::<usize>();
+            }
+            if before.len() > remaining {
+                return Task::ready(false);
+            }
         }
         if let Some(linked) = &self.linked_action_log {
             linked.update(cx, |log, cx| {
@@ -150,9 +175,6 @@ impl ActionLog {
             return Task::ready(false);
         }
         let writes = tracked.disk_writes.get_or_insert_default();
-        if writes.pending.len() == MAX_UPDATES {
-            return Task::ready(false);
-        }
         let (sender, receiver) = oneshot::channel();
         writes.pending.push_back(PendingWrite {
             version: expected_version,
@@ -266,15 +288,25 @@ impl TrackedBuffer {
             && self.snapshot.version != snapshot.version
             && writes.reloads.contains(&snapshot.version)
         {
-            push_recent(
-                Arc::make_mut(&mut writes.history),
-                UserUpdate {
-                    version_before: self.snapshot.version.clone(),
-                    text_before: self.snapshot.as_rope().clone(),
-                    base_before: self.diff_base.clone(),
-                    base_after: new_base.clone(),
-                },
-            );
+            let history = Arc::make_mut(&mut writes.history);
+            let update = UserUpdate {
+                version_before: self.snapshot.version.clone(),
+                text_before: self.snapshot.as_rope().clone(),
+                base_before: self.diff_base.clone(),
+                base_after: new_base.clone(),
+            };
+            if update.bytes() > MAX_HISTORY_BYTES {
+                // A gap would let an older report claim an unrecorded reload.
+                history.clear();
+            } else {
+                push_recent(history, update);
+                let mut bytes = history.iter().map(UserUpdate::bytes).sum::<usize>();
+                while bytes > MAX_HISTORY_BYTES
+                    && let Some(oldest) = history.pop_front()
+                {
+                    bytes -= oldest.bytes();
+                }
+            }
         } else {
             Arc::make_mut(&mut writes.history).clear();
         }
@@ -322,6 +354,7 @@ fn same_text(left: &Rope, right: &Rope) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::{ActionLog, DiffStats};
+    use futures::FutureExt as _;
     use gpui::{AppContext, Entity, TestAppContext};
     use language::{Buffer, BufferEvent};
     use project::{FakeFs, Fs, Project};
@@ -869,6 +902,95 @@ mod tests {
             log.set_record_user_updates(true, cx);
         });
         assert!(!report(&log, &buffer, Some("after"), cx).await);
+        assert_no_changes(&log, cx);
+    }
+
+    fn sixteen_mib_rope() -> Rope {
+        let mut rope = Rope::from("x");
+        while rope.len() < 16 * 1024 * 1024 {
+            rope.append(rope.clone());
+        }
+        rope
+    }
+
+    #[gpui::test]
+    async fn test_oversized_write_is_refused_before_tracking(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("on disk", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        let mut before = sixteen_mib_rope();
+        before.push("!");
+        let result = log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some(before), buffer.read(cx).version(), cx)
+        });
+        assert_eq!(result.now_or_never(), Some(false));
+        cx.run_until_parked();
+        assert_no_changes(&log, cx);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("unmodified file"),
+            "on disk"
+        );
+        assert!(report(&log, &buffer, Some("before"), cx).await);
+    }
+
+    #[gpui::test]
+    async fn test_pending_byte_limit_preserves_queued_writes(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("a", cx).await;
+        reload(&fs, "b", cx).await;
+        reload(&fs, "c", cx).await;
+        let filler = sixteen_mib_rope();
+        let (queued, mut full, overflow) = log.update(cx, |log, cx| {
+            let version = buffer.read(cx).version();
+            (
+                log.agent_wrote_file(buffer.clone(), Some("b".into()), version.clone(), cx),
+                log.agent_wrote_file(
+                    buffer.clone(),
+                    Some(filler.slice(1..filler.len())),
+                    version.clone(),
+                    cx,
+                ),
+                log.agent_wrote_file(buffer.clone(), Some("a".into()), version, cx),
+            )
+        });
+        assert_eq!((&mut full).now_or_never(), None);
+        assert_eq!(overflow.now_or_never(), Some(false));
+        assert!(queued.await);
+        assert!(!full.await);
+        assert!(report(&log, &buffer, Some("a"), cx).await);
+    }
+
+    #[gpui::test]
+    async fn test_history_byte_limit_preserves_recent_reload(cx: &mut TestAppContext) {
+        // Each reload retains three 3 MiB ropes. Two entries exceed 16 MiB.
+        let tail = "x".repeat(3 * 1024 * 1024);
+        let first = format!("first\n{tail}");
+        let second = format!("second\n{tail}");
+        let (fs, buffer, log) = tracked_file(&first, cx).await;
+        reload(&fs, &second, cx).await;
+        reload(&fs, &format!("third\n{tail}"), cx).await;
+        assert!(!report(&log, &buffer, Some(&first), cx).await);
+        assert_no_changes(&log, cx);
+        assert!(report(&log, &buffer, Some(&second), cx).await);
+        assert!(!report(&log, &buffer, Some(&first), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(buffer.read_with(cx, |buffer, _| {
+            buffer.as_rope().chunks().equals_str(&second)
+        }));
+    }
+
+    #[gpui::test]
+    async fn test_oversized_history_entry_breaks_reload_chain(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("original", cx).await;
+        let large = "x".repeat(6 * 1024 * 1024);
+        reload(&fs, &large, cx).await;
+        reload(&fs, &format!("header\n{large}"), cx).await;
+        assert!(!report(&log, &buffer, Some(&large), cx).await);
+        assert!(!report(&log, &buffer, Some("original"), cx).await);
         assert_no_changes(&log, cx);
     }
 

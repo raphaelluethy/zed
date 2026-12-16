@@ -36,3 +36,17 @@ text directly. For tracked buffers the worker searches up to 32 consecutive
 reloads newest first and restores the earlier diff base, preserving previous
 unreviewed edits. Typing, Keep, native agent edits and disabling recording
 discard the history.
+
+History and pending reports each hold at most 32 entries and 16 MiB per
+buffer. The combined 32 MiB limit counts logical text bytes, not resident
+memory. History counts the pre-reload text and both diff bases, so it counts
+shared chunks more than once. It drops the oldest entries first. A single
+oversized entry breaks the chain and clears the history.
+
+Pending reports count the supplied `before_text` bytes. A report that would
+exceed either pending limit returns `false` without displacing queued work.
+The log never attributes a write whose supplied prior text exceeds 16 MiB.
+
+Upstream already tracks each buffer independently. Keeping the budgets local
+avoids scanning every tracked buffer on a reload or letting one large file
+evict another file's history. There is no global cap.
