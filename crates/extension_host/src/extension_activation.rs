@@ -1,6 +1,6 @@
 use crate::{
-    ExtensionIndex, ExtensionIndexEntry, ExtensionIndexIconThemeEntry, ExtensionIndexLanguageEntry,
-    ExtensionIndexThemeEntry, ExtensionSettings, ExtensionStore,
+    Event, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexIconThemeEntry,
+    ExtensionIndexLanguageEntry, ExtensionIndexThemeEntry, ExtensionSettings, ExtensionStore,
 };
 use collections::{BTreeMap, HashSet};
 use gpui::Context;
@@ -31,46 +31,86 @@ impl ExtensionStore {
     ) -> (Vec<(Arc<str>, ExtensionIndexEntry)>, bool) {
         let disabled = &ExtensionSettings::get_global(cx).disabled_extensions;
         let mut disabled_changed = false;
-        let mut may_shadow = false;
         let suppressed = index
             .extensions
             .extract_if(.., |id, entry| {
                 if disabled.get(id) == Some(&true) {
                     entry.disabled = true;
                     disabled_changed |= self.extension_index.extensions.get(id) != Some(entry);
-                    let manifest = &entry.manifest;
-                    may_shadow |= !manifest.languages.is_empty()
-                        || !manifest.grammars.is_empty()
-                        || !manifest.themes.is_empty()
-                        || !manifest.icon_themes.is_empty();
                 }
                 crate::SUPPRESSED_EXTENSIONS.contains(id.as_ref())
             })
             .collect();
 
-        if may_shadow && index.extensions.len() > 1 {
-            if let Some(displaced) = displaced {
-                displaced.restore(self, index);
-            } else {
-                // A cached index has no record of the providers it shadowed.
-                drop(self.reload(None, cx));
-            }
+        if !disabled.is_empty()
+            && let Some(displaced) = displaced
+        {
+            displaced.restore(self, index);
         }
         disabled_changed |= self.extension_index.extensions.len() != index.extensions.len();
         (suppressed, disabled_changed)
     }
 
+    pub(super) fn queue_shadow_rebuild_if_needed(&mut self, cx: &mut Context<Self>) {
+        let disabled = &ExtensionSettings::get_global(cx).disabled_extensions;
+        if !disabled.values().any(|disabled| *disabled) {
+            return;
+        }
+
+        // The cache records names only for winning providers. For the others
+        // we can tell which categories they provide, but not the exact names.
+        let index = &self.extension_index;
+        let inactive = |id: &Arc<str>| index.extensions.get(id).is_some_and(|entry| entry.disabled);
+        let languages = index
+            .languages
+            .values()
+            .any(|entry| inactive(&entry.extension));
+        let themes = index
+            .themes
+            .values()
+            .any(|entry| inactive(&entry.extension));
+        let icons = index
+            .icon_themes
+            .values()
+            .any(|entry| inactive(&entry.extension));
+        if index.active_extensions().any(|(_, entry)| {
+            (languages && !entry.manifest.languages.is_empty())
+                || (themes && !entry.manifest.themes.is_empty())
+                || (icons && !entry.manifest.icon_themes.is_empty())
+        }) {
+            drop(self.reload(None, cx));
+        }
+    }
+
+    pub(super) fn apply_inactive_index_update(
+        &mut self,
+        index: ExtensionIndex,
+        metadata_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // A disabled extension can change on disk without triggering a load or unload.
+        if metadata_changed {
+            self.extension_index = index;
+            cx.notify();
+            cx.emit(Event::ExtensionsUpdated);
+        }
+    }
+
     pub(super) fn restore_shared_grammars(
         &self,
         index: &ExtensionIndex,
-        unloading: &[Arc<str>],
+        removed: &[Arc<str>],
         grammars: &mut Vec<(Arc<str>, PathBuf)>,
+        cx: &gpui::App,
     ) {
-        for id in unloading {
+        if removed.is_empty() {
+            return;
+        }
+        for id in ExtensionSettings::get_global(cx).disabled_extensions.keys() {
             if !index.extensions.get(id).is_some_and(|entry| entry.disabled) {
                 continue;
             }
-            let Some(previous) = self.extension_index.extensions.get(id) else {
+            let Some(previous) = self.extension_index.active_extension(id) else {
                 continue;
             };
             for name in previous.manifest.grammars.keys() {
@@ -105,19 +145,81 @@ impl ExtensionIndex {
     ) -> impl DoubleEndedIterator<Item = (&Arc<str>, &ExtensionIndexEntry)> {
         self.extensions.iter().filter(|(_, entry)| !entry.disabled)
     }
+
+    pub(super) fn active_themes<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Arc<str>> {
+        self.active_extension(id)
+            .into_iter()
+            .flat_map(|_| &self.themes)
+            .filter_map(move |(name, entry)| (entry.extension.as_ref() == id).then_some(name))
+    }
+
+    pub(super) fn active_icon_themes<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl Iterator<Item = &'a Arc<str>> {
+        self.active_extension(id)
+            .into_iter()
+            .flat_map(|_| &self.icon_themes)
+            .filter_map(move |(name, entry)| (entry.extension.as_ref() == id).then_some(name))
+    }
+
+    pub(super) fn active_theme(&self, name: &str) -> Option<&ExtensionIndexThemeEntry> {
+        self.themes
+            .get(name)
+            .filter(|entry| self.active_extension(&entry.extension).is_some())
+    }
+
+    pub(super) fn active_icon_theme(&self, name: &str) -> Option<&ExtensionIndexIconThemeEntry> {
+        self.icon_themes
+            .get(name)
+            .filter(|entry| self.active_extension(&entry.extension).is_some())
+    }
 }
 
 // The on-disk index only records the last provider of each name. Keep earlier
 // providers until the rebuild finishes, in case the winner is disabled.
 #[derive(Default)]
 pub(super) struct DisplacedResources {
-    pub languages: Vec<(LanguageName, ExtensionIndexLanguageEntry)>,
-    pub themes: Vec<(Arc<str>, ExtensionIndexThemeEntry)>,
-    pub icon_themes: Vec<(Arc<str>, ExtensionIndexIconThemeEntry)>,
+    languages: Vec<(LanguageName, ExtensionIndexLanguageEntry)>,
+    themes: Vec<(Arc<str>, ExtensionIndexThemeEntry)>,
+    icon_themes: Vec<(Arc<str>, ExtensionIndexIconThemeEntry)>,
 }
 
 impl DisplacedResources {
-    pub(super) fn restore(self, store: &mut ExtensionStore, index: &mut ExtensionIndex) {
+    pub(super) fn insert_language(
+        &mut self,
+        index: &mut ExtensionIndex,
+        name: LanguageName,
+        entry: ExtensionIndexLanguageEntry,
+    ) {
+        if let Some(previous) = index.languages.insert(name.clone(), entry) {
+            self.languages.push((name, previous));
+        }
+    }
+
+    pub(super) fn insert_theme(
+        &mut self,
+        index: &mut ExtensionIndex,
+        name: Arc<str>,
+        entry: ExtensionIndexThemeEntry,
+    ) {
+        if let Some(previous) = index.themes.insert(name.clone(), entry) {
+            self.themes.push((name, previous));
+        }
+    }
+
+    pub(super) fn insert_icon_theme(
+        &mut self,
+        index: &mut ExtensionIndex,
+        name: Arc<str>,
+        entry: ExtensionIndexIconThemeEntry,
+    ) {
+        if let Some(previous) = index.icon_themes.insert(name.clone(), entry) {
+            self.icon_themes.push((name, previous));
+        }
+    }
+
+    fn restore(self, store: &mut ExtensionStore, index: &mut ExtensionIndex) {
         let old = &store.extension_index;
         let modified = &mut store.modified_extensions;
         let extensions = &index.extensions;

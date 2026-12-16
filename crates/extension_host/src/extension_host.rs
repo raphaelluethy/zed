@@ -450,14 +450,12 @@ impl ExtensionStore {
 
         // Immediately load all of the extensions in the initial manifest. If the
         // index needs to be rebuild, then enqueue
-        let load_initial_extensions = this.extensions_updated(
-            extension_index,
-            extension_index_needs_rebuild.then(DisplacedResources::default),
-            cx,
-        );
+        let load_initial_extensions = this.extensions_updated(extension_index, None, cx);
         let mut reload_future = None;
         if extension_index_needs_rebuild {
             reload_future = Some(this.reload(None, cx));
+        } else {
+            this.queue_shadow_rebuild_if_needed(cx);
         }
 
         let initial_index_load = cx
@@ -614,22 +612,13 @@ impl ExtensionStore {
         &'a self,
         extension_id: &'a str,
     ) -> impl Iterator<Item = &'a Arc<str>> {
-        let active = self
-            .extension_index
-            .active_extension(extension_id)
-            .is_some();
-        self.extension_index
-            .themes
-            .iter()
-            .take_while(move |_| active)
-            .filter_map(|(name, theme)| theme.extension.as_ref().eq(extension_id).then_some(name))
+        self.extension_index.active_themes(extension_id)
     }
 
     /// Returns the path to the theme file within an extension, if there is an
     /// extension that provides the theme.
     pub fn path_to_extension_theme(&self, theme_name: &str) -> Option<PathBuf> {
-        let entry = self.extension_index.themes.get(theme_name)?;
-        self.extension_index.active_extension(&entry.extension)?;
+        let entry = self.extension_index.active_theme(theme_name)?;
 
         Some(
             self.extensions_dir()
@@ -643,21 +632,7 @@ impl ExtensionStore {
         &'a self,
         extension_id: &'a str,
     ) -> impl Iterator<Item = &'a Arc<str>> {
-        let active = self
-            .extension_index
-            .active_extension(extension_id)
-            .is_some();
-        self.extension_index
-            .icon_themes
-            .iter()
-            .take_while(move |_| active)
-            .filter_map(|(name, icon_theme)| {
-                icon_theme
-                    .extension
-                    .as_ref()
-                    .eq(extension_id)
-                    .then_some(name)
-            })
+        self.extension_index.active_icon_themes(extension_id)
     }
 
     /// Returns the path to the icon theme file within an extension, if there is
@@ -666,8 +641,7 @@ impl ExtensionStore {
         &self,
         icon_theme_name: &str,
     ) -> Option<(PathBuf, PathBuf)> {
-        let entry = self.extension_index.icon_themes.get(icon_theme_name)?;
-        self.extension_index.active_extension(&entry.extension)?;
+        let entry = self.extension_index.active_icon_theme(icon_theme_name)?;
 
         let icon_theme_path = self
             .extensions_dir()
@@ -719,6 +693,9 @@ impl ExtensionStore {
             .map(|(id, _)| id.as_ref())
             .collect::<Vec<_>>()
             .join(",");
+        if extension_ids.is_empty() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let task = self.fetch_extensions_from_api(
             "/extensions/updates",
             &[
@@ -1337,12 +1314,7 @@ impl ExtensionStore {
             };
 
         if extensions_to_load.is_empty() && extensions_to_unload.is_empty() {
-            // A disabled extension can change on disk without triggering a load or unload.
-            if metadata_changed {
-                self.extension_index = new_index;
-                cx.notify();
-                cx.emit(Event::ExtensionsUpdated);
-            }
+            self.apply_inactive_index_update(new_index, metadata_changed, cx);
             self.reload_complete_senders.clear();
             trigger_suppressed_extension_removal(self, cx);
             return Task::ready(());
@@ -1525,9 +1497,7 @@ impl ExtensionStore {
             grammars_to_add.push((grammar_name, grammar_path));
         }
 
-        if !grammars_to_remove.is_empty() {
-            self.restore_shared_grammars(&new_index, &extensions_to_unload, &mut grammars_to_add);
-        }
+        self.restore_shared_grammars(&new_index, &grammars_to_remove, &mut grammars_to_add, cx);
         self.proxy.register_grammars(grammars_to_add);
         let languages_to_add = new_index
             .languages
@@ -1885,8 +1855,9 @@ impl ExtensionStore {
                     extension_manifest.languages.push(relative_path.clone());
                 }
 
-                if let Some(previous) = index.languages.insert(
-                    config.name.clone(),
+                displaced.insert_language(
+                    index,
+                    config.name,
                     ExtensionIndexLanguageEntry {
                         extension: extension_id.clone(),
                         path: relative_path.as_std_path().to_path_buf(),
@@ -1895,9 +1866,7 @@ impl ExtensionStore {
                         grammar: config.grammar,
                         query_files,
                     },
-                ) {
-                    displaced.languages.push((config.name, previous));
-                }
+                );
             }
         }
 
@@ -1922,16 +1891,14 @@ impl ExtensionStore {
                 }
 
                 for theme_name in theme_families {
-                    let name: Arc<str> = theme_name.into();
-                    if let Some(previous) = index.themes.insert(
-                        name.clone(),
+                    displaced.insert_theme(
+                        index,
+                        theme_name.into(),
                         ExtensionIndexThemeEntry {
                             extension: extension_id.clone(),
                             path: relative_path.as_std_path().to_path_buf(),
                         },
-                    ) {
-                        displaced.themes.push((name, previous));
-                    }
+                    );
                 }
             }
         }
@@ -1957,16 +1924,14 @@ impl ExtensionStore {
                 }
 
                 for icon_theme_name in icon_theme_families {
-                    let name: Arc<str> = icon_theme_name.into();
-                    if let Some(previous) = index.icon_themes.insert(
-                        name.clone(),
+                    displaced.insert_icon_theme(
+                        index,
+                        icon_theme_name.into(),
                         ExtensionIndexIconThemeEntry {
                             extension: extension_id.clone(),
                             path: relative_path.as_std_path().to_path_buf(),
                         },
-                    ) {
-                        displaced.icon_themes.push((name, previous));
-                    }
+                    );
                 }
             }
         }
