@@ -48,8 +48,7 @@ pub struct ProjectSymbolsDelegate {
     external_match_candidates: Arc<Vec<StringMatchCandidate>>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
-    skip_empty_queries: bool,
-    pending_query: std::rc::Weak<()>,
+    detached_query: Option<std::rc::Weak<()>>,
 }
 
 impl ProjectSymbolsDelegate {
@@ -63,8 +62,7 @@ impl ProjectSymbolsDelegate {
             external_match_candidates: Default::default(),
             matches: Default::default(),
             show_worktree_root_name: false,
-            skip_empty_queries: false,
-            pending_query: Default::default(),
+            detached_query: None,
         }
     }
 
@@ -217,10 +215,6 @@ impl PickerDelegate for ProjectSymbolsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        if self.skip_empty_queries && query.trim().is_empty() {
-            self.clear_matches();
-            return Task::ready(());
-        }
         // Try to support rust-analyzer's path based symbols feature which
         // allows to search by rust path syntax, in that case we only want to
         // filter names by the last segment
@@ -229,16 +223,18 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .rsplit_once("::")
             .map_or(&*query, |(_, suffix)| suffix)
             .to_owned();
-        self.filter(&query_filter, window, cx);
+        if self.detached_query.is_none() {
+            self.filter(&query_filter, window, cx);
+        } else if query.trim().is_empty() {
+            return Task::ready(());
+        }
         self.show_worktree_root_name = self.project.read(cx).visible_worktrees(cx).count() > 1;
         let symbols = self
             .project
             .update(cx, |project, cx| project.symbols(&query, cx));
-        let pending_query = self.track_query();
+        let symbols = self.track_query(symbols);
         cx.spawn_in(window, async move |this, cx| {
-            let _pending_query = pending_query;
-            let symbols = symbols.await.log_err();
-            if let Some(symbols) = symbols {
+            if let Some(symbols) = symbols.await {
                 this.update_in(cx, |this, window, cx| {
                     let delegate = &mut this.delegate;
                     let project = delegate.project.read(cx);
@@ -422,7 +418,7 @@ mod tests {
             symbol("uno", path!("/dir/test.rs")),
         ];
         let fake_server = fake_servers.next().await.unwrap();
-        let mut requests = fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
             move |params: lsp::WorkspaceSymbolParams, cx| {
                 let executor = cx.background_executor().clone();
                 let fake_symbols = fake_symbols.clone();
@@ -476,26 +472,6 @@ mod tests {
                 cx,
             )
         });
-        cx.run_until_parked();
-        assert!(requests.try_recv().is_ok());
-
-        let detached = cx.new_window_entity(|window, cx| {
-            let delegate =
-                ProjectSymbolsDelegate::new(workspace.downgrade(), project).skip_empty_queries();
-            Picker::uniform_list(delegate, window, cx)
-        });
-        cx.run_until_parked();
-        assert!(requests.try_recv().is_err());
-        detached.update_in(cx, |picker, window, cx| {
-            picker.update_matches("one".into(), window, cx);
-            picker.update_matches("missing".into(), window, cx);
-            assert!(picker.delegate.is_updating_matches());
-        });
-        cx.run_until_parked();
-        detached.read_with(cx, |picker, _| {
-            assert!(!picker.delegate.is_updating_matches());
-            assert_eq!(picker.delegate.match_count(), 0);
-        });
 
         // Spawn multiples updates before the first update completes,
         // such that in the end, there are no matches. Testing for regression:
@@ -545,13 +521,6 @@ mod tests {
         symbols.read_with(cx, |symbols, _| {
             assert_eq!(symbols.delegate.matches.len(), 1);
         });
-
-        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
-            anyhow::bail!("server unavailable")
-        });
-        detached.update_in(cx, |picker, window, cx| picker.set_query("one", window, cx));
-        cx.run_until_parked();
-        assert!(!detached.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     }
 
     #[gpui::test]

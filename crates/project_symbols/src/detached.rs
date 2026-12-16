@@ -1,34 +1,45 @@
+#[cfg(test)]
+mod tests;
+
 use super::ProjectSymbolsDelegate;
+use gpui::Task;
+use project::Symbol;
 use std::rc::Rc;
+use util::ResultExt;
 
 impl ProjectSymbolsDelegate {
+    /// An empty query cancels the request but leaves the last rows available
+    /// for display and confirmation while the host debounces the next query.
     pub fn skip_empty_queries(mut self) -> Self {
-        self.skip_empty_queries = true;
+        self.detached_query = Some(Default::default());
         self
     }
 
     /// Only tracks requests for hosts that opted into `skip_empty_queries`.
     pub fn is_updating_matches(&self) -> bool {
-        self.pending_query.strong_count() > 0
+        self.detached_query
+            .as_ref()
+            .is_some_and(|query| query.strong_count() > 0)
     }
 
-    pub(super) fn track_query(&mut self) -> Option<Rc<()>> {
+    pub(super) fn track_query(
+        &mut self,
+        request: Task<anyhow::Result<Vec<Symbol>>>,
+    ) -> impl Future<Output = Option<Vec<Symbol>>> + use<> {
         // Only the latest task owns its token. Dropping an older task cannot
         // clear a newer query's loading state, even if cancellation is delayed.
-        self.skip_empty_queries.then(|| {
+        let pending = self.detached_query.as_mut().map(|query| {
             let token = Rc::new(());
-            self.pending_query = Rc::downgrade(&token);
+            *query = Rc::downgrade(&token);
             token
-        })
-    }
-
-    pub(super) fn clear_matches(&mut self) {
-        self.pending_query = Default::default();
-        // A later query must not re-filter an earlier server response while it waits.
-        self.visible_match_candidates = Default::default();
-        self.external_match_candidates = Default::default();
-        self.symbols.clear();
-        self.matches.clear();
-        self.selected_match_index = 0;
+        });
+        async move {
+            // Detached pickers still display the previous query's results, so
+            // a failed replacement must clear them. Standalone already filtered.
+            request
+                .await
+                .log_err()
+                .or_else(|| pending.map(|_| Vec::new()))
+        }
     }
 }
