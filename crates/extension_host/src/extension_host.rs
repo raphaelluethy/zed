@@ -454,8 +454,6 @@ impl ExtensionStore {
         let mut reload_future = None;
         if extension_index_needs_rebuild {
             reload_future = Some(this.reload(None, cx));
-        } else {
-            this.queue_shadow_rebuild_if_needed(cx);
         }
 
         let initial_index_load = cx
@@ -612,13 +610,16 @@ impl ExtensionStore {
         &'a self,
         extension_id: &'a str,
     ) -> impl Iterator<Item = &'a Arc<str>> {
-        self.extension_index.active_themes(extension_id)
+        self.extension_index
+            .themes
+            .iter()
+            .filter_map(|(name, theme)| theme.extension.as_ref().eq(extension_id).then_some(name))
     }
 
     /// Returns the path to the theme file within an extension, if there is an
     /// extension that provides the theme.
     pub fn path_to_extension_theme(&self, theme_name: &str) -> Option<PathBuf> {
-        let entry = self.extension_index.active_theme(theme_name)?;
+        let entry = self.extension_index.themes.get(theme_name)?;
 
         Some(
             self.extensions_dir()
@@ -632,7 +633,16 @@ impl ExtensionStore {
         &'a self,
         extension_id: &'a str,
     ) -> impl Iterator<Item = &'a Arc<str>> {
-        self.extension_index.active_icon_themes(extension_id)
+        self.extension_index
+            .icon_themes
+            .iter()
+            .filter_map(|(name, icon_theme)| {
+                icon_theme
+                    .extension
+                    .as_ref()
+                    .eq(extension_id)
+                    .then_some(name)
+            })
     }
 
     /// Returns the path to the icon theme file within an extension, if there is
@@ -641,7 +651,7 @@ impl ExtensionStore {
         &self,
         icon_theme_name: &str,
     ) -> Option<(PathBuf, PathBuf)> {
-        let entry = self.extension_index.active_icon_theme(icon_theme_name)?;
+        let entry = self.extension_index.icon_themes.get(icon_theme_name)?;
 
         let icon_theme_path = self
             .extensions_dir()
@@ -1263,8 +1273,14 @@ impl ExtensionStore {
         displaced: Option<DisplacedResources>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let (suppressed_extensions_to_remove, metadata_changed) =
-            self.prepare_activation(&mut new_index, displaced, cx);
+        let suppressed_extensions_to_remove = new_index
+            .extensions
+            .extract_if(.., |extension_id, _| {
+                SUPPRESSED_EXTENSIONS.contains(extension_id.as_ref())
+            })
+            .collect::<Vec<_>>();
+
+        let metadata_changed = self.prepare_activation(&mut new_index, displaced, cx);
         let old_index = &self.extension_index;
 
         // Determine which extensions need to be loaded and unloaded, based
@@ -1382,10 +1398,7 @@ impl ExtensionStore {
                 continue;
             }
             match new_index.languages.get(name) {
-                Some(new_entry)
-                    if !extensions_to_load.contains(&new_entry.extension)
-                        && new_index.active_extension(&new_entry.extension).is_some() =>
-                {
+                Some(new_entry) if !extensions_to_load.contains(&new_entry.extension) => {
                     languages_to_readd.push((name.clone(), new_entry.clone()));
                 }
                 _ => languages_to_remove.push(name.clone()),

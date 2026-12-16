@@ -28,38 +28,43 @@ impl ExtensionStore {
         index: &mut ExtensionIndex,
         displaced: Option<DisplacedResources>,
         cx: &mut Context<Self>,
-    ) -> (Vec<(Arc<str>, ExtensionIndexEntry)>, bool) {
+    ) -> bool {
         let disabled = &ExtensionSettings::get_global(cx).disabled_extensions;
-        let mut disabled_changed = false;
-        let suppressed = index
-            .extensions
-            .extract_if(.., |id, entry| {
-                if disabled.get(id) == Some(&true) {
-                    entry.disabled = true;
-                    disabled_changed |= self.extension_index.extensions.get(id) != Some(entry);
-                }
-                crate::SUPPRESSED_EXTENSIONS.contains(id.as_ref())
-            })
-            .collect();
-
-        if !disabled.is_empty()
-            && let Some(displaced) = displaced
-        {
-            displaced.restore(self, index);
+        let old = &self.extension_index.extensions;
+        let mut disabled_changed = old.len() != index.extensions.len();
+        if disabled.is_empty() {
+            return disabled_changed;
         }
-        disabled_changed |= self.extension_index.extensions.len() != index.extensions.len();
-        (suppressed, disabled_changed)
+        for (id, &disabled) in disabled {
+            if disabled && let Some(entry) = index.extensions.get_mut(id) {
+                entry.disabled = true;
+                disabled_changed = disabled_changed || old.get(id) != Some(entry);
+            }
+        }
+
+        if let Some(displaced) = displaced {
+            displaced.restore(self, index);
+        } else {
+            // The reload loop coalesces this with any pending stale-index rebuild.
+            self.queue_shadow_rebuild_if_needed(index, cx);
+        }
+        let active = |id: &Arc<str>| {
+            index
+                .extensions
+                .get(id)
+                .is_some_and(|entry| !entry.disabled)
+        };
+        index.languages.retain(|_, entry| active(&entry.extension));
+        index.themes.retain(|_, entry| active(&entry.extension));
+        index
+            .icon_themes
+            .retain(|_, entry| active(&entry.extension));
+        disabled_changed
     }
 
-    pub(super) fn queue_shadow_rebuild_if_needed(&mut self, cx: &mut Context<Self>) {
-        let disabled = &ExtensionSettings::get_global(cx).disabled_extensions;
-        if !disabled.values().any(|disabled| *disabled) {
-            return;
-        }
-
+    fn queue_shadow_rebuild_if_needed(&mut self, index: &ExtensionIndex, cx: &mut Context<Self>) {
         // The cache records names only for winning providers. For the others
         // we can tell which categories they provide, but not the exact names.
-        let index = &self.extension_index;
         let inactive = |id: &Arc<str>| index.extensions.get(id).is_some_and(|entry| entry.disabled);
         let languages = index
             .languages
@@ -144,35 +149,6 @@ impl ExtensionIndex {
         &self,
     ) -> impl DoubleEndedIterator<Item = (&Arc<str>, &ExtensionIndexEntry)> {
         self.extensions.iter().filter(|(_, entry)| !entry.disabled)
-    }
-
-    pub(super) fn active_themes<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a Arc<str>> {
-        self.active_extension(id)
-            .into_iter()
-            .flat_map(|_| &self.themes)
-            .filter_map(move |(name, entry)| (entry.extension.as_ref() == id).then_some(name))
-    }
-
-    pub(super) fn active_icon_themes<'a>(
-        &'a self,
-        id: &'a str,
-    ) -> impl Iterator<Item = &'a Arc<str>> {
-        self.active_extension(id)
-            .into_iter()
-            .flat_map(|_| &self.icon_themes)
-            .filter_map(move |(name, entry)| (entry.extension.as_ref() == id).then_some(name))
-    }
-
-    pub(super) fn active_theme(&self, name: &str) -> Option<&ExtensionIndexThemeEntry> {
-        self.themes
-            .get(name)
-            .filter(|entry| self.active_extension(&entry.extension).is_some())
-    }
-
-    pub(super) fn active_icon_theme(&self, name: &str) -> Option<&ExtensionIndexIconThemeEntry> {
-        self.icon_themes
-            .get(name)
-            .filter(|entry| self.active_extension(&entry.extension).is_some())
     }
 }
 
