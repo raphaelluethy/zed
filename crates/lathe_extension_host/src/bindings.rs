@@ -112,6 +112,7 @@ pub async fn with_bindings<T: 'static, R>(
     impl<T> Drop for Restore<'_, T> {
         fn drop(&mut self) {
             if let Some(state) = (self.slot)(self.store.data_mut()) {
+                state.in_command = false;
                 state.bindings = self.bindings.take();
             }
         }

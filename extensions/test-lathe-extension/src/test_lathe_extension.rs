@@ -11,6 +11,8 @@ impl zed::Extension for Probe {
         #[cfg(feature = "v2")]
         use wit::lathe::extension0_1_0::commands;
 
+        #[cfg(not(feature = "v2"))]
+        assert!(wit::lathe::extension::ui::set_status_text(None, None).is_err());
         assert!(
             commands::register_command(&commands::CommandSpec {
                 id: "read".into(),

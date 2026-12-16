@@ -1,28 +1,34 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use anyhow::{Context as _, Result};
 use db::kvp::KeyValueStore;
 use futures::{StreamExt as _, channel::mpsc};
+use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{App, AppContext as _, Context, Global, Subscription, Task, Window};
 use lathe_extension_host::{Capability, Grants, Hooks};
 use parking_lot::Mutex;
 use picker::{Picker, PickerDelegate};
-use ui::{ListItem, ListItemSpacing, prelude::*};
+use ui::{HighlightedLabel, ListItem, ListItemSpacing, prelude::*};
+use util::ResultExt as _;
 use workspace::notifications::{
     NotificationId, NotifyResultExt as _, dismiss_app_notification, show_app_notification,
     simple_message_notification::MessageNotification,
 };
 
-use super::{LatheExtensions, installed};
+use super::{LatheExtensions, installed, single_line};
 
 #[derive(Default)]
 struct Entry {
+    uninstall_generation: u64,
     decisions: BTreeMap<Capability, bool>,
     pending: BTreeSet<Capability>,
-    prompt: Option<Arc<[Capability]>>,
+    prompt: Option<NotificationId>,
     loaded: bool,
     dirty: bool,
     delete: bool,
@@ -47,10 +53,6 @@ pub(super) struct Permissions {
 
 pub(super) fn key(id: &str) -> String {
     format!("lathe_extension_permissions:{id}")
-}
-
-pub(super) fn notification_id(id: &str, capabilities: &[Capability]) -> NotificationId {
-    NotificationId::composite::<Permissions>(SharedString::from(format!("{id}:{capabilities:?}")))
 }
 
 fn description(capability: Capability) -> &'static str {
@@ -80,29 +82,25 @@ impl Hooks for Permissions {
 
     fn load_grants(&self, id: &Arc<str>) -> Result<()> {
         // A reload may race a queued write. Keep the newer in-memory decisions.
-        let mut entries = self.entries.lock();
-        if let Some(entry) = entries.get_mut(id) {
-            entry.loaded = true;
-            drop(entries);
-        } else {
-            drop(entries);
-            let value = self.database.read_kvp(&key(id))?;
-            let decisions = value
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .with_context(|| format!("reading permissions for {id}"))?
-                .unwrap_or_default();
-            self.entries
-                .lock()
-                .entry(id.clone())
-                .or_insert_with(|| Entry {
-                    decisions,
-                    ..Entry::default()
-                })
-                .loaded = true;
-        }
-        self.publish(id);
+        let generation = {
+            let mut entries = self.entries.lock();
+            let entry = entries.entry(id.clone()).or_default();
+            if entry.loaded || entry.writing || entry.dirty || entry.delete {
+                entry.loaded = true;
+                self.publish(id, entry);
+                return Ok(());
+            }
+            entry.uninstall_generation
+        };
+        let decisions = self
+            .database
+            .read_kvp(&key(id))
+            .and_then(|value| Ok(value.as_deref().map(serde_json::from_str).transpose()?))
+            .with_context(|| format!("reading permissions for {id}"))
+            .log_err()
+            .flatten()
+            .unwrap_or_default();
+        self.finish_load(id, generation, decisions);
         Ok(())
     }
 
@@ -180,20 +178,43 @@ impl Permissions {
         (permissions, task)
     }
 
-    pub(super) fn awaiting_consent(&self, id: &str) -> bool {
-        self.entries
-            .lock()
-            .get(id)
-            .is_some_and(|entry| !entry.pending.is_empty())
+    pub(super) fn prompt_id(&self, id: &str) -> Option<NotificationId> {
+        self.entries.lock().get(id)?.prompt.clone()
     }
 
-    fn publish(&self, id: &Arc<str>) {
-        let allowed = self
+    pub(super) fn retry_prompt(id: &str, cx: &mut App) {
+        let permissions = &cx.global::<LatheExtensions>().permissions;
+        let prompt = permissions
             .entries
             .lock()
-            .get(id)
-            .into_iter()
-            .flat_map(|entry| &entry.decisions)
+            .get_mut(id)
+            .and_then(|entry| entry.prompt.take());
+        if let Some(prompt) = prompt {
+            dismiss_app_notification(&prompt, cx);
+            Self::refresh(cx);
+        }
+    }
+
+    pub(super) fn finish_load(
+        &self,
+        id: &Arc<str>,
+        generation: u64,
+        decisions: BTreeMap<Capability, bool>,
+    ) {
+        let mut entries = self.entries.lock();
+        let entry = entries.entry(id.clone()).or_default();
+        if entry.uninstall_generation != generation || entry.loaded {
+            return;
+        }
+        entry.decisions = decisions;
+        entry.loaded = true;
+        self.publish(id, entry);
+    }
+
+    fn publish(&self, id: &Arc<str>, entry: &Entry) {
+        let allowed = entry
+            .decisions
+            .iter()
             .filter_map(|(capability, allowed)| allowed.then_some(*capability))
             .collect();
         self.grants.set(id.clone(), allowed);
@@ -207,7 +228,7 @@ impl Permissions {
             entry.prompt.take()
         });
         if let Some(prompt) = prompt {
-            dismiss_app_notification(&notification_id(id, &prompt), cx);
+            dismiss_app_notification(&prompt, cx);
         }
         permissions.grants.set(id.clone(), BTreeSet::new());
     }
@@ -216,12 +237,17 @@ impl Permissions {
         let permissions = Self::global(cx);
         let mut entries = permissions.entries.lock();
         let entry = entries.entry(id.clone()).or_default();
+        let prompt = entry.prompt.take();
         *entry = Entry {
+            uninstall_generation: entry.uninstall_generation + 1,
             delete: true,
             writing: entry.writing,
             ..Entry::default()
         };
         drop(entries);
+        if let Some(prompt) = prompt {
+            dismiss_app_notification(&prompt, cx);
+        }
         permissions.grants.set(id.clone(), BTreeSet::new());
         permissions.persist(id, cx);
     }
@@ -249,12 +275,17 @@ impl Permissions {
                 .copied()
                 .collect();
             if !prompt.is_empty() {
-                entry.prompt = Some(prompt.clone());
-                prompts.push((manifest.clone(), prompt));
+                // A workspace can suppress the previous notification ID indefinitely.
+                static NEXT_PROMPT: AtomicUsize = AtomicUsize::new(0);
+                let notification = NotificationId::composite::<Permissions>(
+                    NEXT_PROMPT.fetch_add(1, Ordering::Relaxed),
+                );
+                entry.prompt = Some(notification.clone());
+                prompts.push((manifest.clone(), notification, prompt));
             }
         }
         drop(entries);
-        for (manifest, prompt) in prompts {
+        for (manifest, notification, prompt) in prompts {
             let id = manifest.id.clone();
             let capabilities = prompt
                 .iter()
@@ -263,20 +294,16 @@ impl Permissions {
                 .join(", ");
             let message = format!(
                 "Allow {} ({id}) to {capabilities}? Run the command again after allowing access.",
-                manifest.name
+                single_line(&manifest.name)
             );
-            show_app_notification(notification_id(&id, &prompt), cx, move |cx| {
+            show_app_notification(notification.clone(), cx, move |cx| {
                 let answer = |allowed| {
                     let id = id.clone();
                     let prompt = prompt.clone();
+                    let notification = notification.clone();
                     move |_: &mut Window, cx: &mut Context<MessageNotification>| {
                         let permissions = &cx.global::<LatheExtensions>().permissions;
-                        let current = permissions
-                            .entries
-                            .lock()
-                            .get(&id)
-                            .and_then(|entry| entry.prompt.clone());
-                        if current.is_some_and(|current| Arc::ptr_eq(&current, &prompt)) {
+                        if permissions.prompt_id(&id).as_ref() == Some(&notification) {
                             Self::decide(&id, &prompt, allowed, cx);
                         }
                     }
@@ -306,10 +333,10 @@ impl Permissions {
         }
         let prompt = entry.prompt.take();
         entry.dirty = true;
+        permissions.publish(id, entry);
         drop(entries);
-        permissions.publish(id);
         if let Some(prompt) = prompt {
-            dismiss_app_notification(&notification_id(id, &prompt), cx);
+            dismiss_app_notification(&prompt, cx);
         }
         permissions.persist(id, cx);
         Self::refresh(cx);
@@ -348,7 +375,8 @@ impl Permissions {
                     Some(entry.decisions.clone())
                 } else {
                     entry.writing = false;
-                    if !entry.loaded {
+                    // A KV read that started before uninstall can still finish after this delete.
+                    if !entry.loaded && entry.uninstall_generation == 0 {
                         entries.remove(id);
                     }
                     return;
@@ -391,7 +419,8 @@ impl Permissions {
 #[derive(Default)]
 pub(super) struct PermissionPicker {
     rows: Vec<(Arc<str>, Capability, SharedString)>,
-    matches: Vec<usize>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
+    matches: Vec<StringMatch>,
     selected: usize,
 }
 
@@ -416,18 +445,22 @@ impl PermissionPicker {
                 continue;
             };
             let manifest = &extension.manifest;
+            let name = single_line(&manifest.name);
             for capability in &lathe.declared {
-                let label = format!(
-                    "{} ({}): {}",
-                    manifest.name,
-                    manifest.id,
-                    description(*capability)
-                );
+                let label = format!("{name} ({}): {}", manifest.id, description(*capability));
                 self.rows
                     .push((manifest.id.clone(), *capability, label.into()));
             }
         }
         self.rows.sort_by(|left, right| left.2.cmp(&right.2));
+        self.matches.clear();
+        self.candidates = Arc::new(
+            self.rows
+                .iter()
+                .enumerate()
+                .map(|(index, (_, _, label))| StringMatchCandidate::new(index, label))
+                .collect(),
+        );
     }
 }
 
@@ -468,28 +501,36 @@ impl PickerDelegate for PermissionPicker {
     fn update_matches(
         &mut self,
         query: String,
-        _: &mut Window,
-        _: &mut Context<Picker<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let query = query.trim().to_lowercase();
-        self.matches.clear();
-        self.matches.extend(
-            self.rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, (_, _, label))| {
-                    (query.is_empty() || label.to_lowercase().contains(&query)).then_some(index)
-                }),
-        );
-        self.selected = 0;
-        Task::ready(())
+        let candidates = self.candidates.clone();
+        let background = cx.background_executor().clone();
+        cx.spawn_in(window, async move |picker, cx| {
+            let matches = match_strings(
+                candidates.clone(),
+                query.trim(),
+                false,
+                true,
+                candidates.len(),
+                Default::default(),
+                background,
+            )
+            .await;
+            picker
+                .update(cx, |picker, _| {
+                    picker.delegate.matches = matches;
+                    picker.delegate.selected = 0;
+                })
+                .log_err();
+        })
     }
 
     fn confirm(&mut self, _: bool, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some((id, capability, _)) = self
             .matches
             .get(self.selected)
-            .and_then(|index| self.rows.get(*index))
+            .and_then(|matched| self.rows.get(matched.candidate_id))
         else {
             return;
         };
@@ -508,6 +549,7 @@ impl PickerDelegate for PermissionPicker {
             .grants
             .allows(id, *capability);
         Permissions::decide(id, &[*capability], !allowed, cx);
+        cx.notify();
     }
 
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
@@ -519,7 +561,8 @@ impl PickerDelegate for PermissionPicker {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<ListItem> {
-        let (id, capability, label) = self.rows.get(*self.matches.get(index)?)?;
+        let matched = self.matches.get(index)?;
+        let (id, capability, label) = self.rows.get(matched.candidate_id)?;
         let permissions = &cx.global::<LatheExtensions>().permissions;
         let decision = permissions
             .entries
@@ -538,7 +581,7 @@ impl PickerDelegate for PermissionPicker {
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
-                .child(Label::new(label.clone()).truncate())
+                .child(HighlightedLabel::new(label.clone(), matched.positions.clone()).truncate())
                 .end_slot(Label::new(status).color(color).size(LabelSize::Small)),
         )
     }

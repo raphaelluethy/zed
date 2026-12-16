@@ -52,10 +52,14 @@ commands from additive providers alongside window actions. Vim keeps its
 single interceptor. The palette still filters, ranks and records usage.
 
 At launch `lathe_extensions::init` registers workspace actions, stores one
-inert initializer function pointer and subscribes to `ExtensionUninstalled`.
-An extension can be uninstalled without ever loading, for example when
-`disabled_extensions` excludes it. Uninstall clears decisions immediately and
-queues one background KV delete by ID. Disabling or upgrading preserves them.
+inert initializer function pointer and subscribes to extension removals and
+dev replacements. An extension can be uninstalled without ever loading, for
+example when `disabled_extensions` excludes it. Uninstall clears decisions
+immediately and queues one background KV delete by ID. Replacing a dev
+extension with a published build or a different source directory does the
+same. Disabling, rebuilding or upgrading preserves decisions. A read that
+started before removal cannot restore a grant after deletion. If a KV read
+fails, Zed logs the error and loads the extension without grants.
 
 The first marked load installs the hooks and command provider. Before guest
 initialization, the host loads any saved decisions for the ID off the UI thread
@@ -64,24 +68,29 @@ Tokio queue through `with_bindings`. Dropping a temporary clone during
 registration must not close that queue. On unload the registry closes the old
 instance even if another caller still holds a clone.
 
-The first undecided request fails immediately so a user decision cannot block
-the extension's other calls. The notification names the extension and the
-capabilities it requested. Allow or Deny applies only to those shown. Run the
-command again after allowing it. Undeclared capabilities never prompt. Use
-{#action lathe_extensions::ManagePermissions} to toggle a loaded extension's
-declared permissions. The next call sees the change, including while the KV
+Only {#action extension::RunCommand} can prompt. Initialization and background
+callbacks log denied requests without prompting. The first undecided request
+fails immediately so a user decision cannot block the extension's other
+calls. The notification names the extension and the capabilities it requested.
+Allow or Deny applies only to those shown. Run the command again after
+allowing access or clearing the notification. Undeclared capabilities never
+prompt. Use {#action lathe_extensions::ManagePermissions} to toggle a loaded
+extension's declared permissions. The next call sees the change while the KV
 write is pending. EA1a's unported operations still return `not available yet`
 after the permission check.
 
 Upstream files to check when syncing EA1b:
 
-- `Cargo.toml` (+2/−0), `Cargo.lock` (+36/−0) and `crates/zed/Cargo.toml`
+- `Cargo.toml` (+2/−0), `Cargo.lock` (+37/−0) and `crates/zed/Cargo.toml`
   (+1/−0) link the UI crate only into the desktop app.
 - `crates/zed/src/main.rs` (+1/−0) registers the UI after the extension store
   and palette. `crates/zed/src/zed.rs` (+2/−0) expects the two action namespaces.
 - `crates/command_palette_hooks/src/command_palette_hooks.rs` (+3/−0) exports
-  the provider API. `crates/command_palette/src/command_palette.rs` (+7/−0)
+  the provider API in `crates/command_palette_hooks/src/providers.rs` (new,
+  +31/−0). `crates/command_palette/src/command_palette.rs` (+7/−0)
   includes providers in `available_commands` for both palette modes.
+- `crates/extension_host/src/extension_host.rs` (+14/−0) emits
+  `DevExtensionReplaced` before reloading a replacement dev or registry build.
 - `crates/extension_host/src/wasm_host.rs` (+19/−2) prepares marked loads,
   retains their declarations and commands, and leaves their channel open until
   unload. Ordinary Zed extensions keep the upstream drop behavior.

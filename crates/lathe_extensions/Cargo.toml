@@ -19,6 +19,7 @@ db.workspace = true
 extension.workspace = true
 extension_host.workspace = true
 futures.workspace = true
+fuzzy.workspace = true
 gpui.workspace = true
 lathe_extension_host.workspace = true
 log.workspace = true

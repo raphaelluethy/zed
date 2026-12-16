@@ -144,6 +144,7 @@ pub struct State {
     declared: BTreeSet<Capability>,
     commands: Option<BTreeMap<Arc<str>, Arc<str>>>,
     pub hooks: HookHandle,
+    pub in_command: bool,
     bindings: Option<Bindings>,
 }
 
@@ -160,6 +161,7 @@ impl State {
             declared: declared_capabilities(manifest)?,
             commands: Some(BTreeMap::new()),
             hooks,
+            in_command: false,
             bindings: None,
         }))
     }
@@ -190,7 +192,15 @@ impl State {
             if hooks.grants().allows(&self.extension_id, capability) {
                 return Ok(());
             }
-            hooks.request_permission(&self.extension_id, capability);
+            if self.in_command {
+                hooks.request_permission(&self.extension_id, capability);
+            }
+        }
+        if !self.in_command {
+            log::error!(
+                "extension {}: denied {capability:?} outside a command",
+                self.extension_id
+            );
         }
         Err(format!("permission denied: {capability:?}"))
     }

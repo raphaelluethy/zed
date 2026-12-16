@@ -209,6 +209,7 @@ pub enum Event {
     ExtensionsUpdated,
     StartedReloading,
     ExtensionInstalled(Arc<str>),
+    DevExtensionReplaced(Arc<str>),
     ExtensionUninstalled(Arc<str>),
     ExtensionFailedToLoad(Arc<str>),
 }
@@ -879,6 +880,7 @@ impl ExtensionStore {
         let staging_dir = self.staging_dir.clone();
         let http_client = self.http_client.clone();
         let fs = self.fs.clone();
+        let replaces_dev = self.is_dev_extension(&extension_id);
 
         match self.outstanding_operations.entry(extension_id.clone()) {
             btree_map::Entry::Occupied(_) => return Task::ready(Ok(())),
@@ -961,6 +963,11 @@ impl ExtensionStore {
             })
             .await?;
 
+            if replaces_dev {
+                this.update(cx, |_, cx| {
+                    cx.emit(Event::DevExtensionReplaced(extension_id.clone()))
+                })?;
+            }
             this.update(cx, |this, cx| this.reload(Some(extension_id.clone()), cx))?
                 .await;
 
@@ -1201,8 +1208,10 @@ impl ExtensionStore {
             })?;
 
             let output_path = &extensions_dir.join(extension_id.as_ref());
+            let mut replaced = false;
             if let Some(metadata) = fs.metadata(output_path).await? {
                 if metadata.is_symlink {
+                    replaced = fs.read_link(output_path).await? != extension_source_path;
                     fs.remove_file(
                         output_path,
                         RemoveOptions {
@@ -1219,6 +1228,11 @@ impl ExtensionStore {
             fs.create_symlink(output_path, extension_source_path)
                 .await?;
 
+            if replaced {
+                this.update(cx, |_, cx| {
+                    cx.emit(Event::DevExtensionReplaced(extension_id.clone()))
+                })?;
+            }
             this.update(cx, |this, cx| this.reload(None, cx))?.await;
             this.update(cx, |this, cx| {
                 cx.emit(Event::ExtensionInstalled(extension_id.clone()));

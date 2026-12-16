@@ -262,6 +262,8 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     upstream
         .call(|_, store| async move { assert!(store.data().lathe.is_none()) }.boxed())
         .await?;
+    drop(upstream.clone());
+    assert!(upstream.call(|_, _| async {}.boxed()).await.is_err());
     Ok(())
 }
 

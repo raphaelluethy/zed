@@ -19,6 +19,14 @@ use workspace::{AppState, MultiWorkspace};
 const ID: &str = "test-lathe-extension";
 const MANIFEST: &str = include_str!("../../../extensions/test-lathe-extension/extension.toml");
 
+#[test]
+fn extension_text_stays_on_one_line() {
+    assert_eq!(
+        single_line(" \nLathe\u{0}\t  host\u{2028}test\r"),
+        "Lathe host test"
+    );
+}
+
 fn setup(cx: &mut TestAppContext) -> (Arc<AppState>, Entity<ExtensionStore>) {
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -65,6 +73,42 @@ async fn uninstall_without_loading(cx: &mut TestAppContext) {
         )
         .await;
     check_uninstall(&store, cx).await;
+}
+
+#[gpui::test]
+async fn replacing_dev_extension_clears_grants(cx: &mut TestAppContext) {
+    let (app, store) = setup(cx);
+    let database = cx.update(|cx| KeyValueStore::global(cx));
+    let root = paths::extensions_dir();
+    app.fs
+        .as_fake()
+        .insert_tree(
+            root,
+            serde_json::json!({
+                "installed": {}, "work": {},
+                "first": {"extension.toml": MANIFEST},
+                "second": {"extension.toml": MANIFEST},
+            }),
+        )
+        .await;
+    for source in ["first", "first", "second"] {
+        let task = store.update(cx, |store, cx| {
+            store.install_dev_extension(root.join(source), cx)
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(extension_host::RELOAD_DEBOUNCE_DURATION);
+        task.await.expect("install dev extension");
+        cx.run_until_parked();
+        if source == "first" {
+            assert!(!cx.update(|cx| cx.has_global::<PermissionStore>()));
+            database
+                .write_kvp(key(ID), r#"{"buffer:read":true}"#.into())
+                .await
+                .expect("seed grant");
+        }
+    }
+    assert_eq!(database.read_kvp(&key(ID)).expect("query grants"), None);
 }
 
 #[gpui::test]
@@ -120,6 +164,10 @@ async fn check_uninstall(store: &Entity<ExtensionStore>, cx: &mut TestAppContext
     task.await.expect("uninstall");
     cx.run_until_parked();
     assert_eq!(database.read_kvp(&key(ID)).expect("query grants"), None);
+    // Complete a read from before uninstall after the background delete has finished.
+    let permissions = cx.update(Permissions::global);
+    permissions.finish_load(&ID.into(), 0, [(BufferRead, true)].into());
+    assert!(!permissions.grants().allows(ID, BufferRead));
     store.read_with(cx, |store, cx| {
         assert!(cx.has_global::<PermissionStore>());
         assert!(!cx.has_global::<LatheExtensions>());
@@ -240,10 +288,16 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
                 .any(|action| action.name() == "extension::RunCommand")
         );
     });
+    let database = cx.update(|_, cx| KeyValueStore::global(cx));
+    database.write_kvp(key(ID), "{bad json".into()).await?;
     let extension = load(ID, "test_lathe_extension.wasm").await?;
     assert!(host.lathe_hooks.get().is_some());
     assert_eq!(INITIALIZATIONS.get(), 1);
     add(extension.clone(), cx);
+    assert!(
+        workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()),
+        "guest init must not prompt for ui:status"
+    );
     let after = intercept(cx).await;
     assert_eq!(before.exclusive, after.exclusive);
     assert_eq!(before.results.len(), after.results.len());
@@ -253,12 +307,13 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
         assert!(left.action.partial_eq(&*right.action));
     }
     cx.simulate_accessibility_activation();
-    let state = State::new(
+    let mut state = State::new(
         ApiVersion::V0_1,
         ID.into(),
         MANIFEST,
         host.lathe_hooks.clone(),
     )?;
+    state.in_command = true;
     let prompts = |cx: &VisualTestContext| {
         workspace.read_with(cx, |workspace, _| workspace.notification_ids())
     };
@@ -291,8 +346,51 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
         .context("dispatched RunCommand")?
         .await;
     cx.run_until_parked();
-    let read = permissions::notification_id(ID, &[BufferRead]);
-    assert_eq!(prompts(cx).as_slice(), std::slice::from_ref(&read));
+    let permissions = cx.update(|_, cx| Permissions::global(cx));
+    assert_eq!(
+        prompts(cx),
+        [permissions.prompt_id(ID).context("read prompt")?]
+    );
+    for suppress in [false, true] {
+        let prompt = prompts(cx).pop().context("visible prompt")?;
+        workspace.update(cx, |workspace, cx| {
+            if suppress {
+                workspace.suppress_notification(&prompt, cx);
+            } else {
+                workspace.clear_all_notifications(cx);
+            }
+        });
+        assert!(prompts(cx).is_empty());
+        cx.dispatch_action(RunCommand {
+            extension_id: ID.into(),
+            command_id: "read".into(),
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.global_mut::<LatheExtensions>().running.pop())
+            .context("retried RunCommand")?
+            .await;
+        cx.run_until_parked();
+        assert_eq!(prompts(cx).len(), 1, "retry must restore consent");
+        assert_ne!(prompts(cx), [prompt]);
+        assert_eq!(
+            prompts(cx),
+            [permissions.prompt_id(ID).context("new prompt")?]
+        );
+    }
+    let read = permissions.prompt_id(ID).context("read prompt")?;
+    extension
+        .call(|_, store| {
+            Box::pin(async move {
+                assert!(
+                    store
+                        .data()
+                        .lathe
+                        .as_ref()
+                        .is_some_and(|state| !state.in_command)
+                );
+            })
+        })
+        .await?;
     assert!(state.require(BufferRead).is_err());
     assert!(state.require(UiStatus).is_err());
     cx.run_until_parked();
@@ -300,7 +398,10 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     click("Allow", cx);
     assert_eq!(state.require(BufferRead), Ok(()));
     assert!(state.require(UiStatus).is_err());
-    assert_eq!(prompts(cx), [permissions::notification_id(ID, &[UiStatus])]);
+    assert_eq!(
+        prompts(cx),
+        [permissions.prompt_id(ID).context("status prompt")?]
+    );
     click("Deny", cx);
     assert!(state.require(UiStatus).is_err());
     cx.run_until_parked();
@@ -309,8 +410,6 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     let (restarted, _requests) = cx.update(|_, cx| Permissions::new(cx));
     restarted.load_grants(&ID.into())?;
     assert!(restarted.grants().allows(ID, BufferRead));
-    restarted.request_permission(&ID.into(), UiStatus);
-    assert!(!restarted.awaiting_consent(ID));
     assert!(!restarted.grants().allows(ID, UiStatus));
 
     cx.dispatch_action(ManagePermissions);
@@ -322,9 +421,13 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
         .context("permissions picker")?;
     picker.update_in(cx, |picker, window, cx| {
         assert_eq!(picker.delegate.match_count(), 2);
-        picker.set_query("active buffer", window, cx);
+        picker.set_query("actbuf", window, cx);
     });
     cx.run_until_parked();
+    assert_eq!(
+        picker.read_with(cx, |picker, _| picker.delegate.match_count()),
+        1
+    );
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
     assert!(
@@ -362,6 +465,9 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     assert!(extension.call(|_, _| Box::pin(async {})).await.is_err());
     replacement.call(|_, _| Box::pin(async {})).await?;
     assert_eq!(state.require(BufferRead), Ok(()));
+    assert!(state.require(UiStatus).is_err());
+    cx.run_until_parked();
+    assert!(prompts(cx).is_empty());
     unload(cx);
     store.update(cx, |_, cx| {
         cx.emit(extension_host::Event::ExtensionUninstalled(ID.into()))
@@ -369,7 +475,6 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     state.load_grants()?;
     assert!(state.require(BufferRead).is_err());
     cx.run_until_parked();
-    let database = cx.update(|_, cx| KeyValueStore::global(cx));
     assert_eq!(database.read_kvp(&key(ID))?, None);
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();

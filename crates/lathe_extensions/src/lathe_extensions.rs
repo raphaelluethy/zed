@@ -51,7 +51,9 @@ pub fn init(cx: &mut App) {
     cx.set_global(LatheInitializer(install));
     // An extension may be uninstalled without ever loading in this session.
     cx.subscribe(&ExtensionStore::global(cx), |_, event, cx| {
-        if let extension_host::Event::ExtensionUninstalled(id) = event {
+        if let extension_host::Event::ExtensionUninstalled(id)
+        | extension_host::Event::DevExtensionReplaced(id) = event
+        {
             Permissions::uninstall(id, cx);
         }
     })
@@ -107,6 +109,19 @@ fn installed(cx: &App) -> impl Iterator<Item = &WasmExtension> {
         .flat_map(|state| &state.extensions)
 }
 
+fn single_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for word in text.split(|character: char| character.is_whitespace() || character.is_control()) {
+        if !word.is_empty() {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    line
+}
+
 fn refresh(cx: &mut App) {
     let store = ExtensionStore::global(cx);
     let store = store.read(cx);
@@ -130,9 +145,10 @@ fn refresh(cx: &mut App) {
     for extension in &state.extensions {
         let manifest = &extension.manifest;
         if let Some(lathe) = &extension.lathe {
+            let name = single_line(&manifest.name);
             for (id, title) in &lathe.commands {
                 commands.push(ProvidedCommand {
-                    name: format!("{}: {title}", manifest.name).into(),
+                    name: format!("{name}: {title}").into(),
                     action: Box::new(RunCommand {
                         extension_id: manifest.id.clone(),
                         command_id: id.clone(),
@@ -167,21 +183,38 @@ fn run_command(
         );
         return;
     };
+    if let Some(prompt) = cx
+        .global::<LatheExtensions>()
+        .permissions
+        .prompt_id(&action.extension_id)
+        && !workspace.has_notification(&prompt)
+    {
+        Permissions::retry_prompt(&action.extension_id, cx);
+    }
     let command = action.command_id.clone();
     let task = cx.spawn(async move |workspace, cx| {
         if let Err(error) = extension.run_lathe_command(command.clone()).await {
+            let denied = error.to_string().starts_with("permission denied:");
+            if denied {
+                // The guest can finish before the UI drains its permission requests.
+                cx.update(Permissions::refresh);
+            }
             workspace
                 .update(cx, |workspace, cx| {
-                    if error.to_string().starts_with("permission denied:")
-                        && cx
+                    if denied
+                        && let Some(prompt) = cx
                             .global::<LatheExtensions>()
                             .permissions
-                            .awaiting_consent(&extension.manifest.id)
+                            .prompt_id(&extension.manifest.id)
+                        && workspace.has_notification(&prompt)
                     {
                         return;
                     }
                     workspace.show_error(
-                        format!("{}: {command} failed: {error:#}", extension.manifest.name),
+                        single_line(&format!(
+                            "{}: {command} failed: {error:#}",
+                            extension.manifest.name
+                        )),
                         cx,
                     );
                 })

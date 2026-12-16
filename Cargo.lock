@@ -10157,6 +10157,7 @@ dependencies = [
  "extension_host",
  "fs",
  "futures 0.3.34",
+ "fuzzy",
  "gpui",
  "gpui_tokio",
  "lathe_extension_host",

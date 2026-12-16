@@ -59,6 +59,12 @@ impl WasmExtension {
                 store,
                 |state| &mut state.lathe,
                 async move |bindings, store| {
+                    store
+                        .data_mut()
+                        .lathe
+                        .as_mut()
+                        .context("missing Lathe state")?
+                        .in_command = true;
                     let result = match bindings {
                         Bindings::V0_1(guest) => {
                             guest
