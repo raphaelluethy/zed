@@ -36,3 +36,41 @@ runs and commit statuses concurrently, then resume only unfinished lists.
 Author and review-request filters use [GitHub search](https://docs.github.com/en/rest/search/search#about-search),
 which has a separate rate limit, caps results at 1,000 and omits the head SHA.
 Unfiltered lists use the repository endpoint. No read needs a new RPC.
+
+## PR2a: Pull Request Panel
+
+`pr_ui` registers an empty dock panel. A restored dock can select a panel while
+closed, so the panel checks visibility after the dock finishes updating. Only
+then does it subscribe to Git changes, resolve the active repository's default
+remote and load credentials. It uses the same snapshot for local and remote
+projects. The client makes all HTTP requests. On SSH projects, upstream's
+`apply_remote_update` emits no event when only the remote URL changes. The
+panel picks up the new URL on the next refresh or Git event.
+
+Connect validates a personal access token with one `/user` request. The scoped
+key-value store maps the provider origin to the active login. The credentials
+provider stores the token under that origin and login. The panel never requests
+an environment token. One list call supplies all rows, including draft status.
+Reopening the panel on the same repository reuses the last page for five
+minutes. Hiding the panel cancels requests and timers. Rate limits survive
+hiding and switching repositories. The loader remembers up to 16 origins and
+bounds the retry delay to 30 seconds through one hour.
+
+Upstream files to check during a sync:
+
+- `Cargo.toml` and `Cargo.lock` add the `pr_ui` workspace crate.
+- `crates/zed/Cargo.toml` links it. `crates/zed/src/zed.rs` registers the panel
+  and includes its action namespace in the test.
+- `crates/settings_content/src/settings_content.rs` adds `pull_request_panel`
+  to the settings schema and deserializer using `PanelSettingsContent`.
+- `crates/settings/src/vscode_import.rs` leaves this field unset on import.
+- `assets/settings/default.json` sets the dock, width and status bar button.
+  At 360 px the panel matches the Git Panel and fits more of each title.
+- `crates/settings_ui/src/page_data.rs` includes the panel settings section
+  defined in `crates/settings_ui/src/page_data/pull_request_panel.rs`.
+- `crates/git_hosting_providers/src/providers/github_pull_requests.rs` shares
+  PR1's instance URL validation with the panel so it checks the host before
+  offering Connect or looking up credentials.
+- `docs/src/git.md` explains connection and refresh behavior.
+
+No upstream bug fix or protocol change was needed.

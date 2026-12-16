@@ -1102,6 +1102,14 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  "pull_request_panel": {
+    // Show the Pull Requests button in the status bar.
+    "button": true,
+    // Dock the panel on the left or right.
+    "dock": "right",
+    // Default width of the panel in pixels.
+    "default_width": 360,
+  },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
