@@ -151,12 +151,15 @@ pub(super) async fn open_file(
     Ok(buffer)
 }
 
+/// Resolves a one-based line and column to an anchor. Agents often get the column of a
+/// symbol slightly wrong or omit it on lines that repeat the symbol, so a symbol snaps
+/// to its occurrence nearest the column (or the first one), with a note saying so.
 pub(super) fn position(
     buffer: &Buffer,
     line: u32,
     column: Option<u32>,
     symbol: Option<&str>,
-) -> Result<Anchor, String> {
+) -> Result<(Anchor, Option<String>), String> {
     let snapshot = buffer.snapshot();
     let row = line
         .checked_sub(1)
@@ -172,41 +175,64 @@ pub(super) fn position(
     let line_text: String = snapshot
         .text_for_range(Point::new(row, 0)..Point::new(row, length))
         .collect();
-    let offset = if let Some(column) = column {
-        let index = column.checked_sub(1).ok_or("Columns start at 1")?;
-        let offset = line_text
-            .char_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(line_text.len()))
-            .nth(index as usize)
-            .ok_or_else(|| format!("Column {column} is outside line {line}"))?;
-        if let Some(symbol) = symbol
-            && !line_text
-                .get(offset..)
-                .is_some_and(|text| text.starts_with(symbol))
-        {
-            return Err("The symbol does not start at the given column".into());
-        }
-        offset
-    } else if let Some(symbol) = symbol {
-        let offset = line_text
-            .find(symbol)
+    if column == Some(0) {
+        return Err("Columns start at 1".into());
+    }
+    let (offset, note) = match (column, symbol) {
+        (_, Some(symbol)) => {
+            let occurrences = line_text
+                .match_indices(symbol)
+                .map(|(offset, _)| (offset, line_text[..offset].chars().count() as u32 + 1))
+                .collect::<Vec<_>>();
+            // min_by_key keeps the first of equally near occurrences.
+            let (offset, used_column) = match column {
+                Some(column) => occurrences
+                    .iter()
+                    .min_by_key(|(_, occurrence)| occurrence.abs_diff(column)),
+                None => occurrences.first(),
+            }
+            .copied()
             .ok_or_else(|| format!("Symbol not found on line {line}"))?;
-        if line_text.rfind(symbol) != Some(offset) {
-            return Err("Symbol occurs more than once on this line. Supply its column.".into());
+            let others = occurrences
+                .iter()
+                .filter(|(other, _)| *other != offset)
+                .map(|(_, column)| column.to_string())
+                .collect::<Vec<_>>();
+            let mut note = Vec::new();
+            if let Some(column) = column.filter(|column| *column != used_column) {
+                note.push(format!(
+                    "Used {symbol:?} at column {used_column}, nearest to column {column}."
+                ));
+            } else if !others.is_empty() {
+                note.push(format!("Used {symbol:?} at column {used_column}."));
+            }
+            if !others.is_empty() {
+                note.push(format!(
+                    "It also occurs at column {} on line {line}.",
+                    others.join(", ")
+                ));
+            }
+            (offset, (!note.is_empty()).then(|| note.join(" ")))
         }
-        offset
-    } else {
-        0
+        (Some(column), None) => {
+            let offset = line_text
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .chain(std::iter::once(line_text.len()))
+                .nth(column as usize - 1)
+                .ok_or_else(|| format!("Column {column} is outside line {line}"))?;
+            (offset, None)
+        }
+        (None, None) => (0, None),
     };
-    Ok(snapshot.anchor_before(Point::new(row, offset as u32)))
+    Ok((snapshot.anchor_before(Point::new(row, offset as u32)), note))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use fs::{FakeFs, Fs as _};
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
     use serde_json::json;
     use settings::SettingsStore;
     use std::path::PathBuf;
@@ -285,18 +311,16 @@ mod tests {
                 display_path(project.read(cx), buffer, cx).as_deref(),
                 Some("first/lib.rs")
             );
-            let anchor = position(buffer, 1, Some(3), Some("λ")).expect("Unicode column");
+            let (anchor, _) = position(buffer, 1, Some(3), Some("λ")).expect("Unicode column");
             assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 5));
-            assert_eq!(position(buffer, 1, None, Some("λ")), Ok(anchor));
+            assert_eq!(position(buffer, 1, None, Some("λ")), Ok((anchor, None)));
             assert!(position(buffer, 1, Some(4), None).is_ok());
             assert!(position(buffer, 0, None, None).is_err());
             assert!(position(buffer, 3, None, None).is_err());
             assert!(position(buffer, 1, Some(0), None).is_err());
             assert!(position(buffer, 1, Some(5), None).is_err());
             assert!(position(buffer, 1, None, Some("")).is_err());
-            assert!(position(buffer, 2, None, Some("foo")).is_err());
-            assert!(position(buffer, 2, Some(4), Some("foo")).is_err());
-            assert!(position(buffer, 2, Some(5), Some("foo")).is_ok());
+            assert!(position(buffer, 2, None, Some("bar")).is_err());
         });
 
         filesystem.pause_events();
@@ -321,5 +345,38 @@ mod tests {
                 .is_err()
         );
         filesystem.unpause_events_and_flush();
+    }
+
+    #[gpui::test]
+    fn lsp_query_snaps_an_inexact_column_to_the_nearest_symbol(cx: &mut TestAppContext) {
+        let buffer = cx.new(|cx| Buffer::local("let value = compute(value);", cx));
+        buffer.read_with(cx, |buffer, _| {
+            let (anchor, note) =
+                position(buffer, 1, Some(6), Some("value")).expect("column off by one");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 4));
+            assert_eq!(
+                note.as_deref(),
+                Some(
+                    "Used \"value\" at column 5, nearest to column 6. It also occurs at column 21 on line 1."
+                )
+            );
+            let (anchor, _) =
+                position(buffer, 1, Some(19), Some("value")).expect("column off by two");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 20));
+        });
+    }
+
+    #[gpui::test]
+    fn lsp_query_uses_the_first_of_repeated_symbols_without_a_column(cx: &mut TestAppContext) {
+        let buffer = cx.new(|cx| Buffer::local("λλ.value = value;", cx));
+        buffer.read_with(cx, |buffer, _| {
+            let (anchor, note) =
+                position(buffer, 1, None, Some("value")).expect("first occurrence");
+            assert_eq!(anchor.to_point(&buffer.snapshot()), Point::new(0, 5));
+            assert_eq!(
+                note.as_deref(),
+                Some("Used \"value\" at column 4. It also occurs at column 12 on line 1.")
+            );
+        });
     }
 }

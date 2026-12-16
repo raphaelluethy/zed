@@ -28,7 +28,7 @@ pub struct LspQuery {
     pub line: Option<u32>,
     /// One-based Unicode character column, defaults to 1 if symbol is absent.
     pub column: Option<u32>,
-    /// Exact text on the line. Supply column to disambiguate repeated occurrences.
+    /// Exact text on the line. Uses the occurrence nearest to column, or the first one without a column.
     pub symbol: Option<String>,
     /// Nonempty search string for workspace_symbols only.
     pub query: Option<String>,
@@ -188,7 +188,7 @@ impl LspQuery {
         let buffer = open_file(project, path, cx)
             .await
             .map_err(anyhow::Error::msg)?;
-        let position = self
+        let (position, position_note) = self
             .line
             .map(|line| {
                 buffer.read_with(cx, |buffer, _| {
@@ -196,7 +196,8 @@ impl LspQuery {
                 })
             })
             .transpose()
-            .map_err(anyhow::Error::msg)?;
+            .map_err(anyhow::Error::msg)?
+            .unzip();
         let _registration = project.update(cx, |project, cx| {
             project.register_buffer_with_language_servers(&buffer, cx)
         });
@@ -260,7 +261,10 @@ impl LspQuery {
             current_path == Some(path),
             "File changed or became inaccessible during query"
         );
-        Ok(output.finish())
+        Ok(match position_note.flatten() {
+            Some(note) => format!("{note}\n{}", output.finish()),
+            None => output.finish(),
+        })
     }
 }
 
