@@ -14,7 +14,12 @@ impl ForkUndo for FakeGitRepository {
         })
     }
 
-    fn check_undo_tree(&self, _after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>> {
+    fn check_undo_tree(
+        &self,
+        _after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+    ) -> BoxFuture<'_, Result<()>> {
         async move {
             match mode {
                 RestoreMode::Soft => Ok(()),
@@ -37,7 +42,7 @@ impl ForkUndo for FakeGitRepository {
                             .all(|(_, status)| status.is_untracked()),
                         "Cannot undo: commit or stash your changes first"
                     );
-                    Ok(())
+                    self.check_undo_additions(before).await
                 }
             }
         }
@@ -87,26 +92,33 @@ impl ForkUndo for FakeGitRepository {
                 Ok(())
             }),
             RestoreMode::Hard => async move {
-                let added = self
-                    .with_state_async(false, |state| {
-                        Ok(state
-                            .head_contents
-                            .keys()
-                            .filter(|path| !state.index_contents.contains_key(*path))
-                            .cloned()
-                            .collect::<Vec<_>>())
-                    })
-                    .await?;
-                let root = self.dot_git_path.parent().context("Missing worktree")?;
-                for path in added {
-                    anyhow::ensure!(
-                        !self.fs.is_file(&root.join(path.as_std_path())).await,
-                        "Undo would overwrite {path:?}"
-                    );
-                }
+                self.check_undo_additions(before).await?;
                 self.hard_reset(before.to_string(), environment).await
             }
             .boxed(),
         }
+    }
+}
+
+impl FakeGitRepository {
+    async fn check_undo_additions(&self, before: Oid) -> Result<()> {
+        let added = self
+            .with_state_async(false, move |state| {
+                Ok(state
+                    .commit_contents(&before.to_string())?
+                    .keys()
+                    .filter(|path| !state.index_contents.contains_key(*path))
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .await?;
+        let root = self.dot_git_path.parent().context("Missing worktree")?;
+        for path in added {
+            anyhow::ensure!(
+                !self.fs.is_file(&root.join(path.as_std_path())).await,
+                "Undo would overwrite {path:?}"
+            );
+        }
+        Ok(())
     }
 }

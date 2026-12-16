@@ -223,7 +223,7 @@ impl FakeGitRepositoryState {
             .map_or(revision, String::as_str)
     }
 
-    fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
+    pub(super) fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
         if self.refs.get("HEAD").map(String::as_str) == Some(sha) {
             return Ok(&self.head_contents);
         }

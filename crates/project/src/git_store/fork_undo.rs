@@ -150,7 +150,7 @@ impl RestoreTip {
         let backend = &local.backend;
         let reference = &self.after.reference;
         // Moving HEAD alone can make a clean index look dirty. Report the move first.
-        let tree = backend.check_undo_tree(expected, self.mode).await;
+        let tree = backend.check_undo_tree(expected, target, self.mode).await;
         let head = backend.undo_head().await?;
         anyhow::ensure!(
             head.oid == expected && head.reference == *reference,

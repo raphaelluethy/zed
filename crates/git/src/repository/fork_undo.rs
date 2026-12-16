@@ -18,7 +18,12 @@ pub enum RestoreMode {
 pub trait ForkUndo {
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>>;
 
-    fn check_undo_tree(&self, after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>>;
+    fn check_undo_tree(
+        &self,
+        after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+    ) -> BoxFuture<'_, Result<()>>;
 
     fn compare_and_swap_ref(
         &self,
@@ -58,7 +63,12 @@ impl ForkUndo for RealGitRepository {
             .boxed()
     }
 
-    fn check_undo_tree(&self, after: Oid, mode: RestoreMode) -> BoxFuture<'_, Result<()>> {
+    fn check_undo_tree(
+        &self,
+        after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+    ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
@@ -96,6 +106,8 @@ impl ForkUndo for RealGitRepository {
                             child.status().await?.success(),
                             "Cannot undo: git status failed"
                         );
+                        git.check_undo_additions(&after.to_string(), &before.to_string())
+                            .await?;
                     }
                 }
                 Ok(())
@@ -164,6 +176,7 @@ impl ForkUndo for RealGitRepository {
                 ensure_revision_is_not_an_option(&before)?;
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 if mode == RestoreMode::Hard {
+                    // A ref transaction hook can create a collision after the preflight.
                     git.check_undo_additions(&after, &before).await?;
                 }
                 git.run(&["read-tree", "-m", flag, &after, &before]).await?;
@@ -178,11 +191,12 @@ impl GitBinary {
         // read-tree protects ordinary untracked files but silently replaces ignored files.
         let mut child = self
             .build_command(&[
-                "diff",
+                "diff-tree",
+                "-r",
                 "--name-only",
                 "-z",
                 "--no-renames",
-                "--diff-filter=A",
+                "--diff-filter=AT",
                 after,
                 before,
                 "--",
@@ -199,13 +213,7 @@ impl GitBinary {
                     .strip_suffix(&[0])
                     .context("Incomplete git diff path")?,
             )?;
-            match std::fs::symlink_metadata(self.working_directory.join(path)) {
-                Ok(_) => bail!("Undo would overwrite {}", path.display()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => {
-                    return Err(error).with_context(|| format!("Checking {}", path.display()));
-                }
-            }
+            self.check_undo_path(path, after, before).await?;
             bytes.clear();
         }
         anyhow::ensure!(
@@ -213,5 +221,85 @@ impl GitBinary {
             "Cannot list paths to restore"
         );
         Ok(())
+    }
+
+    async fn check_undo_path(&self, path: &Path, after: &str, before: &str) -> Result<()> {
+        let mut relative = PathBuf::new();
+        for component in path {
+            relative.push(component);
+            let absolute = self.working_directory.join(&relative);
+            let metadata = match std::fs::symlink_metadata(&absolute) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Checking {}", relative.display()));
+                }
+            };
+            if metadata.is_dir() && relative != path {
+                continue;
+            }
+
+            // A tracked file may become a directory or change type. Never follow
+            // an untracked symlink to inspect the rest of the path.
+            let mode = self.undo_path_mode(after, &relative).await?;
+            let safe = match mode.as_str() {
+                "100644" | "100755" => metadata.is_file(),
+                "120000" => metadata.is_symlink(),
+                "040000" if metadata.is_dir() => !self.has_ignored_files(&relative).await?,
+                "" if metadata.is_dir() => {
+                    self.undo_path_mode(before, &relative).await? == crate::commit::GITLINK_MODE
+                        && std::fs::read_dir(absolute)?.next().transpose()?.is_none()
+                }
+                _ => false,
+            };
+            anyhow::ensure!(safe, "Undo would overwrite {}", relative.display());
+            break;
+        }
+        Ok(())
+    }
+
+    async fn undo_path_mode(&self, revision: &str, path: &Path) -> Result<String> {
+        let output = self
+            .build_command(&[
+                "--literal-pathspecs",
+                "ls-tree",
+                "--format=%(objectmode)",
+                revision,
+                "--",
+            ])
+            .arg(path)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(output.status.success(), "Cannot inspect {}", path.display());
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    async fn has_ignored_files(&self, path: &Path) -> Result<bool> {
+        let mut child = self
+            .build_command(&[
+                "--literal-pathspecs",
+                "ls-files",
+                "-z",
+                "-o",
+                "-i",
+                "--exclude-standard",
+                "--",
+            ])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = child.stdout.take().context("git ls-files has no stdout")?;
+        if stdout.read(&mut [0]).await? != 0 {
+            return Ok(true);
+        }
+        anyhow::ensure!(
+            child.status().await?.success(),
+            "Cannot check ignored files in {}",
+            path.display()
+        );
+        Ok(false)
     }
 }

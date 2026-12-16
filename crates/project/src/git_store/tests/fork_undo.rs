@@ -208,7 +208,10 @@ async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContex
     );
     std::fs::write(path.join(".gitignore"), "added\n").expect("ignore collision");
     assert_eq!(git(path, &["status", "--porcelain", "-uno"]).await, "");
-    undo(&repository, cx).await.expect_err("ignored collision");
+    let reflog = git(path, &["reflog", "show", "main"]).await;
+    let error = undo(&repository, cx).await.expect_err("ignored collision");
+    assert_eq!(error.to_string(), "Undo would overwrite added");
+    assert_eq!(git(path, &["reflog", "show", "main"]).await, reflog);
     assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
     assert_eq!(git(path, &["write-tree"]).await, index);
     assert_eq!(
@@ -226,6 +229,127 @@ async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContex
         std::fs::read_to_string(path.join("unrelated")).expect("unrelated file"),
         "keep"
     );
+}
+
+#[gpui::test]
+async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
+    git(
+        path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &base,
+            "sub",
+        ],
+    )
+    .await;
+    git(path, &["commit", "-m", "add submodule"]).await;
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "sub\n").expect("ignore sub");
+    std::fs::write(path.join("sub"), "local").expect("create ignored file");
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("ignored file at gitlink");
+    assert_eq!(error.to_string(), "Undo would overwrite sub");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(
+        std::fs::read_to_string(path.join("sub")).expect("local file"),
+        "local"
+    );
+    std::fs::remove_file(path.join("sub")).expect("clear collision");
+    std::fs::create_dir(path.join("sub")).expect("empty submodule directory");
+    undo(&repository, cx).await.expect("restore gitlink");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["rev-parse", ":sub"]).await, base);
+}
+
+#[gpui::test]
+async fn mixed_undo_checks_staged_gitlinks_even_when_ignored(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Mixed), cx).await;
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
+    git(
+        path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &tip,
+            "sub",
+        ],
+    )
+    .await;
+    let error = undo(&repository, cx).await.expect_err("staged gitlink");
+    assert!(error.to_string().contains("staged changes"));
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["rev-parse", ":sub"]).await, tip);
+}
+
+#[gpui::test]
+async fn hard_undo_replaces_a_tracked_directory_only_without_ignored_files(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let folder = path.join("folder");
+    std::fs::create_dir(&folder).expect("create folder");
+    std::fs::write(folder.join("tracked"), "nested").expect("nested file");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "directory"]).await;
+    git(path, &["rm", "-r", "folder"]).await;
+    std::fs::write(&folder, "replacement").expect("replace directory");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "local\n").expect("ignore local");
+    std::fs::write(folder.join("local"), "keep").expect("ignored file");
+    let error = undo(&repository, cx).await.expect_err("ignored child");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("local")).expect("local file"),
+        "keep"
+    );
+    std::fs::remove_file(folder.join("local")).expect("clear collision");
+    undo(&repository, cx).await.expect("restore file");
+    assert_eq!(
+        std::fs::read_to_string(&folder).expect("file"),
+        "replacement"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn hard_undo_protects_an_ignored_symlink_ancestor(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::create_dir_all(path.join("folder/nested")).expect("create directory");
+    std::fs::write(path.join("folder/nested/file"), "tracked").expect("new file");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "nested file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "folder\n").expect("ignore link");
+    std::fs::create_dir(path.join("dest")).expect("create destination");
+    std::os::unix::fs::symlink("dest", path.join("folder")).expect("create link");
+    let error = undo(&repository, cx).await.expect_err("ignored symlink");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(
+        std::fs::read_link(path.join("folder")).expect("link"),
+        Path::new("dest")
+    );
+    assert!(!path.join("dest/nested").exists());
 }
 
 #[gpui::test]
