@@ -12,6 +12,14 @@ pub(super) fn remove(
     name: &LanguageServerName,
     cx: &mut App,
 ) -> Task<Result<()>> {
+    if !proxy
+        .language_registry
+        .lsp_adapters(language)
+        .iter()
+        .any(|adapter| &adapter.name == name && adapter.adapter.is_extension())
+    {
+        return Task::ready(Ok(()));
+    }
     proxy.language_registry.remove_lsp_adapter(language, name);
     let stores = match &proxy.lsp_access {
         LspAccess::ViaLspStore(store) => store.upgrade().into_iter().collect(),

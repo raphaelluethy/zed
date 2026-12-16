@@ -85,6 +85,76 @@ pub(crate) async fn check_language_server_reenable(
 }
 
 #[gpui::test]
+async fn disabling_extension_keeps_same_name_builtin_server_running(cx: &mut TestAppContext) {
+    use extension::ExtensionLanguageServerProxy;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/project", json!({"main.rs": ""})).await;
+    let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+    let (languages, store) = project.read_with(cx, |project, _| {
+        (project.languages().clone(), project.lsp_store())
+    });
+    languages.add(language::rust_lang());
+    let mut servers = languages.register_fake_lsp(
+        "Rust",
+        language::FakeLspAdapter {
+            name: "builtin",
+            ..Default::default()
+        },
+    );
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(Path::new("/project/main.rs"), cx)
+        })
+        .await
+        .expect("open Rust buffer");
+    let _server = servers.next().await.expect("built-in server");
+    cx.run_until_parked();
+    let server_ids = |cx: &TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            project
+                .language_server_statuses(cx)
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let original = server_ids(cx);
+    assert_eq!(original.len(), 1);
+
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    language_extension::init(
+        LspAccess::ViaLspStore(store.downgrade()),
+        proxy.clone(),
+        languages.clone(),
+    );
+    fs.insert_tree(
+        "/extensions/installed/fake-extension",
+        json!({"extension.toml": r#"
+            id = "fake-extension"
+            name = "Fake Extension"
+            version = "1.0.0"
+            schema_version = 1
+            [language_servers.builtin]
+            language = "Rust"
+        "#}),
+    )
+    .await;
+    let _store = create_extension_store_with(fs, proxy.clone(), cx);
+    let language = LanguageName::new_static("Rust");
+    let name = LanguageServerName("builtin".into());
+    proxy.register_language_server(Arc::new(FakeExtension), name.clone(), language.clone());
+    assert_eq!(languages.lsp_adapters(&language).len(), 1);
+    set_disabled("fake-extension", true, cx);
+    assert_eq!(server_ids(cx), original);
+    assert!(
+        languages
+            .lsp_adapter(&language, &name)
+            .is_some_and(|adapter| !adapter.adapter.is_extension())
+    );
+}
+
+#[gpui::test]
 async fn remote_server_stops_on_upgrade_and_uninstall_but_not_disable(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,

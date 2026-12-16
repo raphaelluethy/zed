@@ -50,7 +50,7 @@ A per-project guard prevents overlapping Install All runs across windows. Serial
 
 ## EM1: Restart language servers after re-enabling an extension {#em1-lsp-reenable}
 
-Unloading an extension now shuts down its local servers without changing the user's start preferences. This also fixes an upstream bug: after an upgrade or reinstall, open buffers could not restart the server until the user restarted it manually. An explicit Stop Language Server still holds across reloads.
+Unloading an extension shuts down its local servers without changing the user's start preferences. This fixes an upstream bug: even an upgrade without disabling the extension could block automatic restarts. A headless server built from the fork also shuts down adapters on upgrade and uninstall without recording a stop override. An explicit Stop Language Server still holds across reloads.
 
 Upgrades and uninstalls send `StopLanguageServers` to remote and collaboration hosts exactly as upstream does. Only disable skips that request. Otherwise a guest disabling an extension would stop the host's server for everyone. The host treats the request as an explicit Stop and records a `false` start override, which blocks automatic starts until a manual restart.
 
@@ -58,6 +58,6 @@ On SSH remotes running upstream's pinned remote server, the server's own extensi
 
 - `crates/extension_host/src/extension_host.rs` (+8/−1) selects the disable path only for an extension that remains installed but inactive.
 - `crates/extension/src/extension_host_proxy.rs` (+22/−0) adds and forwards `remove_disabled_language_server`. Its default delegates to ordinary removal.
-- `crates/language_extension/src/extension_lsp_adapter.rs` (+15/−2) keeps the existing workspace and headless removal paths and delegates disable to the fork's `extension_lsp_adapter/disabled.rs`.
+- `crates/language_extension/src/extension_lsp_adapter.rs` (+15/−2) keeps the existing workspace and headless removal paths and delegates disable to the fork's `extension_lsp_adapter/disabled.rs`. It leaves a built-in server running when the registry rejected an extension's same-name adapter.
 - `crates/project/src/lsp_store.rs` (+1/−0) includes the fork's `lsp_store/extension_shutdown.rs` (+30/−0). It shuts down local servers without writing an override and reuses upstream's remote stop request.
 - `crates/extension_host/src/extension_store_test.rs` (+5/−2) appends the local checks after upstream's reload and explicit restart. The fork's `extension_store_test/activation/language_servers.rs` checks registration for open and new Gleam buffers, an explicit stop and the requests a mock host receives.
