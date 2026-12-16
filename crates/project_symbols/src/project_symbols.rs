@@ -122,7 +122,11 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(symbol) = self.symbol_for_match(self.selected_match_index).cloned() {
+        if let Some(symbol) = self
+            .matches
+            .get(self.selected_match_index)
+            .map(|mat| self.symbols[mat.candidate_id].clone())
+        {
             let buffer = self.project.update(cx, |project, cx| {
                 project.open_buffer_for_symbol(&symbol, cx)
             });
@@ -196,7 +200,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
-        let symbol = self.symbol_for_match(self.selected_match_index)?.clone();
+        let candidate_id = self.matches.get(self.selected_match_index)?.candidate_id;
+        let symbol = self.symbols.get(candidate_id)?.clone();
         Some(PreviewUpdate::from_symbol(symbol))
     }
 
