@@ -25,6 +25,16 @@ impl FileFinderDelegate {
             || self.search_in_flight.load(atomic::Ordering::Acquire)
     }
 
+    /// The file finder's create suggestion would take precedence over a real
+    /// result from another source in a combined picker.
+    pub fn existing_match_count(&self) -> usize {
+        self.matches
+            .matches
+            .iter()
+            .rposition(|item| !matches!(item, Match::CreateNew(_)))
+            .map_or(0, |index| index + 1)
+    }
+
     pub(super) fn load_detached_history(
         &mut self,
         window: &mut Window,
