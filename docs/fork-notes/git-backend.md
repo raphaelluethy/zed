@@ -110,6 +110,10 @@ and 8 MiB total. The queued job validates the actions before starting Git or
 writing files. One `rev-parse` checks HEAD, the upstream ID and the checked-out
 ref against the plan. The job pins the upstream by ID and sets
 `rebase.missingCommitsCheck=error` so Git also checks the replacement todo.
+Git can leave a rejected todo ready for Continue, which may skip that check.
+If the start fails, the job aborts only when its sequence editor marked this
+run, `rebase-merge` exists and Git has no `done` file. It refuses to start
+when either rebase directory already exists.
 
 The sequence editor copies the todo from a quoted environment variable. A
 reword reads the message from `<worktree git dir>/zed-rebase/<run>/<commit ID>`.

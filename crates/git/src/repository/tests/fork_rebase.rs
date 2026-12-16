@@ -627,6 +627,74 @@ async fn empty_reword_does_not_amend_the_upstream_cherry_pick(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn rejected_todo_restores_the_branch_before_continue_can_drop_a_commit(
+    cx: &mut TestAppContext,
+) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let mut plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::Pick)];
+    // Model a commit arriving between the tips check and Git reading the todo.
+    fs::write(path.join("tracked"), "keep").expect("write");
+    git_command(path, ["commit", "-am", "omitted"]);
+    let head = git_command_output(path, ["rev-parse", "HEAD"]);
+    plan.head = head.parse().expect("head");
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("omitted commit");
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("restored"),
+        "keep"
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        None
+    );
+    assert!(!repository.git_dir.join("zed-rebase").exists());
+    assert!(error.to_string().contains("stale"), "{error}");
+}
+
+#[gpui::test]
+async fn refuses_to_abort_an_external_rebase_with_no_completed_steps(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let output = repository
+        .git_binary_in_worktree()
+        .expect("git")
+        .build_command(&["rebase", "-i", "topic"])
+        .envs(operation_environment().iter())
+        .env("GIT_SEQUENCE_EDITOR", "echo invalid >")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .expect("external rebase");
+    assert!(!output.status.success());
+    let state = repository.git_dir.join(crate::REBASE_MERGE_DIR);
+    assert!(!state.join("done").exists());
+    let todo = fs::read(state.join("git-rebase-todo")).expect("external todo");
+    let actions = vec![(plan.head, RebaseAction::Pick)];
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("external operation");
+    assert!(error.to_string().contains("in progress"));
+    assert_eq!(
+        fs::read(state.join("git-rebase-todo")).expect("untouched"),
+        todo
+    );
+    git_command(path, ["rebase", "--abort"]);
+}
+
+#[gpui::test]
 async fn stale_and_invalid_plans_do_not_start_a_rebase(cx: &mut TestAppContext) {
     use RebaseAction::*;
     let (directory, repository) = setup_repository(cx);

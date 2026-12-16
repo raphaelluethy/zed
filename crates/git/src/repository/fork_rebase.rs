@@ -8,6 +8,7 @@ const MAX_REBASE_PLAN_COMMITS: usize = 10_000;
 const MAX_REBASE_PLAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_REWORD_MESSAGE_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_REWORD_BYTES: usize = 8 * 1024 * 1024;
+const STALE_REBASE_PLAN: &str = "Rebase plan is stale; reload it before rebasing";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum RebasePlanTooLarge {
@@ -164,8 +165,12 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 plan.validate_actions(&actions)?;
+                let merge_state = git.git_directory.join(crate::REBASE_MERGE_DIR);
+                let apply_state = git.git_directory.join(crate::REBASE_APPLY_DIR);
                 anyhow::ensure!(
-                    operation_in_progress(&git.git_directory)?.is_none(),
+                    !merge_state.try_exists()?
+                        && !apply_state.try_exists()?
+                        && operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
                 let (head, upstream_oid, head_ref) = git.rebase_tips(&plan.upstream).await?;
@@ -173,7 +178,7 @@ impl ForkRebase for RealGitRepository {
                     head == plan.head
                         && upstream_oid == plan.upstream_oid
                         && head_ref == plan.head_ref,
-                    "Rebase plan is stale; reload it before rebasing"
+                    STALE_REBASE_PLAN
                 );
                 let upstream = plan.upstream_oid.to_string();
                 ensure_revision_is_not_an_option(&upstream)?;
@@ -213,10 +218,24 @@ impl ForkRebase for RealGitRepository {
                         &upstream,
                     ],
                 );
-                command
-                    .env("ZED_REBASE_TODO", todo)
-                    .env("GIT_SEQUENCE_EDITOR", r#"cp -- "$ZED_REBASE_TODO""#);
-                git.run_operation(command, None).await
+                command.env("ZED_REBASE_TODO", &todo).env(
+                    "GIT_SEQUENCE_EDITOR",
+                    r#": > "$ZED_REBASE_TODO.started" && cp -- "$ZED_REBASE_TODO""#,
+                );
+                let result = git.run_operation(command, None).await;
+                // Continue can accept a rejected todo without missingCommitsCheck.
+                // Only roll back if our editor ran and Git hasn't replayed a step.
+                if result.is_err()
+                    && todo.with_added_extension("started").try_exists()?
+                    && merge_state.try_exists()?
+                    && !merge_state.join("done").try_exists()?
+                {
+                    git.run_cancellable(&["rebase", "--abort"])
+                        .await
+                        .context("Git rejected the rebase plan and could not abort the rebase")?;
+                    return result.context(STALE_REBASE_PLAN);
+                }
+                result
             })
             .boxed()
     }
