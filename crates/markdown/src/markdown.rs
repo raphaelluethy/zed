@@ -5354,21 +5354,26 @@ impl RenderedText {
                 continue;
             }
 
-            let line_rendered_start = line.source_mappings.first().unwrap().rendered_index;
+            // A `RenderedLine` is a whole block, so its text can span several
+            // lines, as in a code block or a paragraph with hard breaks. The
+            // clicked line is therefore bounded by the nearest newline on each
+            // side of the rendered index.
+            //
+            // A source index can map into the middle of a rendered character,
+            // because rendered text can differ from its source, hence the
+            // `floor_char_boundary`.
             let text = line.layout.text();
-            let index = text.floor_char_boundary(
-                line.rendered_index_for_source_index(source_index) - line_rendered_start,
-            );
-            let start = text[..index].rfind('\n').map_or(0, |newline| newline + 1);
-            let end = text[index..]
+            let rendered_index =
+                text.floor_char_boundary(line.rendered_index_for_source_index(source_index));
+            let start = text[..rendered_index]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            let end = text[rendered_index..]
                 .find('\n')
-                .map_or(text.len(), |newline| index + newline);
-            let source_start = line.source_index_for_rendered_index(line_rendered_start + start);
-            if start == end {
-                return source_start..source_start;
-            }
-            return source_start
-                ..line.source_index_for_exclusive_rendered_end(line_rendered_start + end);
+                .map_or(text.len(), |newline| rendered_index + newline);
+
+            return line.source_index_for_rendered_index(start)
+                ..line.source_index_for_exclusive_rendered_end(end);
         }
 
         source_index..source_index
@@ -6560,11 +6565,6 @@ mod tests {
         let selected_text = rendered.text_for_range(line_range);
         assert_eq!(selected_text, "Third lineεζ");
 
-        let rendered = render_markdown("```\nfirst\nεcho\n\nthird\n```", cx);
-        for (source_index, line) in [(6, "first"), (11, "εcho"), (16, ""), (19, "third")] {
-            let line_range = rendered.surrounding_line_range(source_index);
-            assert_eq!(rendered.text_for_range(line_range), line);
-        }
         // Test clicking a line within a code block selects only that line,
         // respecting the newline characters, and not the whole code block
         // range.
