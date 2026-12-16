@@ -174,9 +174,9 @@ impl LspStore {
         let OneOf::Right(location) = &original.location else {
             bail!("expected a workspace symbol without a range");
         };
-        let original_uri = location.uri.clone();
+        let original_path = location.uri.to_file_path();
         ensure!(
-            original_uri.to_file_path() == uri.to_file_path(),
+            original_path == uri.to_file_path(),
             "workspace symbol path changed"
         );
         let timeout = ProjectSettings::get_global(cx)
@@ -192,8 +192,9 @@ impl LspStore {
             let OneOf::Left(location) = resolved.location else {
                 bail!("language server returned a workspace symbol without a range");
             };
+            // Servers may encode the same path differently when resolving.
             ensure!(
-                location.uri == original_uri,
+                location.uri.to_file_path() == original_path,
                 "workspace symbol resolution changed the URI"
             );
             deferred
