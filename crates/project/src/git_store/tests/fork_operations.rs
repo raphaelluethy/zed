@@ -164,6 +164,33 @@ async fn range_diff_reads_both_versions_while_a_job_is_blocked(cx: &mut TestAppC
 }
 
 #[gpui::test]
+async fn range_diff_shares_object_read_limit(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (gate, repository, oids) = setup_gated_blob_reads(cx, MAX_CONCURRENT_OBJECT_READS).await;
+    let _holding = oids
+        .iter()
+        .map(|oid| {
+            repository.read_with(cx, |repository, cx| repository.load_blob_content(*oid, cx))
+        })
+        .collect::<Vec<_>>();
+    cx.run_until_parked();
+    assert_eq!(gate.waiting(), MAX_CONCURRENT_OBJECT_READS);
+    let mut diff = repository.read_with(cx, |repository, cx| {
+        repository.load_range_diff("missing".into(), "HEAD".into(), cx)
+    });
+    cx.run_until_parked();
+    assert!((&mut diff).now_or_never().is_none());
+    assert!(gate.release(*oids.first().expect("held read")));
+    cx.run_until_parked();
+    let error = diff
+        .now_or_never()
+        .expect("range read still blocked")
+        .expect_err("unknown commit");
+    assert!(error.to_string().contains("missing"));
+    gate.open();
+}
+
+#[gpui::test]
 async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
     init_test(cx);
     let repository = cx.new(|cx| {

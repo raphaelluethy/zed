@@ -118,7 +118,10 @@ async fn range_diff_compares_branch_tips_instead_of_the_merge_base(cx: &mut Test
     let head = git_command_output(path, ["rev-parse", "HEAD"]);
     fs::write(path.join("tracked"), "uncommitted\n").expect("dirty worktree");
 
-    let expected = git_command_output(path, ["diff", "--name-status", &base, &head, "--"]);
+    let expected = git_command_output(
+        path,
+        ["diff", "--no-renames", "--name-status", &base, &head, "--"],
+    );
     let diff = repository
         .load_range_diff(base, head)
         .await
@@ -157,6 +160,63 @@ async fn range_diff_compares_branch_tips_instead_of_the_merge_base(cx: &mut Test
         modified.new_content.as_deref(),
         Some(b"feature\n".as_slice())
     );
+}
+
+#[gpui::test]
+async fn range_diff_splits_renames_and_includes_mode_and_gitlink_changes(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let set_gitlink = |commit: &str| {
+        git_command(
+            path,
+            [
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                crate::commit::GITLINK_MODE,
+                commit,
+                "modules/example",
+            ],
+        );
+    };
+    fs::write(path.join("before"), "moved\n").expect("write file to rename");
+    git_command(path, ["add", "before"]);
+    set_gitlink("1111111111111111111111111111111111111111");
+    git_command(path, ["commit", "-m", "base"]);
+    git_command(path, ["mv", "before", "after"]);
+    git_command(path, ["update-index", "--chmod=+x", "tracked"]);
+    set_gitlink("2222222222222222222222222222222222222222");
+    git_command(path, ["commit", "-m", "head"]);
+
+    let diff = repository
+        .load_range_diff("HEAD^".into(), "HEAD".into())
+        .await
+        .expect("compare trees");
+    let [added, deleted, gitlink, executable] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(added.path, repo_path("after"));
+    assert_eq!(added.old_content, None);
+    assert_eq!(added.new_content.as_deref(), Some(b"moved\n".as_slice()));
+    assert_eq!(deleted.path, repo_path("before"));
+    assert_eq!(deleted.old_content, added.new_content);
+    assert_eq!(deleted.new_content, None);
+    assert_eq!(gitlink.path, repo_path("modules/example"));
+    assert_eq!(
+        gitlink.old_content.as_deref(),
+        Some(b"Subproject commit 1111111111111111111111111111111111111111\n".as_slice())
+    );
+    assert_eq!(
+        gitlink.new_content.as_deref(),
+        Some(b"Subproject commit 2222222222222222222222222222222222222222\n".as_slice())
+    );
+    assert_eq!(executable.path, repo_path("tracked"));
+    assert_eq!(executable.status(), CommitFileStatus::Modified);
+    assert_eq!(
+        executable.old_content.as_deref(),
+        Some(b"initial\n".as_slice())
+    );
+    assert_eq!(executable.new_content, executable.old_content);
 }
 
 #[gpui::test]
