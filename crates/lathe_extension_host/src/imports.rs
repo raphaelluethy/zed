@@ -227,3 +227,185 @@ impl workspace::Host for Slot {
         unavailable(self, Capability::WorkspaceRead)
     }
 }
+
+#[test]
+fn imports_without_grants() -> anyhow::Result<()> {
+    use crate::{ApiVersion, Grants, HookHandle, State};
+    use agents::Host as _;
+    use buffers::Host as _;
+    use commands::Host as _;
+    use decorations::Host as _;
+    use diagnostics::Host as _;
+    use extension_settings::Host as _;
+    use language_servers::Host as _;
+    use std::sync::Arc;
+    use surfaces::Host as _;
+    use tasks::Host as _;
+    use ui::Host as _;
+    use views::Host as _;
+    use workspace::Host as _;
+
+    #[track_caller]
+    fn check<T>(result: Result<T, String>, expected: &str) {
+        assert_eq!(result.err().as_deref(), Some(expected));
+    }
+
+    let hooks = HookHandle::default();
+    assert!(hooks.set(Arc::new(Grants::default())).is_ok());
+    let manifest = r#"
+        lathe_capabilities = [
+            "buffer:read", "buffer:write", "ui:status", "ui:prompt", "tasks:spawn",
+            "ui:views", "ui:decorations", "diagnostics:read", "agent:threads",
+            "workspace:read", "workspace:write", "workspace:manage"
+        ]
+    "#;
+    let mut slot = Some(State::new(
+        ApiVersion::V0_2,
+        "test".into(),
+        manifest,
+        hooks,
+    )?);
+    pollster::block_on(async {
+        check(slot.active_buffer().await, "permission denied: BufferRead");
+        check(
+            slot.edit_active_buffer(1, vec![]).await,
+            "permission denied: BufferWrite",
+        );
+        check(
+            slot.select_in_active_buffer(1, vec![]).await,
+            "permission denied: BufferWrite",
+        );
+        check(
+            slot.set_status_text(None, None).await,
+            "permission denied: UiStatus",
+        );
+        check(
+            slot.show_notification(ui::NotificationLevel::Info, "test".into())
+                .await,
+            "permission denied: UiStatus",
+        );
+        check(
+            slot.prompt_input("test".into(), None).await,
+            "permission denied: UiPrompt",
+        );
+        check(
+            slot.quick_pick("test".into(), vec![]).await,
+            "permission denied: UiPrompt",
+        );
+        let task = tasks::TaskSpec {
+            label: "test".into(),
+            command: "echo".into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+            reveal: tasks::TaskReveal::Never,
+        };
+        check(slot.spawn_task(task).await, "permission denied: TasksSpawn");
+        check(
+            slot.update_view("test".into(), views::View { nodes: vec![] })
+                .await,
+            "permission denied: UiViews",
+        );
+        check(
+            slot.remove_view("test".into()).await,
+            "permission denied: UiViews",
+        );
+        check(
+            slot.set_status_item(None).await,
+            "permission denied: UiStatus",
+        );
+        check(slot.window_folders().await, "permission denied: UiViews");
+        check(
+            slot.set_decorations(1, "test".into(), vec![]).await,
+            "permission denied: UiDecorations",
+        );
+        check(
+            slot.list_diagnostics(vec![]).await,
+            "permission denied: DiagnosticsRead",
+        );
+        check(
+            slot.start_thread("test".into(), "test".into()).await,
+            "permission denied: AgentThreads",
+        );
+        check(
+            slot.read_file("a".into()).await,
+            "permission denied: WorkspaceRead",
+        );
+        check(
+            slot.find_files("*".into(), 1).await,
+            "permission denied: WorkspaceRead",
+        );
+        let options = workspace::SearchOptions {
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            include_ignored: false,
+            include_globs: vec![],
+            exclude_globs: vec![],
+        };
+        check(
+            slot.search_text("test".into(), options, 1).await,
+            "permission denied: WorkspaceRead",
+        );
+        check(
+            slot.watch_files(vec![]).await,
+            "permission denied: WorkspaceRead",
+        );
+        check(
+            slot.apply_edit(vec![], false).await,
+            "permission denied: WorkspaceWrite",
+        );
+
+        check(
+            slot.execute_command("server".into(), "test".into(), "[]".into())
+                .await,
+            "unsupported",
+        );
+        check(
+            slot.create_file("a".into(), String::new(), false).await,
+            "unsupported",
+        );
+        check(slot.create_folder("dir".into()).await, "unsupported");
+        check(
+            slot.copy_file("a".into(), "b".into(), false).await,
+            "unsupported",
+        );
+        check(
+            slot.rename_path("a".into(), "b".into(), false).await,
+            "unsupported",
+        );
+        check(
+            slot.delete_path("a".into(), workspace::DeleteMode::Trash)
+                .await,
+            "unsupported",
+        );
+
+        let command = commands::CommandSpec {
+            id: "test".into(),
+            title: "Test".into(),
+        };
+        check(slot.register_command(command).await, "not available yet");
+        check(slot.get().await, "not available yet");
+        let location = views::Location {
+            path: "a".into(),
+            line: None,
+            column: None,
+        };
+        check(slot.open_location(location).await, "not available yet");
+        let panel = surfaces::PanelSpec {
+            id: "test".into(),
+            title: "Test".into(),
+            icon: None,
+            dock: surfaces::DockSide::Left,
+        };
+        check(slot.register_panel(panel).await, "not available yet");
+        let preview = surfaces::PreviewSpec {
+            id: "test".into(),
+            title: "Test".into(),
+            file_suffixes: vec![".txt".into()],
+        };
+        check(slot.register_preview(preview).await, "not available yet");
+        check(slot.listen_for_changes().await, "not available yet");
+    });
+    Ok(())
+}

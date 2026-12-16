@@ -19,3 +19,6 @@ parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 wasmtime.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
