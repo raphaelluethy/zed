@@ -57,6 +57,33 @@ impl ActionLog {
         self.record_user_updates = record;
     }
 
+    /// Observe an open buffer before a possible disk write, without claiming a read
+    /// or moving the version that protects the user's edits on Reject.
+    pub fn agent_will_write_file(&mut self, buffer: Entity<Buffer>, cx: &mut Context<Self>) {
+        if !self.record_user_updates {
+            return;
+        }
+        if let Some(linked) = &self.linked_action_log {
+            linked.update(cx, |log, cx| log.agent_will_write_file(buffer.clone(), cx));
+        }
+        if !self.tracked_buffers.contains_key(&buffer) {
+            self.track_buffer_internal(buffer, false, cx);
+        }
+    }
+
+    /// Native ACP writes already went through `buffer_edited` and have no reload.
+    pub fn can_attribute_disk_write(
+        &self,
+        buffer: &Entity<Buffer>,
+        version: &clock::Global,
+    ) -> bool {
+        self.tracked_buffers.get(buffer).is_none_or(|tracked| {
+            tracked.disk_writes.as_ref().is_some_and(|writes| {
+                writes.reloads.contains(version) || !writes.history.is_empty()
+            })
+        })
+    }
+
     pub(super) fn record_reload(&mut self, buffer: &Entity<Buffer>, event: &BufferEvent, cx: &App) {
         let Some(tracked) = self.tracked_buffers.get_mut(buffer) else {
             return;
@@ -184,19 +211,15 @@ impl ActionLog {
             return true;
         };
 
+        if !self.can_attribute_disk_write(&buffer, &expected_version) {
+            return false;
+        }
         // Re-registering would reset the version used to protect user edits
         // when rejecting a newly created file.
         let tracked = match self.tracked_buffers.get_mut(&buffer) {
             Some(tracked) => tracked,
             None => self.track_buffer_internal(buffer, false, cx),
         };
-        if !initial
-            && !tracked.disk_writes.as_ref().is_some_and(|writes| {
-                writes.reloads.contains(&expected_version) || !writes.history.is_empty()
-            })
-        {
-            return false;
-        }
         let writes = tracked.disk_writes.get_or_insert_default();
         writes.pending.push_back(PendingWrite {
             version: expected_version,
