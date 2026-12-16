@@ -19,6 +19,83 @@ fn set_disabled(id: &str, disabled: bool, cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn snippets_follow_extension_activation_and_uninstall(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let (proxy, registry) = cx.update(|cx| {
+        project::snippet_provider::init(cx);
+        (
+            ExtensionHostProxy::global(cx),
+            project::snippet_provider::SnippetRegistry::global(cx),
+        )
+    });
+    for id in ["first", "second", "third"] {
+        let snippet = json!({id: {"body": id}}).to_string();
+        fs.insert_tree(
+            format!("/extensions/installed/{id}"),
+            json!({
+                "extension.toml": format!(r#"
+                    id = "{id}"
+                    name = "{id}"
+                    version = "1.0.0"
+                    schema_version = 1
+                    snippets = ["ruby.json", "snippets.json"]
+                "#),
+                "ruby.json": snippet,
+                "snippets.json": snippet,
+            }),
+        )
+        .await;
+    }
+    let store = create_extension_store_with(fs.clone(), proxy, cx);
+    let names = || {
+        [Some("ruby".into()), None].map(|kind| {
+            registry
+                .get_snippets(&kind)
+                .iter()
+                .map(|snippet| snippet.name.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(names(), [["first", "second", "third"]; 2]);
+
+    fs.insert_tree(
+        "/extensions/installed/first",
+        json!({
+            "extension.toml": r#"
+            id = "first"
+            name = "first"
+            version = "2.0.0"
+            schema_version = 1
+            snippets = "ruby.json"
+        "#,
+            "ruby.json": r#"{"replacement": {"body": "updated"}}"#,
+        }),
+    )
+    .await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    cx.run_until_parked();
+    let [ruby, global] = names();
+    assert_eq!(ruby, ["replacement", "second", "third"]);
+    assert_eq!(global, ["second", "third"]);
+
+    set_disabled("first", true, cx);
+    assert_eq!(names(), [["second", "third"]; 2]);
+    set_disabled("first", false, cx);
+    let [ruby, global] = names();
+    assert_eq!(ruby, ["second", "third", "replacement"]);
+    assert_eq!(global, ["second", "third"]);
+
+    let uninstall = store.update(cx, |store, cx| {
+        store.uninstall_extension("first".into(), cx)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    uninstall.await.expect("uninstall extension");
+    assert_eq!(names(), [["second", "third"]; 2]);
+}
+
+#[gpui::test]
 async fn disabled_extension_stays_installed_across_updates_and_restart(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());

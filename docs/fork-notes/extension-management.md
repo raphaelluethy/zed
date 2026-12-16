@@ -21,8 +21,6 @@ Upstream files to check during a sync:
 
 `extension_management.rs` builds the shared menu entries and writes preferences through the settings file queue. A development extension has only the local activation toggle. Its gallery counterpart has no management actions.
 
-Upstream's snippet registry has no unregister operation. As with uninstalling an extension, disabling it leaves its loaded snippets available until restart.
-
 ## EM2: Recommend extensions for trusted projects
 
 Each visible worktree can recommend extensions in its root `.zed/settings.json`. Upstream's trust handling determines which files reach the settings store. Collaboration guests never subscribe. For remote projects the client installs extensions and upstream syncs eligible ones to the server.
@@ -61,3 +59,13 @@ On SSH remotes running upstream's pinned remote server, the server's own extensi
 - `crates/language_extension/src/extension_lsp_adapter.rs` (+15/−2) keeps the existing workspace and headless removal paths and delegates disable to the fork's `extension_lsp_adapter/disabled.rs`. It leaves a built-in server running when the registry rejected an extension's same-name adapter.
 - `crates/project/src/lsp_store.rs` (+1/−0) includes the fork's `lsp_store/extension_shutdown.rs` (+30/−0). It shuts down local servers without writing an override and reuses upstream's remote stop request.
 - `crates/extension_host/src/extension_store_test.rs` (+5/−2) appends the local checks after upstream's reload and explicit restart. The fork's `extension_store_test/activation/language_servers.rs` checks registration for open and new Gleam buffers, an explicit stop and the requests a mock host receives.
+
+## EM1: Remove snippets on unload {#em1-snippet-removal}
+
+Disabling an extension removes its language and global snippets. Re-enabling reads the files again. The fork intentionally fixes an upstream bug: uninstalling an extension or upgrading to a version that drops a snippet file left its snippets available until restart. An upgrade that keeps the same file path replaces its snippets in place, so `InsertSnippet` still picks the same provider when names overlap.
+
+- `crates/extension/src/extension_host_proxy.rs` (+7/−0) and `crates/snippet_provider/src/extension_snippet.rs` (+5/−1) forward file removal through the same proxy as registration.
+- `crates/snippet_provider/src/registry.rs` (+7/−0) removes the exact path and preserves the order of other files in the same language.
+- `crates/extension_host/src/extension_host.rs` (+6/−0) collects paths from the old manifest and unregisters only those absent from the new list in the existing background task. It needs no access to the deleted files.
+
+The fork's `extension_activation.rs` (+13/−1) supplies the removal paths. `extension_store_test/activation.rs` (+77/−0) checks the order of three providers across upgrade, disable, re-enable and uninstall.
