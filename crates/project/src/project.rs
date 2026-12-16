@@ -2342,6 +2342,10 @@ impl Project {
         self.worktree_store.clone()
     }
 
+    pub fn settings_observer(&self) -> &Entity<SettingsObserver> {
+        &self.settings_observer
+    }
+
     /// Returns a future that resolves when all visible worktrees have completed
     /// their initial scan.
     pub fn wait_for_initial_scan(&self, cx: &App) -> impl Future<Output = ()> + use<> {

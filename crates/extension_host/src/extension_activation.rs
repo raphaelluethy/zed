@@ -9,6 +9,14 @@ use settings::{Settings, SettingsStore};
 use std::{path::PathBuf, sync::Arc};
 
 impl ExtensionStore {
+    pub fn wait_for_initial_index(&self) -> impl Future<Output = ()> + use<> {
+        self.initial_index_load.clone()
+    }
+
+    pub fn is_suppressed(id: &str) -> bool {
+        crate::SUPPRESSED_EXTENSIONS.contains(id)
+    }
+
     pub(super) fn observe_disabled_extensions(cx: &mut Context<Self>) {
         let mut previous = ExtensionSettings::get_global(cx)
             .disabled_extensions
