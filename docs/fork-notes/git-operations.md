@@ -28,12 +28,16 @@ This narrows the window for a concurrent checkout but cannot close it.
 Soft undo stops there. Mixed undo checks for staged changes and restores only
 the index. Hard undo requires clean tracked files and restores both the index
 and files. Undo checks added paths and their parents before moving the ref
-and again before `read-tree -m -u`. `diff-tree` includes submodules even if
-`diff.ignoreSubmodules` hides them. Git alone can overwrite ignored files.
-Unrelated untracked files stay in place. A second `reset` would move the ref
-again without comparing it. If a check or `read-tree` fails after the swap,
-the job uses the reverse compare-and-swap to roll back the ref. Undo cannot
-recover uncommitted edits discarded by the original hard reset.
+and again before `read-tree -m -u`. Undo forces `diff-tree` to include
+submodules even when Git config sets `diff.ignoreSubmodules` or a submodule
+sets `ignore = all` in `.gitmodules` or `.git/config`. Git alone can overwrite
+ignored files. Unrelated untracked files stay in place. On case-insensitive
+filesystems, undo refuses case-only renames to avoid overwriting local files.
+
+A second `reset` would move the ref again without comparing it. If a check
+or `read-tree` fails after the swap, the job uses the reverse compare-and-swap
+to roll back the ref. Undo cannot recover uncommitted edits discarded by the
+original hard reset.
 
 Undoing a detached checkout also requires clean tracked files. Undo verifies
 that the original branch still points to the recorded commit and uses

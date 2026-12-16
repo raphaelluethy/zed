@@ -231,14 +231,12 @@ async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContex
     );
 }
 
-#[gpui::test]
-async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
+async fn check_ignored_gitlink_collision(
+    path: &Path,
+    repository: &Entity<Repository>,
     cx: &mut TestAppContext,
-) {
-    let (directory, _project, repository) = real_repository(cx).await;
-    let path = directory.path();
+) -> (String, String) {
     let base = git(path, &["rev-parse", "HEAD"]).await;
-    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
     git(
         path,
         &[
@@ -251,12 +249,23 @@ async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
         ],
     )
     .await;
-    git(path, &["commit", "-m", "add submodule"]).await;
+    // Git 2.34 otherwise considers the gitlink-only commit empty.
+    git(
+        path,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "commit",
+            "-m",
+            "add submodule",
+        ],
+    )
+    .await;
     let tip = git(path, &["rev-parse", "HEAD"]).await;
-    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    record(repository, reset("HEAD^", RestoreMode::Hard), cx).await;
     std::fs::write(path.join(".gitignore"), "sub\n").expect("ignore sub");
     std::fs::write(path.join("sub"), "local").expect("create ignored file");
-    let error = undo(&repository, cx)
+    let error = undo(repository, cx)
         .await
         .expect_err("ignored file at gitlink");
     assert_eq!(error.to_string(), "Undo would overwrite sub");
@@ -265,6 +274,31 @@ async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
         std::fs::read_to_string(path.join("sub")).expect("local file"),
         "local"
     );
+    (base, tip)
+}
+
+#[gpui::test]
+async fn hard_undo_gitlink_ignored_by_gitmodules_protects_ignored_file(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(
+        path.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\tignore = all\n",
+    )
+    .expect("ignore submodule");
+    git(path, &["add", ".gitmodules"]).await;
+    git(path, &["commit", "-m", "ignore submodule"]).await;
+    check_ignored_gitlink_collision(path, &repository, cx).await;
+}
+
+#[gpui::test]
+async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
+    let (base, tip) = check_ignored_gitlink_collision(path, &repository, cx).await;
     std::fs::remove_file(path.join("sub")).expect("clear collision");
     std::fs::create_dir(path.join("sub")).expect("empty submodule directory");
     undo(&repository, cx).await.expect("restore gitlink");

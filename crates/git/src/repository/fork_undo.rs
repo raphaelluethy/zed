@@ -196,6 +196,7 @@ impl GitBinary {
                 "--name-only",
                 "-z",
                 "--no-renames",
+                "--ignore-submodules=none",
                 "--diff-filter=AT",
                 after,
                 before,
@@ -260,19 +261,17 @@ impl GitBinary {
 
     async fn undo_path_mode(&self, revision: &str, path: &Path) -> Result<String> {
         let output = self
-            .build_command(&[
-                "--literal-pathspecs",
-                "ls-tree",
-                "--format=%(objectmode)",
-                revision,
-                "--",
-            ])
+            .build_command(&["--literal-pathspecs", "ls-tree", "-z", revision, "--"])
             .arg(path)
             .kill_on_drop(true)
             .output()
             .await?;
         anyhow::ensure!(output.status.success(), "Cannot inspect {}", path.display());
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned())
     }
 
     async fn has_ignored_files(&self, path: &Path) -> Result<bool> {
