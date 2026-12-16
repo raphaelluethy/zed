@@ -129,9 +129,8 @@ pub(super) async fn run(
             return Err(error);
         }
     };
-    let reference = backup.reference().to_owned();
-    let result = cx
-        .background_spawn(async move {
+    cx.background_spawn(async move {
+        let outcome = async {
             let LocalRepositoryState { backend, fs, .. } = local;
             let paths = backup.paths();
             // Use the same environment as the backup. Project overrides like
@@ -161,8 +160,10 @@ pub(super) async fn run(
                         .await?;
                 }
             }
-            backup.finish().await
-        })
+            Ok(())
+        }
         .await;
-    result.map_err(|error| anyhow!("Discard failed: {error:#}. Backup kept at {reference}"))
+        backup.finish(outcome).await
+    })
+    .await
 }

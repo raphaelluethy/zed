@@ -1,5 +1,55 @@
 use super::*;
 
+#[gpui::test]
+async fn discard_undo_with_crlf_committed_before_text_attributes(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git_init_repo(path);
+    git_command(path, ["config", "core.autocrlf", "false"]);
+    let file = path.join("example.txt");
+    fs::write(&file, b"original\r\n").expect("write CRLF");
+    git_command(path, ["add", "example.txt"]);
+    git_command(path, ["commit", "-m", "CRLF"]);
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open repository");
+    repository.set_trusted(true);
+    let checkout = async || {
+        fs::write(&file, b"edited\r\n").expect("edit");
+        let backup = repository
+            .backup_discard(DiscardPaths {
+                all: vec![repo_path("example.txt")],
+                ..Default::default()
+            })
+            .await
+            .expect("backup");
+        git_command(path, ["checkout", "HEAD", "--", "example.txt"]);
+        assert_eq!(fs::read(&file).expect("checkout"), b"original\r\n");
+        backup
+    };
+    for attributes in ["* text=auto\n", "*.txt text\n"] {
+        fs::write(path.join(".gitattributes"), attributes).expect("attributes");
+        git_command(path, ["add", ".gitattributes"]);
+        git_command(path, ["commit", "-m", "attributes"]);
+        let backup = checkout()
+            .await
+            .finish(Ok(()))
+            .await
+            .expect("record discard");
+        repository
+            .restore_discard(Arc::new(backup))
+            .await
+            .expect("undo");
+        assert_eq!(fs::read(&file).expect("restored"), b"edited\r\n");
+    }
+
+    let backup = checkout().await;
+    fs::write(&file, b"concurrent change\r\n").expect("concurrent edit");
+    let error = backup.finish(Ok(())).await.err().expect("refuse edit");
+    assert!(error.to_string().contains("Files changed while discarding"));
+}
+
 #[cfg(unix)]
 #[gpui::test]
 async fn untracked_undo_refuses_obstructions_and_restores_raw_files_without_head(
@@ -30,7 +80,7 @@ async fn untracked_undo_refuses_obstructions_and_restores_raw_files_without_head
     fs::remove_file(&link).expect("remove link");
     fs::remove_file(&file).expect("remove file");
     fs::remove_dir(path.join("sub")).expect("remove directory");
-    let backup = Arc::new(backup.finish().await.expect("record"));
+    let backup = Arc::new(backup.finish(Ok(())).await.expect("record"));
     let undo = || repository.restore_discard(backup.clone());
     symlink(".", path.join("sub")).expect("redirect");
     undo().await.expect_err("redirected parent");
@@ -142,7 +192,12 @@ async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppC
         git_command(path, ["update-ref", name, oid.trim()]);
     }
     git_command(path, ["update-ref", &recent, live]);
-    let lock = fs::File::create(path.join(".git/zed-discard.lock")).expect("lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path.join(".git/zed-discard.lock"))
+        .expect("lock");
     lock.try_lock_shared().expect("shared lock");
     drop(backup.start_session().await.expect("second session"));
     assert_eq!(git_command_output(path, ["rev-parse", &old]), oid.trim());
@@ -173,16 +228,19 @@ async fn discard_added_before_initial_commit(cx: &mut TestAppContext) {
         RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
             .expect("open repository");
     repository.set_trusted(false);
-    let backup = repository
-        .backup_discard(DiscardPaths {
+    let save = || {
+        repository.backup_discard(DiscardPaths {
             added: vec![repo_path("added")],
             ..Default::default()
         })
-        .await
-        .expect("backup");
+    };
+    let backup = save().await.expect("backup");
+    assert!(backup.finish(Err(anyhow!("unstage failed"))).await.is_err());
+    assert!(git_command_output(path, ["for-each-ref", "refs/zed/discard"]).is_empty());
+    let backup = save().await.expect("retry");
     git_command(path, ["reset", "--quiet", "--", "added"]);
     fs::remove_file(path.join("added")).expect("trash");
-    let backup = backup.finish().await.expect("record");
+    let backup = backup.finish(Ok(())).await.expect("record");
     repository
         .restore_discard(Arc::new(backup))
         .await

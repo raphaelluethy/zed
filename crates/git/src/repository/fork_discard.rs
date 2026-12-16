@@ -246,30 +246,67 @@ impl DiscardBackup {
         Ok(())
     }
 
-    /// Only a completed discard may release its ref on eviction. On a partial
-    /// failure the caller reports the ref for manual recovery instead.
-    pub async fn finish(mut self) -> Result<Self> {
+    async fn unchanged(&self) -> Result<bool> {
+        let staged = self
+            .git
+            .discard_entries(&self.paths, Some(&format!("{}^", self.commit)))
+            .await?;
+        Ok(self.git.discard_entries(&self.paths, None).await? == staged
+            && self.git.working_files(&self.paths, false).await? == self.before)
+    }
+
+    /// A failing checkout or trash can still have changed some files. Keep
+    /// the ref unless the index and working files both match the backup.
+    pub async fn finish(mut self, outcome: Result<()>) -> Result<Self> {
         self.git
             .executor
             .clone()
             .spawn(async move {
-                let after = self.git.working_files(&self.paths, false).await?;
-                self.check_index(&self.git).await?;
-                ensure!(
-                    after.keys().all(|path| self.index.contains_key(path))
-                        && after.len() == self.index.len(),
-                    "Files changed while discarding"
-                );
-                let paths: Vec<_> = self.index.keys().map(|path| path.as_unix_str()).collect();
-                for chunk in paths.chunks(128) {
-                    let mut args = vec!["diff-files", "--quiet", "--"];
-                    args.extend_from_slice(chunk);
-                    self.git
-                        .run(&args)
-                        .await
-                        .context("Files changed while discarding")?;
+                let result: Result<()> = async {
+                    outcome?;
+                    let after = self.git.working_files(&self.paths, false).await?;
+                    self.check_index(&self.git).await?;
+                    ensure!(
+                        after.len() == self.index.len(),
+                        "Files changed while discarding"
+                    );
+                    let mut paths = Vec::new();
+                    for (path, file) in &after {
+                        let expected = self
+                            .index
+                            .get(path)
+                            .context("Files changed while discarding")?;
+                        // A clean filter can flag even byte-identical checkouts of
+                        // unnormalized blobs. Git tracks only type and owner execute.
+                        const GIT_MODE: u32 = 0o170100;
+                        if file.oid != expected.oid
+                            || file.mode & GIT_MODE != expected.mode & GIT_MODE
+                        {
+                            paths.push(path.as_unix_str());
+                        }
+                    }
+                    for chunk in paths.chunks(128) {
+                        let mut args = vec!["diff-files", "--quiet", "--"];
+                        args.extend_from_slice(chunk);
+                        self.git
+                            .run(&args)
+                            .await
+                            .context("Files changed while discarding")?;
+                    }
+                    self.after = Some(after);
+                    Ok(())
                 }
-                self.after = Some(after);
+                .await;
+                if let Err(error) = result {
+                    if self.unchanged().await.log_err() == Some(true) {
+                        Self::delete_refs([&self]).await;
+                        return Err(error);
+                    }
+                    bail!(
+                        "Discard failed: {error:#}. Backup kept at {}",
+                        self.reference
+                    );
+                }
                 Ok(self)
             })
             .await
