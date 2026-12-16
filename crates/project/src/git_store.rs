@@ -6621,7 +6621,8 @@ impl MergeDetails {
             .map(|opt| opt.map(SharedString::from))
             .collect::<Vec<_>>();
 
-        let mut conflicts_changed = self.update_operation(backend, &heads).await;
+        let mut conflicts_changed = false;
+        conflicts_changed |= self.update_operation(backend, &heads).await;
 
         // Record the merge state for newly conflicted paths
         for path in &current_conflicted_paths {
