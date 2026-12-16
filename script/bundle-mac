@@ -72,10 +72,14 @@ echo "Using macOS SDK $sdk_version at $SDKROOT (deployment target 12.0)"
 # Get release channel
 pushd crates/zed
 channel=$(<RELEASE_CHANNEL)
+# The fork bundles a dev checkout as Preview so it installs beside upstream Nightly.
+if [[ "$channel" == dev ]]; then
+    channel=preview
+fi
 export ZED_RELEASE_CHANNEL="${channel}"
 popd
 
-if [[ "$channel" != preview || -n "${CI:-}" ]]; then
+if [[ "$channel" != preview ]]; then
     build_remote_server=true
 fi
 
