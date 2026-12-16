@@ -43,7 +43,7 @@ use util::{ResultExt, paths};
 use uuid::Uuid;
 
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
-pub use fork_operations::{ForkGitOperations, GitOperation, RangeDiffTooLarge};
+pub use fork_operations::{ForkGitOperations, GitOperation, OperationOutcome, RangeDiffTooLarge};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 

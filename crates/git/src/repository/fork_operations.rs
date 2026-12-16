@@ -10,6 +10,23 @@ pub enum GitOperation {
     Revert,
 }
 
+impl GitOperation {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationOutcome {
+    Completed,
+    Stopped,
+}
+
 fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
     // A stopped rebase can also leave the marker for an individual pick.
     for (entry, operation) in [
@@ -69,6 +86,12 @@ impl RangeDiffBudget {
 pub trait ForkGitOperations {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
+    fn merge(
+        &self,
+        branch: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -93,6 +116,14 @@ impl ForkGitOperations for RealGitRepository {
         self.executor
             .spawn(async move { operation_in_progress(&git_dir) })
             .boxed()
+    }
+
+    fn merge(
+        &self,
+        branch: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Merge, vec![branch], environment)
     }
 
     fn hard_reset(
@@ -150,6 +181,35 @@ impl ForkGitOperations for RealGitRepository {
 }
 
 impl RealGitRepository {
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revisions: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    !revisions.is_empty(),
+                    "git {} requires a revision",
+                    operation.command()
+                );
+                for revision in &revisions {
+                    ensure_revision_is_not_an_option(revision)?;
+                }
+                anyhow::ensure!(
+                    operation_in_progress(&git.git_directory)?.is_none(),
+                    "Another Git operation is in progress"
+                );
+                let mut command = git.build_command(&[operation.command(), "--no-edit"]);
+                command.args(revisions);
+                git.run_operation(command, &environment).await
+            })
+            .boxed()
+    }
+
     pub(super) fn load_range_diff_with_limit(
         &self,
         base: String,
@@ -187,6 +247,45 @@ impl RealGitRepository {
             };
             load_range_files(&git, &output.stdout, budget).await
         })
+    }
+}
+
+impl GitBinary {
+    async fn run_operation(
+        &self,
+        mut command: util::command::Command,
+        environment: &HashMap<String, String>,
+    ) -> Result<OperationOutcome> {
+        let output = command
+            .envs(environment.iter())
+            .env("GIT_EDITOR", "true")
+            .output()
+            .await?;
+        let active = operation_in_progress(&self.git_directory)?;
+        if output.status.success() {
+            return Ok(if active.is_some() {
+                OperationOutcome::Stopped
+            } else {
+                OperationOutcome::Completed
+            });
+        }
+        // A failed commit hook can leave the same markers as a conflict.
+        if output.status.code() == Some(1) && active.is_some() {
+            let unmerged = self
+                .build_command(&["diff", "--cached", "--quiet", "--diff-filter=U", "--"])
+                .envs(environment.iter())
+                .status()
+                .await?;
+            if unmerged.code() == Some(1) {
+                return Ok(OperationOutcome::Stopped);
+            }
+        }
+        Err(GitBinaryCommandError {
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            status: output.status,
+        }
+        .into())
     }
 }
 

@@ -1,10 +1,13 @@
 use super::*;
-use git::repository::{CommitDiff, CommitFile, ForkGitOperations, GitOperation, is_binary_content};
+use git::repository::{
+    CommitDiff, CommitFile, ForkGitOperations, GitOperation, OperationOutcome, is_binary_content,
+};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeGitOperationsState {
     pub operation_in_progress: Option<GitOperation>,
+    pub started: Vec<(GitOperation, Vec<String>)>,
 }
 
 impl ForkGitOperations for FakeGitRepository {
@@ -12,6 +15,14 @@ impl ForkGitOperations for FakeGitRepository {
         self.with_state_async(false, |state| {
             Ok(state.fork_operations.operation_in_progress)
         })
+    }
+
+    fn merge(
+        &self,
+        branch: String,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Merge, vec![branch])
     }
 
     fn hard_reset(
@@ -90,6 +101,27 @@ impl FakeGitRepositoryState {
 }
 
 impl FakeGitRepository {
+    fn start_operation(
+        &self,
+        operation: GitOperation,
+        revisions: Vec<String>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, move |state| {
+            anyhow::ensure!(
+                state.fork_operations.operation_in_progress.is_none(),
+                "Another Git operation is in progress"
+            );
+            anyhow::ensure!(!revisions.is_empty(), "Missing revision");
+            state.fork_operations.started.push((operation, revisions));
+            if state.unmerged_paths.is_empty() {
+                Ok(OperationOutcome::Completed)
+            } else {
+                state.fork_operations.operation_in_progress = Some(operation);
+                Ok(OperationOutcome::Stopped)
+            }
+        })
+    }
+
     async fn restore_commit(&self, commit: String, detach: bool) -> Result<()> {
         let worktree = self.dot_git_path.parent().context("missing worktree")?;
         let reset = self.with_state_async(true, move |state| {

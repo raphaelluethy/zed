@@ -66,6 +66,78 @@ async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
     );
 }
 
+fn operation_environment() -> Arc<HashMap<String, String>> {
+    Arc::new(HashMap::from_iter([
+        ("GIT_CONFIG_GLOBAL".into(), String::new()),
+        ("GIT_CONFIG_SYSTEM".into(), String::new()),
+        ("GIT_COMMITTER_NAME".into(), "test".into()),
+        ("GIT_COMMITTER_EMAIL".into(), "test@zed.dev".into()),
+        ("GIT_AUTHOR_NAME".into(), "test".into()),
+        ("GIT_AUTHOR_EMAIL".into(), "test@zed.dev".into()),
+        ("GIT_EDITOR".into(), "false".into()),
+    ]))
+}
+
+fn create_topic(path: &Path) {
+    git_command(path, ["checkout", "-b", "topic"]);
+    fs::write(path.join("tracked"), "topic\n").expect("write topic");
+    git_command(path, ["commit", "-am", "topic change"]);
+    git_command(path, ["checkout", "main"]);
+}
+
+fn diverge(path: &Path) {
+    create_topic(path);
+    fs::write(path.join("tracked"), "main\n").expect("write main");
+    git_command(path, ["commit", "-am", "main change"]);
+}
+
+#[gpui::test]
+async fn merge_reports_completion_conflicts_and_failures(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .merge("missing".into(), operation_environment())
+        .await
+        .expect_err("missing branch");
+    assert_eq!(
+        repository
+            .merge("topic".into(), operation_environment())
+            .await
+            .expect("conflicted merge"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Merge)
+    );
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect_err("already merging");
+    git_command(path, ["merge", "--abort"]);
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("after external abort"),
+        None
+    );
+    git_command(path, ["reset", "--hard", "HEAD^"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "other change"]);
+    assert_eq!(
+        repository
+            .merge("topic".into(), operation_environment())
+            .await
+            .expect("merge"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD^2"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,
@@ -413,6 +485,10 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let option = "--output=x";
     for error in [
+        repository
+            .merge(option.into(), Arc::default())
+            .await
+            .expect_err("merge revision"),
         repository
             .hard_reset(option.into(), Arc::default())
             .await

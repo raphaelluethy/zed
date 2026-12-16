@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::GitOperation;
+use git::repository::{GitOperation, OperationOutcome};
 
 const REMOTE_UNSUPPORTED: &str = "Not supported in remote projects";
 
@@ -40,7 +40,7 @@ impl RepositoryState {
 }
 
 impl Repository {
-    fn reject_remote_mutation(&self) -> Option<oneshot::Receiver<Result<()>>> {
+    fn reject_remote_mutation<T>(&self) -> Option<oneshot::Receiver<Result<T>>> {
         let Some(Ok(RepositoryState::Remote(_))) = self.repository_state.clone().now_or_never()
         else {
             return None;
@@ -52,24 +52,47 @@ impl Repository {
         Some(receiver)
     }
 
+    fn local_mutation<T: Send + 'static>(
+        &mut self,
+        description: &'static str,
+        status: SharedString,
+        cx: &mut Context<Self>,
+        job: impl AsyncFnOnce(LocalRepositoryState) -> Result<T> + 'static,
+    ) -> oneshot::Receiver<Result<T>> {
+        if let Some(rejection) = self.reject_remote_mutation() {
+            return rejection;
+        }
+        let receiver = self.send_job(description, Some(status), move |state, _| async move {
+            job(state.into_local()?).await
+        });
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    pub fn merge(
+        &mut self,
+        branch: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "merge",
+            format!("git merge {branch}").into(),
+            cx,
+            async move |local| local.backend.merge(branch, local.environment).await,
+        )
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
-        if let Some(rejection) = self.reject_remote_mutation() {
-            return rejection;
-        }
-        let receiver = self.send_job(
+        self.local_mutation(
             "hard_reset",
-            Some(format!("git reset --hard {commit}").into()),
-            move |state, _| async move {
-                let local = state.into_local()?;
-                local.backend.hard_reset(commit, local.environment).await
-            },
-        );
-        self.schedule_local_scan(cx);
-        receiver
+            format!("git reset --hard {commit}").into(),
+            cx,
+            async move |local| local.backend.hard_reset(commit, local.environment).await,
+        )
     }
 
     pub fn checkout_detached(
@@ -77,22 +100,17 @@ impl Repository {
         commit: String,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
-        if let Some(rejection) = self.reject_remote_mutation() {
-            return rejection;
-        }
-        let receiver = self.send_job(
+        self.local_mutation(
             "checkout_detached",
-            Some(format!("git checkout --detach {commit}").into()),
-            move |state, _| async move {
-                let local = state.into_local()?;
+            format!("git checkout --detach {commit}").into(),
+            cx,
+            async move |local| {
                 local
                     .backend
                     .checkout_detached(commit, local.environment)
                     .await
             },
-        );
-        self.schedule_local_scan(cx);
-        receiver
+        )
     }
 
     pub fn load_range_diff(
