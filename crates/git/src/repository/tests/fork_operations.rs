@@ -167,6 +167,42 @@ async fn cherry_pick_stops_on_conflicting_and_empty_commits(cx: &mut TestAppCont
     assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
 }
 
+#[gpui::test]
+async fn revert_reports_conflict_and_reverses_commits_in_order(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .revert(Vec::new(), operation_environment())
+        .await
+        .expect_err("empty list");
+    assert_eq!(
+        repository
+            .revert(vec!["topic".into()], operation_environment())
+            .await
+            .expect("conflict"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Revert)
+    );
+    git_command(path, ["revert", "--abort"]);
+    fs::write(path.join("tracked"), "next\n").expect("next version");
+    git_command(path, ["commit", "-am", "next"]);
+    assert_eq!(
+        repository
+            .revert(vec!["HEAD".into(), "HEAD^".into()], operation_environment())
+            .await
+            .expect("undo both"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["show", "HEAD:tracked"]),
+        "initial"
+    );
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,
@@ -522,6 +558,10 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
             .cherry_pick(vec!["HEAD".into(), option.into()], Arc::default())
             .await
             .expect_err("cherry-pick revision"),
+        repository
+            .revert(vec!["HEAD".into(), option.into()], Arc::default())
+            .await
+            .expect_err("revert revision"),
         repository
             .hard_reset(option.into(), Arc::default())
             .await

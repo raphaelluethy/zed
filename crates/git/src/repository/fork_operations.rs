@@ -98,6 +98,12 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    fn revert(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -138,6 +144,14 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.start_operation(GitOperation::CherryPick, commits, environment)
+    }
+
+    fn revert(
+        &self,
+        commits: Vec<String>,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.start_operation(GitOperation::Revert, commits, environment)
     }
 
     fn hard_reset(

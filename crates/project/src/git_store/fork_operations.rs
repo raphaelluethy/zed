@@ -95,6 +95,16 @@ impl Repository {
         )
     }
 
+    pub fn revert(
+        &mut self,
+        commits: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation("revert", "git revert".into(), cx, async move |local| {
+            local.backend.revert(commits, local.environment).await
+        })
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,
