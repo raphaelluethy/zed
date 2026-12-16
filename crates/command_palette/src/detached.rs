@@ -21,4 +21,20 @@ impl CommandPaletteDelegate {
     pub fn is_updating_matches(&self) -> bool {
         self.updating_matches.is_some()
     }
+
+    pub(super) fn usage_loader(
+        &self,
+        cx: &App,
+    ) -> impl FnOnce() -> HashMap<SharedString, CommandUsage> + use<> {
+        let db = CommandPaletteSettings::get_global(cx)
+            .use_command_history
+            .then(|| CommandPaletteDB::global(cx));
+        // The standalone palette needs its eager first result. Detached hosts
+        // can display other sources while the matching task reads history.
+        let eager = self
+            .command_palette
+            .upgrade()
+            .map(|_| Self::command_usage(db.as_ref()));
+        move || eager.unwrap_or_else(|| Self::command_usage(db.as_ref()))
+    }
 }
