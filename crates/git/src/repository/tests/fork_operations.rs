@@ -41,10 +41,6 @@ async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
         } else {
             fs::write(&path, "HEAD").expect("write marker");
         }
-        assert_eq!(
-            other.operation_in_progress().await.expect("operation"),
-            Some(operation)
-        );
         if marker == crate::REBASE_APPLY_DIR {
             fs::write(path.join("applying"), "").expect("mark git am");
             assert_eq!(
@@ -52,9 +48,18 @@ async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
                 Some(GitOperation::Merge)
             );
             fs::remove_file(path.join("applying")).expect("remove git am marker");
+            assert_eq!(
+                other.operation_in_progress().await.expect("git am cleanup"),
+                Some(GitOperation::Merge)
+            );
+            fs::write(path.join("rebasing"), "").expect("mark apply rebase");
         }
+        assert_eq!(
+            other.operation_in_progress().await.expect("operation"),
+            Some(operation)
+        );
         if operation == GitOperation::Rebase {
-            fs::remove_dir(path).expect("remove rebase directory");
+            fs::remove_dir_all(path).expect("remove rebase directory");
         }
     }
     assert_eq!(

@@ -68,9 +68,9 @@ fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperation>> {
             Err(error) => return Err(error).with_context(|| format!("checking {entry}")),
         };
         if operation == GitOperation::Rebase {
-            // `git am` shares rebase-apply but sets its own marker.
+            // `git am` also uses rebase-apply, including briefly without a marker.
             if metadata.is_dir()
-                && !(entry == crate::REBASE_APPLY_DIR && path.join("applying").try_exists()?)
+                && (entry != crate::REBASE_APPLY_DIR || path.join("rebasing").try_exists()?)
             {
                 return Ok(Some(operation));
             }
