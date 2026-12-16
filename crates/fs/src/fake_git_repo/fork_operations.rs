@@ -1,0 +1,143 @@
+use super::*;
+use git::repository::{CommitDiff, CommitFile, ForkGitOperations, is_binary_content};
+use std::collections::BTreeSet;
+
+impl ForkGitOperations for FakeGitRepository {
+    fn hard_reset(
+        &self,
+        commit: String,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.restore_commit(commit, false).boxed()
+    }
+
+    fn checkout_detached(
+        &self,
+        commit: String,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        async move {
+            let status = self.status(&[RepoPath::new("")?]).await?;
+            anyhow::ensure!(
+                status.entries.is_empty(),
+                "Fake checkout requires a clean worktree"
+            );
+            self.restore_commit(commit, true).await
+        }
+        .boxed()
+    }
+
+    fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>> {
+        self.executor
+            .spawn(self.with_state_async(false, move |state| {
+                let base = state.commit_contents(state.resolve_revision(&base))?;
+                let head = state.commit_contents(state.resolve_revision(&head))?;
+                let paths = base.keys().chain(head.keys()).collect::<BTreeSet<_>>();
+                let mut files = Vec::new();
+                for path in paths {
+                    let old = base.get(path);
+                    let new = head.get(path);
+                    if old != new {
+                        files.push(CommitFile {
+                            path: path.clone(),
+                            old_content: old.cloned(),
+                            new_content: new.cloned(),
+                            is_binary: old
+                                .into_iter()
+                                .chain(new)
+                                .any(|bytes| is_binary_content(bytes)),
+                        });
+                    }
+                }
+                Ok(CommitDiff {
+                    files,
+                    is_shallow_boundary: false,
+                })
+            }))
+            .boxed()
+    }
+}
+
+impl FakeGitRepositoryState {
+    fn resolve_revision<'a>(&'a self, revision: &'a str) -> &'a str {
+        self.refs
+            .get(revision)
+            .or_else(|| self.refs.get(&format!("refs/heads/{revision}")))
+            .map_or(revision, String::as_str)
+    }
+
+    fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
+        if self.refs.get("HEAD").map(String::as_str) == Some(sha) {
+            return Ok(&self.head_contents);
+        }
+        self.commit_history
+            .iter()
+            .find(|entry| entry.sha == sha)
+            .map(|entry| &entry.head_contents)
+            .with_context(|| format!("Unknown commit: {sha}"))
+    }
+}
+
+impl FakeGitRepository {
+    async fn restore_commit(&self, commit: String, detach: bool) -> Result<()> {
+        let worktree = self.dot_git_path.parent().context("missing worktree")?;
+        let reset = self.with_state_async(true, move |state| {
+            let sha = state.resolve_revision(&commit).to_owned();
+            if state.refs.get("HEAD") != Some(&sha) {
+                let target = state.commit_contents(&sha)?.clone();
+                let head_contents = std::mem::replace(&mut state.head_contents, target);
+                if let Some(previous) = state.refs.get("HEAD")
+                    && !state
+                        .commit_history
+                        .iter()
+                        .any(|entry| entry.sha == *previous)
+                {
+                    state.commit_history.push(FakeCommitSnapshot {
+                        sha: previous.clone(),
+                        head_contents,
+                        index_contents: state.index_contents.clone(),
+                    });
+                }
+            }
+            if detach {
+                state.current_branch_name = None;
+            } else if let Some(branch) = &state.current_branch_name {
+                state
+                    .refs
+                    .insert(format!("refs/heads/{branch}"), sha.clone());
+            }
+            state.refs.insert("HEAD".into(), sha);
+            state.unmerged_paths.clear();
+            let removed = state
+                .index_contents
+                .keys()
+                .filter(|path| !state.head_contents.contains_key(*path))
+                .cloned()
+                .collect::<Vec<_>>();
+            state.index_contents = state.head_contents.clone();
+            Ok((removed, state.head_contents.clone()))
+        });
+        let (removed, restored) = reset.await?;
+        for path in removed {
+            self.fs
+                .remove_file(
+                    &worktree.join(path.as_std_path()),
+                    RemoveOptions {
+                        ignore_if_not_exists: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+        }
+        for (path, content) in restored {
+            let path = worktree.join(path.as_std_path());
+            if let Some(parent) = path.parent()
+                && parent != worktree
+            {
+                self.fs.create_dir(parent).await?;
+            }
+            self.fs.write_file_internal(path, content, false)?;
+        }
+        Ok(())
+    }
+}

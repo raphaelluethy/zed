@@ -1,3 +1,5 @@
+mod fork_operations;
+
 use crate::commit::{CommitDiffObject, CommitDiffObjectKind, parse_git_diff_raw};
 use crate::stash::GitStash;
 use crate::status::{
@@ -41,6 +43,7 @@ use util::{ResultExt, paths};
 use uuid::Uuid;
 
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
+pub use fork_operations::{ForkGitOperations, RangeDiffTooLarge};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 
@@ -799,7 +802,7 @@ pub enum GitAccess {
     No,
 }
 
-pub trait GitRepository: Send + Sync {
+pub trait GitRepository: ForkGitOperations + Send + Sync {
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.
@@ -4444,6 +4447,7 @@ fn git_bool_is_false(value: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod fork_operations;
     use std::{
         ffi::{OsStr, OsString},
         fs,

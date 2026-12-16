@@ -1,0 +1,388 @@
+use super::*;
+
+fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, RealGitRepository) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository directory");
+    let path = directory.path();
+    git_init_repo(path);
+    fs::write(path.join("tracked"), "initial\n").expect("write tracked file");
+    git_command(path, ["add", "tracked"]);
+    git_command(path, ["commit", "-m", "initial"]);
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open repository");
+    (directory, repository)
+}
+
+fn set_gitlink(path: &Path, commit: &str) {
+    git_command(
+        path,
+        [
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            crate::commit::GITLINK_MODE,
+            commit,
+            "modules/example",
+        ],
+    );
+}
+
+#[gpui::test]
+async fn hard_reset_moves_branch_and_discards_staged_and_unstaged_changes(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let initial = git_command_output(path, ["rev-parse", "HEAD"]);
+    let file = path.join("tracked");
+    fs::write(&file, "second\n").expect("change tracked file");
+    git_command(path, ["commit", "-am", "second"]);
+    fs::write(&file, "staged\n").expect("write staged version");
+    git_command(path, ["add", "tracked"]);
+    fs::write(&file, "unstaged\n").expect("write unstaged version");
+
+    repository
+        .hard_reset(initial.clone(), Arc::default())
+        .await
+        .expect("reset to initial commit");
+
+    assert_eq!(
+        git_command_output(path, ["symbolic-ref", "HEAD"]),
+        "refs/heads/main"
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), initial);
+    assert_eq!(
+        fs::read_to_string(file).expect("read tracked file"),
+        "initial\n"
+    );
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+}
+
+#[gpui::test]
+async fn checkout_detached_leaves_both_branches_in_place(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let initial = git_command_output(path, ["rev-parse", "HEAD"]);
+    git_command(path, ["branch", "target"]);
+    fs::write(path.join("tracked"), "second\n").expect("change tracked file");
+    git_command(path, ["commit", "-am", "second"]);
+    let second = git_command_output(path, ["rev-parse", "HEAD"]);
+
+    repository
+        .checkout_detached("target".into(), Arc::default())
+        .await
+        .expect("detach at target");
+
+    assert_eq!(git_command_output(path, ["branch", "--show-current"]), "");
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), initial);
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), second);
+    assert_eq!(git_command_output(path, ["rev-parse", "target"]), initial);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("read tracked file"),
+        "initial\n"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn detached_checkout_passes_project_environment_to_hooks(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, repository) = setup_repository(cx);
+    repository.set_trusted(true);
+    let hooks = directory.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).expect("create hooks directory");
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf %s \"$PROJECT_CHECKOUT_VALUE\" > hook-result\n",
+    )
+    .expect("write hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("make hook executable");
+
+    let mut environment = HashMap::default();
+    environment.insert("PROJECT_CHECKOUT_VALUE".into(), "project value".into());
+    repository
+        .checkout_detached("HEAD".into(), Arc::new(environment))
+        .await
+        .expect("detach at HEAD");
+    assert_eq!(
+        fs::read_to_string(directory.path().join("hook-result")).expect("hook output"),
+        "project value"
+    );
+}
+
+#[gpui::test]
+async fn range_diff_compares_branch_tips_instead_of_the_merge_base(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["branch", "feature"]);
+    fs::write(path.join("deleted"), "only on main\n").expect("write deleted file");
+    fs::write(path.join("tracked"), "main\n").expect("write base version");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "main tip"]);
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+
+    git_command(path, ["checkout", "feature"]);
+    fs::create_dir(path.join("nested")).expect("create subdirectory");
+    fs::write(path.join("nested/added"), b"binary\0bytes").expect("write binary file");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "add file"]);
+    fs::write(path.join("tracked"), "feature\n").expect("write head version");
+    git_command(path, ["commit", "-am", "feature tip"]);
+    let head = git_command_output(path, ["rev-parse", "HEAD"]);
+    fs::write(path.join("tracked"), "uncommitted\n").expect("dirty worktree");
+
+    let expected = git_command_output(
+        path,
+        ["diff", "--no-renames", "--name-status", &base, &head, "--"],
+    );
+    let diff = repository
+        .load_range_diff(base, head)
+        .await
+        .expect("compare tips");
+    assert!(!diff.is_shallow_boundary);
+    let statuses = diff
+        .files
+        .iter()
+        .map(|file| {
+            let code = match file.status() {
+                CommitFileStatus::Added => 'A',
+                CommitFileStatus::Deleted => 'D',
+                CommitFileStatus::Modified => 'M',
+            };
+            format!("{code}\t{}", file.path.as_unix_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(statuses.join("\n"), expected);
+    let [deleted, added, modified] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(
+        deleted.old_content.as_deref(),
+        Some(b"only on main\n".as_slice())
+    );
+    assert_eq!(deleted.new_content, None);
+    assert!(added.is_binary);
+    assert_eq!(added.old_content, None);
+    assert_eq!(
+        added.new_content.as_deref(),
+        Some(b"binary\0bytes".as_slice())
+    );
+    assert!(!modified.is_binary);
+    assert_eq!(modified.old_content.as_deref(), Some(b"main\n".as_slice()));
+    assert_eq!(
+        modified.new_content.as_deref(),
+        Some(b"feature\n".as_slice())
+    );
+}
+
+#[gpui::test]
+async fn range_diff_splits_renames_and_includes_mode_and_gitlink_changes(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("before"), "moved\n").expect("write file to rename");
+    git_command(path, ["add", "before"]);
+    set_gitlink(path, "1111111111111111111111111111111111111111");
+    git_command(path, ["commit", "-m", "base"]);
+    git_command(path, ["mv", "before", "after"]);
+    git_command(path, ["update-index", "--chmod=+x", "tracked"]);
+    set_gitlink(path, "2222222222222222222222222222222222222222");
+    git_command(path, ["commit", "-m", "head"]);
+
+    let diff = repository
+        .load_range_diff("HEAD^".into(), "HEAD".into())
+        .await
+        .expect("compare trees");
+    let [added, deleted, gitlink, executable] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(added.path, repo_path("after"));
+    assert_eq!(added.old_content, None);
+    assert_eq!(added.new_content.as_deref(), Some(b"moved\n".as_slice()));
+    assert_eq!(deleted.path, repo_path("before"));
+    assert_eq!(deleted.old_content, added.new_content);
+    assert_eq!(deleted.new_content, None);
+    assert_eq!(gitlink.path, repo_path("modules/example"));
+    assert_eq!(
+        gitlink.old_content.as_deref(),
+        Some(b"Subproject commit 1111111111111111111111111111111111111111\n".as_slice())
+    );
+    assert_eq!(
+        gitlink.new_content.as_deref(),
+        Some(b"Subproject commit 2222222222222222222222222222222222222222\n".as_slice())
+    );
+    assert_eq!(executable.path, repo_path("tracked"));
+    assert_eq!(executable.status(), CommitFileStatus::Modified);
+    assert_eq!(
+        executable.old_content.as_deref(),
+        Some(b"initial\n".as_slice())
+    );
+    assert_eq!(executable.new_content, executable.old_content);
+}
+
+#[gpui::test]
+async fn range_budget_counts_both_sides_across_files(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("added"), b"a\0b").expect("add binary file");
+    fs::write(path.join("tracked"), "new\n").expect("change tracked file");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "second"]);
+
+    // 3 binary bytes, 4 new bytes and 8 old bytes ("initial\n").
+    let error = repository
+        .load_range_diff_with_limit("HEAD^".into(), "HEAD".into(), 14)
+        .await
+        .expect_err("one byte over budget");
+    let error = error
+        .downcast_ref::<RangeDiffTooLarge>()
+        .expect("typed size error");
+    assert_eq!(error.total_bytes, 15);
+    assert_eq!(error.limit_bytes, 14);
+
+    let range = repository
+        .load_range_diff_with_limit("HEAD^".into(), "HEAD".into(), 15)
+        .await
+        .expect("exactly at budget");
+    assert_eq!(range.files.len(), 2);
+}
+
+#[gpui::test]
+async fn range_diff_matches_load_commit(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("deleted"), "gone\n").expect("write deleted file");
+    fs::write(path.join("link"), "regular file\n").expect("write regular file");
+    git_command(path, ["add", "."]);
+    set_gitlink(path, &git_command_output(path, ["rev-parse", "HEAD"]));
+    git_command(path, ["commit", "-m", "base"]);
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+    let target = git_command_output(path, ["rev-parse", "HEAD:tracked"]);
+
+    fs::write(path.join("tracked"), "edited\n").expect("edit tracked file");
+    fs::write(path.join("binary"), b"data\0bytes").expect("write binary file");
+    fs::write(path.join("latin1"), b"caf\xe9\n").expect("write non-UTF-8 file");
+    git_command(path, ["rm", "deleted"]);
+    git_command(path, ["add", "."]);
+    git_command(
+        path,
+        ["update-index", "--cacheinfo", "120000", &target, "link"],
+    );
+    set_gitlink(path, &base);
+    git_command(path, ["commit", "-m", "mixed changes"]);
+
+    let range = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect("read range");
+    let commit = repository
+        .load_commit("HEAD".into(), false, cx.to_async())
+        .await
+        .expect("read single commit");
+    assert_eq!(commit.files.len(), 6);
+    assert_eq!(range.files.len(), commit.files.len());
+    assert_eq!(range.is_shallow_boundary, commit.is_shallow_boundary);
+    for (actual, expected) in range.files.iter().zip(&commit.files) {
+        assert_eq!(actual.path, expected.path);
+        assert_eq!(actual.old_content, expected.old_content);
+        assert_eq!(actual.new_content, expected.new_content);
+        assert_eq!(actual.is_binary, expected.is_binary);
+    }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn range_diff_only_starts_cat_file_for_blobs_and_checks_its_exit(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, mut repository) = setup_repository(cx);
+    let path = directory.path();
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+    set_gitlink(path, &base);
+    git_command(path, ["commit", "-m", "gitlink only"]);
+    let wrapper = path.join("git-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+for arg do
+    if [ "$arg" = cat-file ]; then
+        echo started >> cat-file-log
+        if [ -f truncate ]; then
+            read -r oid
+            printf '8\nshort'
+            exit 0
+        fi
+        git "$@" || exit $?
+        exit 42
+    fi
+done
+exec git "$@"
+"#,
+    )
+    .expect("write git wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make wrapper executable");
+    repository.any_git_binary_path = wrapper;
+
+    for (base, count) in [("HEAD", 0), ("HEAD~1", 1)] {
+        let range = repository
+            .load_range_diff(base.into(), "HEAD".into())
+            .await
+            .expect("read without cat-file");
+        assert_eq!(range.files.len(), count);
+    }
+    let log = path.join("cat-file-log");
+    assert!(!log.exists());
+    fs::write(path.join("tracked"), "changed\n").expect("edit tracked file");
+    git_command(path, ["commit", "-m", "edit", "--", "tracked"]);
+    let error = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect_err("cat-file failed after returning both blobs");
+    assert!(error.to_string().contains("42"));
+    assert_eq!(fs::read_to_string(log).expect("cat-file log"), "started\n");
+
+    fs::write(path.join("truncate"), "").expect("request truncated output");
+    let error = repository
+        .load_range_diff("HEAD~1".into(), "HEAD".into())
+        .await
+        .expect_err("unexpected EOF during a blob");
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .expect("read error")
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[gpui::test]
+async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let option = "--output=x";
+    for error in [
+        repository
+            .hard_reset(option.into(), Arc::default())
+            .await
+            .expect_err("reset revision"),
+        repository
+            .checkout_detached(option.into(), Arc::default())
+            .await
+            .expect_err("checkout revision"),
+        repository
+            .load_range_diff(option.into(), "HEAD".into())
+            .await
+            .expect_err("base revision"),
+        repository
+            .load_range_diff("HEAD".into(), option.into())
+            .await
+            .expect_err("head revision"),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("revisions cannot start with '-'")
+        );
+    }
+    assert!(!directory.path().join("x").exists());
+}

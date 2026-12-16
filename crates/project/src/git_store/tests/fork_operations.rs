@@ -1,0 +1,233 @@
+use super::*;
+
+#[gpui::test]
+async fn hard_reset_restores_tracked_files_and_preserves_untracked_files(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    let root = Path::new(util::path!("/project"));
+    let dot_git = root.join(".git");
+    fs.set_head_for_repo(&dot_git, &[("tracked", "original".into())], "original");
+    fs.set_index_for_repo(
+        &dot_git,
+        &[("tracked", "edited".into()), ("added", "new".into())],
+    );
+    fs.insert_tree(
+        root,
+        json!({"tracked": "dirty", "added": "new", "untracked": "keep"}),
+    )
+    .await;
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert!(repository.status_for_path(&repo_path("tracked")).is_some());
+    });
+    fs.pause_events();
+
+    repository
+        .update(cx, |repository, cx| {
+            repository.hard_reset("HEAD".into(), cx)
+        })
+        .await
+        .expect("reset job")
+        .expect("hard reset");
+
+    assert_eq!(
+        fs.load(&root.join("tracked"))
+            .await
+            .expect("read tracked file"),
+        "original"
+    );
+    assert!(!fs.is_file(&root.join("added")).await);
+    assert_eq!(
+        fs.load(&root.join("untracked"))
+            .await
+            .expect("read untracked file"),
+        "keep"
+    );
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.status_for_path(&repo_path("tracked")), None);
+    });
+    fs.unpause_events_and_flush();
+}
+
+#[gpui::test]
+async fn detached_checkout_clears_branch_and_keeps_previous_tip(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    let root = Path::new(util::path!("/project"));
+    let dot_git = root.join(".git");
+    fs.set_branch_name(&dot_git, Some("main"));
+    fs.set_head_for_repo(&dot_git, &[("nested/file", "old".into())], "first");
+    let delegate = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+    repository
+        .update(cx, |repository, cx| {
+            repository.commit(
+                "delete nested file".into(),
+                None,
+                CommitOptions::default(),
+                delegate,
+                cx,
+            )
+        })
+        .await
+        .expect("commit job")
+        .expect("commit deletion");
+    let tip = repository
+        .update(cx, |repository, _| repository.head_sha())
+        .await
+        .expect("head job")
+        .expect("read head")
+        .expect("current tip");
+    fs.with_git_state(&dot_git, true, |state| {
+        state
+            .refs
+            .insert("refs/heads/target".into(), "first".into());
+    })
+    .expect("set branch target");
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| assert!(repository.branch.is_some()));
+    fs.pause_events();
+
+    repository
+        .update(cx, |repository, cx| {
+            repository.checkout_detached("target".into(), cx)
+        })
+        .await
+        .expect("checkout job")
+        .expect("detach at target branch");
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| assert!(repository.branch.is_none()));
+    fs.unpause_events_and_flush();
+    let detached = repository
+        .update(cx, |repository, _| repository.head_sha())
+        .await
+        .expect("head job")
+        .expect("read detached head");
+    assert_eq!(detached.as_deref(), Some("first"));
+    assert_eq!(
+        fs.load(&root.join("nested/file"))
+            .await
+            .expect("restored file"),
+        "old"
+    );
+    let diff = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_range_diff("target".into(), tip.clone(), cx)
+        })
+        .await
+        .expect("compare with outgoing HEAD");
+    assert_eq!(diff.files.len(), 1);
+    repository
+        .update(cx, |repository, cx| repository.checkout_detached(tip, cx))
+        .await
+        .expect("checkout job")
+        .expect("return to outgoing HEAD");
+    assert!(!fs.is_file(&root.join("nested/file")).await);
+}
+
+#[gpui::test]
+async fn range_diff_reads_both_versions_while_a_job_is_blocked(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    let dot_git = Path::new(util::path!("/project/.git"));
+    fs.set_head_for_repo(dot_git, &[("tracked", "old".into())], "base");
+    fs.set_index_for_repo(dot_git, &[("tracked", "new".into())]);
+    let delegate = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+    repository
+        .update(cx, |repository, cx| {
+            repository.commit("new".into(), None, CommitOptions::default(), delegate, cx)
+        })
+        .await
+        .expect("commit job")
+        .expect("commit staged changes");
+
+    let (release, held) = oneshot::channel::<()>();
+    let job = repository.update(cx, |repository, _| {
+        repository.send_job("hold", None, move |_, _| held)
+    });
+    let diff = repository.read_with(cx, |repository, cx| {
+        repository.load_range_diff("base".into(), "HEAD".into(), cx)
+    });
+    cx.run_until_parked();
+    let diff = diff
+        .now_or_never()
+        .expect("range read waited on job queue")
+        .expect("read range");
+    let [file] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(file.path, repo_path("tracked"));
+    assert_eq!(file.old_text.as_deref(), Some("old"));
+    assert_eq!(file.new_text.as_deref(), Some("new"));
+    release.send(()).expect("release job");
+    job.await.expect("queued job").expect("job completed");
+}
+
+#[gpui::test]
+async fn range_diff_shares_object_read_limit(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (gate, repository, oids) = setup_gated_blob_reads(cx, MAX_CONCURRENT_OBJECT_READS).await;
+    let _holding = oids
+        .iter()
+        .map(|oid| {
+            repository.read_with(cx, |repository, cx| repository.load_blob_content(*oid, cx))
+        })
+        .collect::<Vec<_>>();
+    cx.run_until_parked();
+    assert_eq!(gate.waiting(), MAX_CONCURRENT_OBJECT_READS);
+    let mut diff = repository.read_with(cx, |repository, cx| {
+        repository.load_range_diff("missing".into(), "HEAD".into(), cx)
+    });
+    cx.run_until_parked();
+    assert!((&mut diff).now_or_never().is_none());
+    assert!(gate.release(*oids.first().expect("held read")));
+    cx.run_until_parked();
+    let error = diff
+        .now_or_never()
+        .expect("range read still blocked")
+        .expect_err("unknown commit");
+    assert!(error.to_string().contains("missing"));
+    gate.open();
+}
+
+#[gpui::test]
+async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
+    init_test(cx);
+    let repository = cx.new(|cx| {
+        Repository::remote(
+            RepositoryId(1),
+            Path::new(util::path!("/project")).into(),
+            None,
+            None,
+            PathStyle::local(),
+            ProjectId(1),
+            AnyProtoClient::new(rpc::NoopProtoClient::new()),
+            WeakEntity::new_invalid(),
+            Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
+            cx,
+        )
+    });
+
+    repository.update(cx, |repository, cx| {
+        let next_job = repository.job_id;
+        for receiver in [
+            repository.hard_reset("HEAD".into(), cx),
+            repository.checkout_detached("HEAD".into(), cx),
+        ] {
+            let error = receiver
+                .now_or_never()
+                .expect("remote rejection should be immediate")
+                .expect("receive rejection")
+                .expect_err("remote mutation");
+            assert_eq!(error.to_string(), "Not supported in remote projects");
+        }
+        assert_eq!(repository.job_id, next_job);
+    });
+    let error = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_range_diff("base".into(), "head".into(), cx)
+        })
+        .await
+        .expect_err("remote range diff");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
+}

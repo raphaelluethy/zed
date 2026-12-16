@@ -1,0 +1,235 @@
+use super::*;
+
+const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+#[error("Range too large to compare: at least {total_bytes} bytes (limit: {limit_bytes} bytes)")]
+pub struct RangeDiffTooLarge {
+    /// The running total through the first blob that would exceed the limit.
+    pub total_bytes: u64,
+    pub limit_bytes: u64,
+}
+
+struct RangeDiffBudget {
+    total_bytes: u64,
+    limit_bytes: u64,
+}
+
+impl RangeDiffBudget {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
+        if self.total_bytes > self.limit_bytes {
+            return Err(RangeDiffTooLarge {
+                total_bytes: self.total_bytes,
+                limit_bytes: self.limit_bytes,
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+pub trait ForkGitOperations {
+    /// Moves HEAD and resets the index and tracked worktree files to `commit`.
+    fn hard_reset(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// Checks out `commit` without moving or attaching to a branch.
+    fn checkout_detached(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    /// Compares the two trees directly, without resolving a merge base.
+    fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>>;
+}
+
+impl ForkGitOperations for RealGitRepository {
+    fn hard_reset(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                ensure_revision_is_not_an_option(&commit)?;
+                let output = git?
+                    .build_command(&["reset", "--hard", &commit, "--"])
+                    .envs(environment.iter())
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to reset:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn checkout_detached(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                ensure_revision_is_not_an_option(&commit)?;
+                let output = git?
+                    .build_command(&["checkout", "--detach", &commit, "--"])
+                    .envs(environment.iter())
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to check out commit:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>> {
+        self.load_range_diff_with_limit(base, head, MAX_RANGE_DIFF_BYTES)
+            .boxed()
+    }
+}
+
+impl RealGitRepository {
+    pub(super) fn load_range_diff_with_limit(
+        &self,
+        base: String,
+        head: String,
+        limit_bytes: u64,
+    ) -> Task<Result<CommitDiff>> {
+        let git = self.git_binary();
+        self.executor.spawn(async move {
+            ensure_revision_is_not_an_option(&base)?;
+            ensure_revision_is_not_an_option(&head)?;
+            let output = git
+                .build_command(&[
+                    "diff-tree",
+                    "-r",
+                    "--raw",
+                    "-z",
+                    "--no-renames",
+                    "--no-abbrev",
+                    &base,
+                    &head,
+                    "--",
+                ])
+                .kill_on_drop(true)
+                .output()
+                .await
+                .context("starting git diff-tree process")?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git diff-tree failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let budget = RangeDiffBudget {
+                total_bytes: 0,
+                limit_bytes,
+            };
+            load_range_files(&git, &output.stdout, budget).await
+        })
+    }
+}
+
+async fn load_range_files(
+    git: &GitBinary,
+    output: &[u8],
+    mut budget: RangeDiffBudget,
+) -> Result<CommitDiff> {
+    let mut files = Vec::new();
+    let mut batch = None;
+    let mut info_line = String::new();
+    let raw_diff = String::from_utf8_lossy(output);
+    for change in parse_git_diff_raw(&raw_diff) {
+        let change = change?;
+        let Some(path) = RelPath::from_unix_str(change.path).log_err() else {
+            continue;
+        };
+        let file = files.push_mut(CommitFile {
+            path: RepoPath(Arc::from(path)),
+            old_content: None,
+            new_content: None,
+            is_binary: false,
+        });
+        let mut blobs = SmallVec::<[_; 2]>::new();
+        for (object, content) in [
+            (change.new_object, &mut file.new_content),
+            (change.old_object, &mut file.old_content),
+        ] {
+            let Some(object) = object else { continue };
+            match object.kind {
+                CommitDiffObjectKind::Gitlink => {
+                    *content = Some(format!("Subproject commit {}\n", object.oid).into_bytes());
+                }
+                CommitDiffObjectKind::Blob => blobs.push((object.oid, content)),
+            }
+        }
+
+        if blobs.is_empty() {
+            continue;
+        }
+        let (_, stdin, stdout) = match &mut batch {
+            Some(batch) => batch,
+            None => {
+                let mut child = git
+                    .build_command(&["cat-file", "--batch=%(objectsize)"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .kill_on_drop(true)
+                    .spawn()
+                    .context("starting git cat-file process")?;
+                let stdin = child.stdin.take().context("git cat-file has no stdin")?;
+                let stdout = child.stdout.take().context("git cat-file has no stdout")?;
+                batch.insert((
+                    child,
+                    BufWriter::with_capacity(512, stdin),
+                    BufReader::new(stdout),
+                ))
+            }
+        };
+        for (oid, _) in &blobs {
+            stdin.write_all(oid.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        stdin.flush().await?;
+        for (_, content) in blobs {
+            info_line.clear();
+            stdout.read_line(&mut info_line).await?;
+            let len = info_line
+                .trim_end()
+                .parse()
+                .with_context(|| format!("invalid object size output from cat-file {info_line}"))?;
+            budget.charge(len)?;
+            let mut bytes = vec![0; len];
+            stdout.read_exact(&mut bytes).await?;
+            stdout.read_exact(&mut [0]).await?;
+            file.is_binary |=
+                is_binary_content(&bytes) || decode_byte_header(&bytes).1 == ByteContent::Binary;
+            *content = Some(bytes);
+        }
+    }
+    if let Some((mut child, stdin, stdout)) = batch {
+        drop(stdin);
+        drop(stdout);
+        let status = child.status().await?;
+        anyhow::ensure!(status.success(), "git cat-file failed: {status}");
+    }
+    Ok(CommitDiff {
+        files,
+        is_shallow_boundary: false,
+    })
+}
