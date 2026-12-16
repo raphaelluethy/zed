@@ -49,7 +49,7 @@ pub struct ProjectSymbolsDelegate {
 }
 
 impl ProjectSymbolsDelegate {
-    fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
         Self {
             workspace,
             project,
@@ -60,6 +60,11 @@ impl ProjectSymbolsDelegate {
             matches: Default::default(),
             show_worktree_root_name: false,
         }
+    }
+
+    pub fn symbol_for_match(&self, index: usize) -> Option<&Symbol> {
+        let candidate = self.matches.get(index)?.candidate_id;
+        self.symbols.get(candidate)
     }
 
     // Note if you make changes to this, also change `agent_ui::completion_provider::search_symbols`
@@ -117,11 +122,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if let Some(symbol) = self
-            .matches
-            .get(self.selected_match_index)
-            .map(|mat| self.symbols[mat.candidate_id].clone())
-        {
+        if let Some(symbol) = self.symbol_for_match(self.selected_match_index).cloned() {
             let buffer = self.project.update(cx, |project, cx| {
                 project.open_buffer_for_symbol(&symbol, cx)
             });
@@ -195,8 +196,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
     }
 
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
-        let candidate_id = self.matches.get(self.selected_match_index)?.candidate_id;
-        let symbol = self.symbols.get(candidate_id)?.clone();
+        let symbol = self.symbol_for_match(self.selected_match_index)?.clone();
         Some(PreviewUpdate::from_symbol(symbol))
     }
 
@@ -342,6 +342,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use super::*;
     use futures::StreamExt;
     use gpui::{TestAppContext, VisualContext};
