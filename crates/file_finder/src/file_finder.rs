@@ -163,7 +163,7 @@ impl FileFinder {
                     workspace.toggle_modal(window, cx, |window, cx| {
                         FileFinderDelegate::subscribe_to_updates(&project, window, cx);
                         let delegate = FileFinderDelegate::new(
-                            Some(cx.weak_entity()),
+                            cx.entity().downgrade(),
                             weak_workspace,
                             project,
                             currently_opened_path,
@@ -415,7 +415,7 @@ impl Render for FileFinder {
 }
 
 pub struct FileFinderDelegate {
-    file_finder: Option<WeakEntity<FileFinder>>,
+    file_finder: WeakEntity<FileFinder>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     channel_store: Option<Entity<ChannelStore>>,
@@ -1078,7 +1078,7 @@ fn buffer_range_for_line_range(
 
 impl FileFinderDelegate {
     fn new(
-        file_finder: Option<WeakEntity<FileFinder>>,
+        file_finder: WeakEntity<FileFinder>,
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
         currently_opened_path: Option<FoundPath>,
@@ -1946,8 +1946,8 @@ impl FileFinderDelegate {
         if let Match::Channel { channel_id, .. } = &m {
             let channel_id = channel_id.0;
             window.dispatch_action(OpenChannelNotesById { channel_id }.boxed_clone(), cx);
-            if let Some(finder) = &self.file_finder {
-                finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
+            if let Some(finder) = self.file_finder.upgrade() {
+                finder.update(cx, |_, cx| cx.emit(DismissEvent));
             }
             return;
         }
@@ -2040,7 +2040,7 @@ impl FileFinderDelegate {
                     })
                     .log_err();
             }
-            if dismiss_after_open && let Some(finder) = finder {
+            if dismiss_after_open {
                 finder.update(cx, |_, cx| cx.emit(DismissEvent)).ok()?;
             }
             Some(())
@@ -2105,9 +2105,9 @@ impl FileFinderDelegate {
         });
         // Deferred because this runs from a `FileFinder` action handler, so
         // the entity is already being updated.
-        if let Some(finder) = self.file_finder.clone() {
+        if let Some(finder) = self.file_finder.upgrade() {
             cx.defer(move |cx| {
-                finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
+                finder.update(cx, |_, cx| cx.emit(DismissEvent));
             });
         }
     }
@@ -2404,9 +2404,9 @@ impl PickerDelegate for FileFinderDelegate {
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<FileFinderDelegate>>) {
-        if let Some(finder) = &self.file_finder {
-            finder.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
-        }
+        self.file_finder
+            .update(cx, |_, cx| cx.emit(DismissEvent))
+            .ok();
     }
 
     fn try_get_preview_data_for_match(&self, cx: &App) -> Option<picker::PreviewUpdate> {

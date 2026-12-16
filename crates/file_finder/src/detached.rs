@@ -7,7 +7,7 @@ impl FileFinderDelegate {
     /// The host owns dismissal and forwards project events to [`Self::handle_project_event`].
     pub fn new_detached(workspace: &Workspace, cx: &App) -> Self {
         let mut delegate = Self::new(
-            None,
+            WeakEntity::new_invalid(),
             workspace.weak_handle(),
             workspace.project().clone(),
             None,
@@ -29,6 +29,9 @@ impl FileFinderDelegate {
         let workspace = self.workspace.clone();
         self.history_refresh = cx.spawn_in(window, async move |picker, cx| {
             let Ok(history) = workspace.read_with(cx, FileFinder::load_history) else {
+                picker
+                    .update(cx, |picker, _| picker.delegate.pending_history_query = None)
+                    .ok();
                 return;
             };
             let (current_path, items) = history.await;
@@ -36,8 +39,8 @@ impl FileFinderDelegate {
                 .update_in(cx, |picker, window, cx| {
                     picker.delegate.currently_opened_path = current_path;
                     picker.delegate.history_items = items;
-                    picker.delegate.refresh_history(window, cx);
                     if let Some(query) = picker.delegate.pending_history_query.take() {
+                        picker.delegate.refresh_history(window, cx);
                         picker.update_matches(query, window, cx);
                     }
                 })
@@ -53,11 +56,13 @@ impl FileFinderDelegate {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // The pending query will run against the latest worktree as soon as history loads.
+        if picker.read(cx).delegate.pending_history_query.is_some() {
+            return;
+        }
         match event {
             project::Event::WorktreeUpdatedEntries(..) => picker.update(cx, |picker, cx| {
-                if picker.delegate.pending_history_query.is_none() {
-                    picker.delegate.refresh_history(window, cx);
-                }
+                picker.delegate.refresh_history(window, cx);
                 picker.delegate.debounce_next_refresh = true;
                 picker.refresh(window, cx);
             }),
