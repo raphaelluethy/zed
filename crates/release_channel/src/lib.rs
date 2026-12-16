@@ -208,7 +208,8 @@ impl ReleaseChannel {
         match self {
             ReleaseChannel::Dev => "Zed Dev",
             ReleaseChannel::Nightly => "Zed Nightly",
-            ReleaseChannel::Preview => "Zed Preview",
+            // The fork ships as Preview under its own name; the channel itself stays Preview.
+            ReleaseChannel::Preview => "ved",
             ReleaseChannel::Stable => "Zed",
         }
     }

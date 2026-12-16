@@ -11,7 +11,7 @@ main() {
     channel="${ZED_CHANNEL:-stable}"
     cli_name="zed"
     if [ "$channel" = "preview" ]; then
-        cli_name="zed-fork"
+        cli_name="ved"
     fi
     ZED_VERSION="${ZED_VERSION:-latest}"
     # Use TMPDIR if available (for environments with non-standard temp directories)

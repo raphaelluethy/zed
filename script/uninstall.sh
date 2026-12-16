@@ -35,7 +35,7 @@ main() {
     channel="${ZED_CHANNEL:-stable}"
     cli_name="zed"
     if [ "$channel" = "preview" ]; then
-        cli_name="zed-fork"
+        cli_name="ved"
     fi
 
     if [ "$platform" = "Darwin" ]; then
@@ -119,7 +119,7 @@ macos() {
         app_id="dev.zed.Zed-Nightly"
         ;;
       preview)
-        app="Zed Preview.app"
+        app="ved.app"
         db_suffix="preview"
         app_id="dev.zed.Zed-Preview"
         ;;
