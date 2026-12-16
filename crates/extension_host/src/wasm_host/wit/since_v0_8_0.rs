@@ -938,6 +938,7 @@ echo v22.0.0
             .expect("manifest"),
         );
         let mut state = WasmState {
+            lathe: None,
             capability_granter: CapabilityGranter::new(Vec::new(), manifest.clone()),
             manifest: manifest.clone(),
             host,

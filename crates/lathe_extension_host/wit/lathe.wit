@@ -1,0 +1,746 @@
+package lathe:extension@0.2.0;
+
+/// Views: UI an extension describes and Lathe draws, using Lathe's own
+/// components so it follows the theme. Needs the `ui:views` capability.
+///
+/// WIT has no recursive types, so a view is a flat list of nodes. Node 0 is
+/// the root, and containers list their children by index. Every node must be
+/// reachable from the root exactly once.
+interface views {
+    enum text-style {
+        body,
+        muted,
+        heading,
+        code,
+    }
+
+    /// Color for text and badges, from the theme.
+    enum tone {
+        neutral,
+        accent,
+        success,
+        warning,
+        error,
+    }
+
+    /// Whether a list item has children under it, for tree views.
+    enum disclosure {
+        /// A leaf: no expand arrow.
+        none,
+        collapsed,
+        expanded,
+    }
+
+    record text-node {
+        text: string,
+        style: text-style,
+        tone: tone,
+    }
+
+    record button-node {
+        /// Sent back in `view-handler.on-view-event` when clicked. Unique
+        /// within the view.
+        id: string,
+        label: string,
+        /// One of Lathe's icon names, e.g. "plus", or none.
+        icon: option<string>,
+        tooltip: option<string>,
+        disabled: bool,
+    }
+
+    record list-item-node {
+        /// Sent back when the item is clicked or its arrow toggled. Unique
+        /// within the view.
+        id: string,
+        label: string,
+        detail: option<string>,
+        icon: option<string>,
+        tooltip: option<string>,
+        /// Shown highlighted, e.g. the item a panel has open.
+        selected: bool,
+        disabled: bool,
+        /// Nesting level for tree views, 0 to 8.
+        indent: u8,
+        disclosure: disclosure,
+        /// Shown when the item is right-clicked. Choosing an entry sends
+        /// `menu-chosen` with the entry's id. Empty for no menu.
+        menu: list<menu-entry>,
+    }
+
+    record menu-entry {
+        /// Unique within its menu.
+        id: string,
+        label: string,
+    }
+
+    record text-input-node {
+        /// Sent back with `input-changed` as the user types (after a short
+        /// pause) and with `submitted` when they press Enter. Unique within
+        /// the view.
+        id: string,
+        /// The text to show. While the user is typing in the field, a new
+        /// value from the extension doesn't overwrite what they've typed.
+        value: string,
+        placeholder: option<string>,
+        disabled: bool,
+    }
+
+    record checkbox-node {
+        /// Sent back with `toggled` when the user changes it. Unique within
+        /// the view.
+        id: string,
+        label: string,
+        checked: bool,
+        disabled: bool,
+    }
+
+    record badge-node {
+        text: string,
+        tone: tone,
+    }
+
+    record select-option {
+        /// Sent back with `selected`. Unique within the select.
+        value: string,
+        label: string,
+    }
+
+    record select-node {
+        /// Sent back with `selected` when the user picks an option. Unique
+        /// within the view.
+        id: string,
+        options: list<select-option>,
+        /// The `value` of the option to show as chosen, or none.
+        selected: option<string>,
+        /// Shown when nothing is chosen.
+        placeholder: option<string>,
+        disabled: bool,
+    }
+
+    /// A list too long to send whole. Lathe asks for the rows on screen with
+    /// `view-handler.provide-rows` and keeps them until `revision` changes.
+    /// It fills the height its parent gives it and scrolls by itself. Row
+    /// events (clicks, arrows, menus) use the row's own id as the element id,
+    /// so keep row ids distinct from the view's other element ids.
+    record virtual-list-node {
+        /// Unique within the view; passed to `provide-rows`.
+        id: string,
+        /// Up to 1,000,000.
+        row-count: u32,
+        /// Change it when rows change, and Lathe asks for them again.
+        revision: u32,
+    }
+
+    record progress-node {
+        /// From 0.0 to 1.0. None shows a spinner instead of a bar.
+        fraction: option<f32>,
+        label: option<string>,
+    }
+
+    variant node-kind {
+        /// Lays its children out top to bottom.
+        column,
+        /// Lays its children out left to right.
+        row,
+        /// A column that scrolls when its children don't fit, sideways too:
+        /// rows keep their full width rather than being cut off.
+        scroll,
+        text(text-node),
+        button(button-node),
+        list-item(list-item-node),
+        text-input(text-input-node),
+        checkbox(checkbox-node),
+        badge(badge-node),
+        select(select-node),
+        virtual-list(virtual-list-node),
+        progress(progress-node),
+        /// Markdown text, drawn the way Lathe draws markdown elsewhere. Up to
+        /// 20,000 characters. Clicking a link opens http, https and mailto
+        /// links; other links do nothing.
+        markdown(string),
+        icon(string),
+        divider,
+        /// Takes up the remaining space in its row or column.
+        spacer,
+    }
+
+    record node {
+        kind: node-kind,
+        /// Indices into the view's node list. Only `column`, `row` and
+        /// `scroll` may have children.
+        children: list<u32>,
+    }
+
+    record view {
+        nodes: list<node>,
+    }
+
+    /// What the user did to an element.
+    variant view-event {
+        /// A button or list item was clicked.
+        clicked,
+        /// A checkbox changed (its new state), or a list item's arrow was
+        /// toggled (true when it is now expanded).
+        toggled(bool),
+        /// A text input's text changed. Sent after a short pause in typing.
+        input-changed(string),
+        /// Enter was pressed in a text input.
+        submitted(string),
+        /// An entry of a list item's menu was chosen (the entry's id).
+        menu-chosen(string),
+        /// An option of a select was picked (the option's value).
+        selected(string),
+    }
+
+    /// Opens a file in the editor and, optionally, moves the cursor. Only
+    /// allowed while handling something the user did: running a command, an
+    /// event from a view, or a click on the status item. Needs no capability.
+    record location {
+        /// Absolute, or relative to a folder open in the window.
+        path: string,
+        /// 1-based line. None opens the file without moving the cursor.
+        line: option<u32>,
+        /// 1-based byte column within the line, as ripgrep reports it.
+        column: option<u32>,
+    }
+
+    open-location: func(location: location) -> result<_, string>;
+
+    /// Replaces the view with this id. Where it appears depends on how the
+    /// extension attached it; a view that isn't attached anywhere is kept and
+    /// shown once it is.
+    update-view: func(view-id: string, view: view) -> result<_, string>;
+
+    /// Forgets the view with this id. Surfaces showing it go blank. Removing
+    /// a view that doesn't exist is not an error.
+    remove-view: func(view-id: string) -> result<_, string>;
+}
+
+/// Places in Lathe where an extension's UI appears.
+interface surfaces {
+    use views.{tone};
+
+    enum dock-side {
+        left,
+        right,
+        bottom,
+    }
+
+    /// A dock panel that shows the view whose id equals the panel's id. Each
+    /// dock side has one "Extension Panels" button, and the extension panels
+    /// on that side are tabs inside it; users also open a panel from the
+    /// command palette entry "<Extension Name>: Toggle <title>". `icon` shows
+    /// on its tab, and on the dock button when it's the side's only panel.
+    /// Can only be registered while the extension initializes; up to 4 per
+    /// extension. Registering always succeeds regardless of permissions, but
+    /// the panel only appears while the user allows `ui:views`.
+    record panel-spec {
+        /// Lowercase letters, digits and `-`. Also the id of the view shown.
+        id: string,
+        title: string,
+        /// One of Lathe's icon names, for the tab and dock button.
+        icon: option<string>,
+        dock: dock-side,
+    }
+
+    register-panel: func(spec: panel-spec) -> result<_, string>;
+
+    /// A view of a file, opened in a tab beside the file's editor from the
+    /// command palette entry "<Extension Name>: <title>" (or the
+    /// `extension::OpenPreview` action), for files whose names end with one
+    /// of `file-suffixes`. The extension gets `preview-opened` with a view id
+    /// to fill in with `views.update-view`. Can only be registered while the extension
+    /// initializes; up to 8 per extension. Like panels, it only takes effect
+    /// while the user allows `ui:views`.
+    record preview-spec {
+        /// Lowercase letters, digits and `-`.
+        id: string,
+        title: string,
+        /// File name endings such as ".csv" or "Dockerfile". 1 to 16 of them.
+        file-suffixes: list<string>,
+    }
+
+    register-preview: func(spec: preview-spec) -> result<_, string>;
+
+    /// A clickable item in the status bar. Clicking it sends
+    /// `status-item-clicked`. Replaces any text set with `ui.set-status-text`.
+    /// Needs the `ui:status` capability.
+    record status-item {
+        label: string,
+        icon: option<string>,
+        tooltip: option<string>,
+        tone: tone,
+    }
+
+    /// Shows the extension's status item; none hides it.
+    set-status-item: func(item: option<status-item>) -> result<_, string>;
+
+    /// The folders open in the Lathe window the user is working in, as
+    /// absolute paths: none when no window is open, or when the window's
+    /// folders aren't on this machine. An extension's panel is one view
+    /// shared by every window, so a panel that shows something per folder
+    /// draws it for these, and redraws when `window-handler.on-window-changed`
+    /// says the user switched windows. A window that isn't active keeps
+    /// showing what the panel last drew while it was. Needs `ui:views`.
+    window-folders: func() -> result<list<string>, string>;
+
+    record preview-file {
+        preview-id: string,
+        /// The view the preview shows. Fill it in with `views.update-view`.
+        view-id: string,
+        /// The file's path within its project.
+        path: option<string>,
+        /// The file's absolute path, for files on this machine.
+        abs-path: option<string>,
+    }
+
+    variant surface-event {
+        /// A view became visible somewhere (it went from no surfaces showing
+        /// it to one). Good for starting work only while someone is looking.
+        view-shown(string),
+        /// No surface shows the view anymore.
+        view-hidden(string),
+        status-item-clicked,
+        /// A preview of a file was opened. While this event is handled,
+        /// `buffers.active-buffer` returns that file (with `buffer:read`), so
+        /// the extension can read it. Later changes arrive as
+        /// `preview-changed`.
+        preview-opened(preview-file),
+        /// The file a preview shows changed: edited (after typing pauses),
+        /// or reloaded from disk. Carries the preview's view id. As with
+        /// `preview-opened`, `buffers.active-buffer` returns the file while
+        /// this is handled, so the extension can redraw without declaring
+        /// any `events:*` capability.
+        preview-changed(string),
+        /// A preview was closed. Lathe has already removed its view.
+        preview-closed(string),
+    }
+}
+
+/// Highlights in the text editor, anchored to the text so they move with
+/// edits. Needs the `ui:decorations` capability.
+interface decorations {
+    use lathe:extension/buffers@0.1.0.{byte-range};
+    use views.{tone};
+
+    enum decoration-style {
+        background,
+        underline,
+        wavy-underline,
+        /// A colored mark in the gutter next to the range's lines.
+        gutter,
+    }
+
+    record decoration {
+        range: byte-range,
+        style: decoration-style,
+        tone: tone,
+        /// Short text shown dimmed after the end of the range's last line,
+        /// like an inline diagnostic. Up to 200 characters.
+        message: option<string>,
+    }
+
+    /// Replaces this extension's decorations in `layer` for the buffer the
+    /// running command or event is about (the one `buffers.active-buffer`
+    /// returns). `version` comes from that snapshot; a stale one is
+    /// rejected. An empty list clears the layer. Up to 5,000 decorations per
+    /// layer and 8 layers per buffer.
+    set-decorations: func(version: u64, layer: string, decorations: list<decoration>) -> result<_, string>;
+}
+
+/// Problems language servers report: errors, warnings and hints, for every
+/// file in the folders open in Lathe, including files without a tab. Needs
+/// the `diagnostics:read` capability.
+interface diagnostics {
+    enum severity {
+        error,
+        warning,
+        information,
+        hint,
+    }
+
+    record diagnostic {
+        /// 1-based line where the problem starts.
+        line: u32,
+        /// 1-based column where it starts, in UTF-16 code units, the way
+        /// language servers count. Equal to the byte column on ASCII lines.
+        column: u32,
+        end-line: u32,
+        end-column: u32,
+        severity: severity,
+        message: string,
+        /// What the server says found it, e.g. "ESLint".
+        source: option<string>,
+        /// The rule or error code.
+        code: option<string>,
+        /// A link that explains `code`.
+        code-url: option<string>,
+    }
+
+    record file-diagnostics {
+        /// The file's path within its project folder.
+        path: string,
+        /// The file's absolute path.
+        abs-path: string,
+        /// The name of the project folder the file is in.
+        project: string,
+        /// The name of the language server that reported these, e.g.
+        /// "rust-analyzer".
+        server: string,
+        diagnostics: list<diagnostic>,
+    }
+
+    /// The current diagnostics from the language servers named in `servers`,
+    /// or from every server when it is empty. Only folders on this machine
+    /// are included. Files with no diagnostics are left out. Fails when there
+    /// are more than 20,000 diagnostics; name fewer servers then.
+    list-diagnostics: func(servers: list<string>) -> result<list<file-diagnostics>, string>;
+
+    /// Asks Lathe to call `diagnostics-handler.on-diagnostics-changed`. Only
+    /// allowed while the extension initializes.
+    listen-for-changes: func() -> result<_, string>;
+}
+
+/// The extension's own language servers: the ones declared under
+/// `[language-servers.*]` in its `extension.toml`. Needs no capability, since
+/// the extension already decides what those servers run.
+interface language-servers {
+    /// Sends `workspace/executeCommand` with `command` to every running
+    /// instance of `server`, which must be one of this extension's language
+    /// servers. Instances of a server with the same name that this extension
+    /// didn't start are left alone. `arguments` is a JSON array, or an empty
+    /// string for none. Returns how many instances accepted the command.
+    /// Fails when none is running, or when all of them reject it.
+    execute-command: func(server: string, command: string, arguments: string) -> result<u32, string>;
+}
+
+/// Agent threads. Needs the `agent:threads` capability.
+interface agents {
+    /// Asks the user which agent to use (Lathe's own, or one of their
+    /// external agents), then opens a new agent thread with it that starts
+    /// with `prompt`, in the window the user is working in. The picker names
+    /// the extension and `title`, and nothing starts if the user dismisses
+    /// it. Only allowed while handling something the user did: a command, a
+    /// view event or a status item click. `title` is up to 100 characters,
+    /// `prompt` up to 100,000.
+    start-thread: func(title: string, prompt: string) -> result<_, string>;
+}
+
+/// Files in the folders open in Lathe on this machine, beyond the one file a
+/// command or event is about. Reading, finding, searching and watching need
+/// the `workspace:read` capability; editing needs `workspace:write`, and
+/// creating, copying, moving and deleting need `workspace:manage`.
+///
+/// A path is absolute, or relative to a folder open in the window the user is
+/// working in. It must be inside a folder open in a Lathe window on this
+/// machine, and files Lathe treats as private (the `private_files` setting,
+/// such as `.env`) are refused. Reading, searching, editing and copying also
+/// refuse files with more than one name (hard links), whose other names could
+/// be private or elsewhere; renaming and deleting one only changes the name
+/// given, so those are allowed. Remote projects aren't covered yet.
+///
+/// Text uses `\n` line endings whatever the file on disk uses, and byte
+/// offsets count into that text.
+interface workspace {
+    use lathe:extension/buffers@0.1.0.{byte-range, buffer-edit};
+
+    record file-location {
+        /// The file's absolute path.
+        abs-path: string,
+        /// The file's path within its folder, with `/` separators.
+        path: string,
+        /// The absolute path of the open folder the file is in.
+        folder: string,
+    }
+
+    record file-content {
+        location: file-location,
+        text: string,
+        /// Changes whenever the text does. Pass it to `apply-edit` to have
+        /// the edit refused if the file changed since it was read.
+        version: u64,
+        /// Whether the file has changes that aren't saved yet.
+        dirty: bool,
+    }
+
+    /// The text of a UTF-8 file of up to 10 MB. A file open in Lathe is read
+    /// with its unsaved changes; any other file is read from disk without
+    /// opening it.
+    read-file: func(path: string) -> result<file-content, string>;
+
+    /// Files in the folders open in the window the user is working in whose
+    /// path within their folder matches `glob`, such as `**/*.rs` or
+    /// `src/*.toml`. In a glob, `*` and `?` stay within one folder, `**`
+    /// matches any number of folders, and `\` escapes the next character. Git-ignored files, private files, and files Lathe doesn't
+    /// scan (the `file_scan_exclusions` setting) are left out. Sorted by
+    /// folder, then path one component at a time, so `src/main.rs` comes
+    /// before `src.rs`. At most `limit` files, which may be up to 10,000.
+    find-files: func(glob: string, limit: u32) -> result<list<file-location>, string>;
+
+    record search-options {
+        /// Treat the query as a regular expression rather than plain text.
+        regex: bool,
+        case-sensitive: bool,
+        whole-word: bool,
+        /// Search git-ignored files too.
+        include-ignored: bool,
+        /// Globs a file's path within its folder must match one of. Empty
+        /// for every file. These follow the rules of the include and exclude
+        /// fields of Lathe's project search, which differ from `find-files`:
+        /// `*` also matches across `/`, so `src/*.toml` matches
+        /// `src/a/b.toml`, and a glob that is a plain path also matches paths
+        /// that start or end with it, so `src` matches everything under
+        /// `src/` and `main.rs` matches `crates/foo/src/main.rs`.
+        include-globs: list<string>,
+        /// Globs that leave a file out, with the same rules.
+        exclude-globs: list<string>,
+    }
+
+    record search-match {
+        location: file-location,
+        /// Where the match is in the file's text, as `read-file` returns it.
+        range: byte-range,
+        /// 1-based line the match starts on.
+        line: u32,
+        /// 1-based column it starts at, in UTF-16 code units, as in
+        /// diagnostics.
+        column: u32,
+        /// The text of that line, cut to 500 characters.
+        line-text: string,
+    }
+
+    record search-results {
+        matches: list<search-match>,
+        /// Set when there were more matches than were returned.
+        limit-reached: bool,
+    }
+
+    /// Searches the files in the folders open in the window the user is
+    /// working in, using Lathe's project search, and returns up to `limit`
+    /// matches, which may be up to 10,000. A large project can take a while,
+    /// so search from a command or a view event rather than from an event
+    /// handler, which gets two seconds.
+    search-text: func(query: string, options: search-options, limit: u32) -> result<search-results, string>;
+
+    record file-edit {
+        path: string,
+        /// From `read-file`. When set, the whole call is refused if the file
+        /// has changed since.
+        version: option<u64>,
+        /// Sorted, non-overlapping byte ranges into the file's text.
+        edits: list<buffer-edit>,
+    }
+
+    /// Edits several files at once. Everything is checked first: if any path
+    /// is refused, any version is stale or any range is invalid, nothing
+    /// changes. Each file's edits are one undoable change in that file.
+    ///
+    /// With `save`, the edited files are saved. The call is refused if any
+    /// of them has unsaved changes, or changed on disk while open, since
+    /// saving would write those too; edit without `save` then. Without it they are left
+    /// with unsaved changes, and any that weren't open are opened in tabs in
+    /// the window the user is working in, without taking focus, so the
+    /// changes are visible and can't be lost.
+    ///
+    /// Only allowed while handling something the user did: a command, a view
+    /// event or a status item click. Up to 100 files and 10 MB of new text
+    /// per call. The files must exist.
+    apply-edit: func(edits: list<file-edit>, save: bool) -> result<_, string>;
+
+    // Creating, copying, moving and deleting files and folders follow the
+    // rules of `apply-edit`, but need `workspace:manage`: they are only
+    // allowed while handling something the user did, and refuse private files
+    // and paths that lead outside their folder. Paths at both ends must be in
+    // the folders of one Lathe window, and a move must stay in one folder. Something already at the path a file
+    // is created, copied or moved to is only replaced with `overwrite`, and
+    // then only when it's a file without unsaved changes: a folder is never
+    // replaced. Files Lathe doesn't scan (the `file_scan_exclusions`
+    // setting), such as those in `.git`, are refused, however the path
+    // reaches them. A relative path that several open folders hold is
+    // refused; use an absolute path then. One to something that doesn't
+    // exist yet is placed in the open folder holding the nearest folder
+    // above it, and refused if several do.
+
+    /// Creates a file holding `text`, and any folders above it that don't
+    /// exist yet. Up to 10 MB of text. With `overwrite`, a file already
+    /// there is given `text` instead, and a tab showing it reloads.
+    create-file: func(path: string, text: string, overwrite: bool) -> result<file-location, string>;
+
+    /// Creates a folder, and any folders above it that don't exist yet. A
+    /// folder already there is left as it is.
+    create-folder: func(path: string) -> result<file-location, string>;
+
+    /// Copies a file, creating any folders above `target` that don't exist
+    /// yet. Folders are refused. With `overwrite`, a file already at
+    /// `target` is given the copy's contents, and a tab showing it reloads.
+    copy-file: func(source: string, target: string, overwrite: bool) -> result<file-location, string>;
+
+    /// Renames or moves a file or folder within its open folder, creating
+    /// any folders above `target` that don't exist yet. Tabs showing the
+    /// moved files follow them and keep their unsaved changes. With
+    /// `overwrite`, a file already at `target` goes to the trash once the
+    /// move is done, and is left where it was if the move fails. A folder holding private files
+    /// is refused, since moving them could make them not private anymore,
+    /// and so is one where the move would change whether Lathe scans
+    /// something in it, or moving a folder into itself.
+    rename-path: func(source: string, target: string, overwrite: bool) -> result<file-location, string>;
+
+    /// How `delete-path` removes things.
+    enum delete-mode {
+        /// To the system trash, where the user can get it back.
+        trash,
+        /// For good.
+        permanently,
+    }
+
+    /// Deletes a file or folder, with everything in it. Refused when the
+    /// file, or a file in the folder, has unsaved changes, and when a folder
+    /// holds private files. A folder holding one Lathe doesn't scan, such
+    /// as a nested repository's `.git`, can only go to the trash. A symlink
+    /// is deleted itself, not what it points to.
+    delete-path: func(path: string, mode: delete-mode) -> result<_, string>;
+
+    enum file-change-kind {
+        created,
+        changed,
+        deleted,
+    }
+
+    record file-change {
+        location: file-location,
+        kind: file-change-kind,
+    }
+
+    /// Asks Lathe to call `workspace-handler.on-files-changed` for files
+    /// whose path within their folder matches one of `globs`, with the same
+    /// glob rules as `find-files`. Up to 32 globs.
+    /// Only allowed while the extension initializes.
+    watch-files: func(globs: list<string>) -> result<_, string>;
+}
+
+/// Implemented by the extension to hear about changes to the files it
+/// watches (see `workspace.watch-files`). Extensions built before this
+/// interface existed don't implement it and still load.
+interface workspace-handler {
+    use workspace.{file-change};
+
+    /// Files created, changed or deleted on disk, by Lathe or anything else,
+    /// in every folder open in a Lathe window on this machine. Changes arrive
+    /// after they pause for a moment, so a burst comes as one call.
+    /// Git-ignored files, private files, and files Lathe doesn't scan (the
+    /// `file_scan_exclusions` setting) are left out. When more than 1,000
+    /// files change at once, as when switching branches, only the first
+    /// 1,000 are listed and `truncated` is set; look again at whatever you
+    /// keep track of.
+    on-files-changed: func(changes: list<file-change>, truncated: bool) -> result<_, string>;
+}
+
+/// Implemented by the extension to hear when the user switches to another
+/// Lathe window, so its panels can redraw for that window's folders (see
+/// `surfaces.window-folders`). Sent to extensions that registered a panel and
+/// are allowed `ui:views`. Extensions built before this existed don't
+/// implement it and still load.
+interface window-handler {
+    on-window-changed: func() -> result<_, string>;
+}
+
+/// Implemented by the extension to hear when diagnostics change. Sent to
+/// extensions with `diagnostics:read` that called
+/// `diagnostics.listen-for-changes`, after changes pause for a moment, so a
+/// burst of updates arrives as one call. Extensions built before this
+/// interface existed don't implement it and still load.
+interface diagnostics-handler {
+    /// `servers` names the language servers whose diagnostics changed.
+    on-diagnostics-changed: func(servers: list<string>) -> result<_, string>;
+}
+
+/// Implemented by the extension to hear about files coming and going, at two
+/// levels. Sent to extensions that declared `events:open`.
+///
+/// Buffers: the 0.1 `events.opened` fires when Lathe loads a file into memory,
+/// and `buffer-closed` when it lets it go. Lathe also loads files nobody has a
+/// tab for (go to definition, project search, language servers), and can keep
+/// a file loaded after its last tab closes.
+///
+/// Tabs: `tab-opened` fires when the first editor tab showing a file appears,
+/// in any window, and `tab-closed` when the last one closes. Moving a tab
+/// between panes sends neither. Use these to follow what the user has open.
+///
+/// When an extension loads, it gets `opened` for every loaded file and
+/// `tab-opened` for every file with a tab, so lists built from these start out
+/// complete.
+interface file-handler {
+    enum file-event {
+        buffer-closed,
+        tab-opened,
+        tab-closed,
+    }
+
+    record file-ref {
+        /// The file's path within its project.
+        path: option<string>,
+        /// The file's absolute path, for files on this machine.
+        abs-path: option<string>,
+    }
+
+    /// During `tab-opened`, `buffers.active-buffer` returns the file (with
+    /// `buffer:read`). During the closed events it returns none.
+    on-file-event: func(event: file-event, file: file-ref) -> result<_, string>;
+}
+
+/// Implemented by the extension to receive what users do in its views.
+interface view-handler {
+    use views.{view-event, list-item-node};
+    use surfaces.{surface-event};
+
+    on-view-event: func(view-id: string, element-id: string, event: view-event) -> result<_, string>;
+
+    /// Changes to the places the extension's UI appears in.
+    on-surface-event: func(event: surface-event) -> result<_, string>;
+
+    /// Rows `start` to `start + count` of a virtual list, as list items.
+    /// Lathe asks for at most 100 at a time. Return fewer only at the end of
+    /// the list.
+    provide-rows: func(view-id: string, list-id: string, start: u32, count: u32) -> result<list<list-item-node>, string>;
+}
+
+/// What Lathe requires of every 0.2 extension.
+world extension {
+    include lathe:extension/extension@0.1.0;
+    import views;
+    import surfaces;
+    import decorations;
+    import diagnostics;
+    import language-servers;
+    import agents;
+    import workspace;
+    export view-handler;
+    export file-handler;
+}
+
+/// Exports Lathe looks for but doesn't require, so that extensions built
+/// before they existed keep loading.
+world optional-exports {
+    export diagnostics-handler;
+}
+
+/// Looked up on its own, apart from `optional-exports`, so that extensions
+/// built with 0.2.0-alpha.2, which have the diagnostics handler but not this,
+/// keep their diagnostics handler.
+world window-exports {
+    export window-handler;
+}
+
+/// Looked up on its own for the same reason: extensions built with
+/// 0.2.0-alpha.3 don't have it.
+world workspace-exports {
+    export workspace-handler;
+}
+
+/// The world `lathe_extension_api` builds extensions against.
+world guest {
+    include extension;
+    include optional-exports;
+    include window-exports;
+    include workspace-exports;
+}

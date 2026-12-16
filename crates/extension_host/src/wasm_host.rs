@@ -5,6 +5,7 @@ use crate::{ExtensionManifest, ExtensionSettings};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use dap::{DebugRequest, StartDebuggingRequestArgumentsRequest};
+pub use extension::parse_wasm_extension_version;
 use extension::{
     CodeLabel, Command, Completion, ContextServerConfiguration, DebugAdapterBinary,
     DebugTaskDefinition, ExtensionCapability, ExtensionHostProxy, KeyValueStoreDelegate,
@@ -23,6 +24,7 @@ use futures::{
 use gpui::{App, AsyncApp, BackgroundExecutor, Entity, EntityId, Task};
 use http_client::HttpClient;
 use language::LanguageName;
+use lathe_extension_host::{ApiVersion, HookHandle, Slot};
 use lsp::LanguageServerName;
 use managed_resources::ManagedResourceStore;
 use moka::sync::Cache;
@@ -45,6 +47,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wit::Extension;
 
 pub struct WasmHost {
+    pub lathe_hooks: HookHandle,
     engine: Engine,
     release_channel: ReleaseChannel,
     http_client: Arc<dyn HttpClient>,
@@ -493,6 +496,7 @@ impl extension::Extension for WasmExtension {
 }
 
 pub struct WasmState {
+    pub lathe: Slot,
     manifest: Arc<ExtensionManifest>,
     pub table: ResourceTable,
     ctx: WasiCtx,
@@ -580,6 +584,7 @@ impl WasmHost {
         let extension_settings = ExtensionSettings::get_global(cx);
 
         Arc::new(Self {
+            lathe_hooks: HookHandle::default(),
             engine: wasm_engine(cx.background_executor()),
             fs,
             work_dir,
@@ -599,6 +604,16 @@ impl WasmHost {
         manifest: &Arc<ExtensionManifest>,
         cx: &AsyncApp,
     ) -> Task<Result<WasmExtension>> {
+        self.load_extension_from(wasm_bytes, manifest, None, cx)
+    }
+
+    fn load_extension_from(
+        self: &Arc<Self>,
+        wasm_bytes: Vec<u8>,
+        manifest: &Arc<ExtensionManifest>,
+        wasm_path: Option<PathBuf>,
+        cx: &AsyncApp,
+    ) -> Task<Result<WasmExtension>> {
         let this = self.clone();
         let manifest = manifest.clone();
         let executor = cx.background_executor().clone();
@@ -607,23 +622,31 @@ impl WasmHost {
         // These are cpu-bound operations that don't require a tokio runtime.
         let compile_task = {
             let manifest_id = manifest.id.clone();
-            let engine = this.engine.clone();
+            let host = this.clone();
 
             executor.spawn(async move {
-                let zed_api_version = parse_wasm_extension_version(&manifest_id, &wasm_bytes)?;
-                let component = Component::from_binary(&engine, &wasm_bytes)
+                let (zed_api_version, lathe) =
+                    parse_wasm_extension_versions(&manifest_id, &wasm_bytes)?;
+                let lathe = match lathe {
+                    Some(version) => {
+                        Some(wit::lathe::load_state(&host, manifest_id, version, wasm_path).await?)
+                    }
+                    None => None,
+                };
+                let component = Component::from_binary(&host.engine, &wasm_bytes)
                     .map_err(anyhow::Error::from)
                     .context("failed to compile wasm component")?;
 
-                anyhow::Ok((zed_api_version, component))
+                anyhow::Ok((zed_api_version, component, lathe))
             })
         };
 
-        let load_extension = |zed_api_version: Version, component| async move {
+        let load_extension = |zed_api_version: Version, component, lathe| async move {
             let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
             let mut store = wasmtime::Store::new(
                 &this.engine,
                 WasmState {
+                    lathe,
                     ctx: wasi_ctx,
                     manifest: manifest.clone(),
                     table: ResourceTable::new(),
@@ -671,12 +694,13 @@ impl WasmHost {
         };
 
         cx.spawn(async move |cx| {
-            let (zed_api_version, component) = compile_task.await?;
+            let (zed_api_version, component, lathe) = compile_task.await?;
 
             // Run wasi-dependent operations on tokio.
             // wasmtime_wasi internally uses tokio for I/O operations.
             let (extension_task, manifest, work_dir, tx, zed_api_version) =
-                gpui_tokio::Tokio::spawn(cx, load_extension(zed_api_version, component)).await??;
+                gpui_tokio::Tokio::spawn(cx, load_extension(zed_api_version, component, lathe))
+                    .await??;
 
             // Run the extension message loop on tokio since extension
             // calls may invoke wasi functions that require a tokio runtime.
@@ -769,14 +793,24 @@ impl WasmHost {
     }
 }
 
-pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Result<Version> {
+fn parse_wasm_extension_versions(
+    extension_id: &str,
+    wasm_bytes: &[u8],
+) -> Result<(Version, Option<ApiVersion>)> {
     let mut version = None;
+    let mut lathe = None;
 
     for part in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
         if let wasmparser::Payload::CustomSection(s) =
             part.context("error parsing wasm extension")?
-            && s.name() == "zed:api-version"
         {
+            if s.name() == "lathe:api-version" {
+                anyhow::ensure!(lathe.is_none(), "duplicate lathe:api-version section");
+                lathe = Some(ApiVersion::parse(s.data())?);
+            }
+            if s.name() != "zed:api-version" {
+                continue;
+            }
             version = parse_wasm_extension_version_custom_section(s.data());
             if version.is_none() {
                 bail!(
@@ -793,7 +827,9 @@ pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Re
     //
     // By parsing the entirety of the Wasm bytes before we return, we're able to detect this problem
     // earlier as an `Err` rather than as a panic.
-    version.with_context(|| format!("extension {extension_id} has no zed:api-version section"))
+    let version = version
+        .with_context(|| format!("extension {extension_id} has no zed:api-version section"))?;
+    Ok((version, lathe))
 }
 
 fn parse_wasm_extension_version_custom_section(data: &[u8]) -> Option<Version> {
@@ -829,7 +865,7 @@ impl WasmExtension {
             .context(format!("reading wasm file, path: {path:?}"))?;
 
         wasm_host
-            .load_extension(wasm_bytes, manifest, cx)
+            .load_extension_from(wasm_bytes, manifest, Some(path), cx)
             .await
             .with_context(|| format!("loading wasm extension: {}", manifest.id))
     }
