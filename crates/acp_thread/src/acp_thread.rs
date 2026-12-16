@@ -3227,7 +3227,7 @@ pub enum ToolCallContent {
     },
     Diff(Entity<Diff>),
     LegacyDiff {
-        source: acp_v1::Diff,
+        source: Arc<acp_v1::Diff>,
         diff: Entity<Diff>,
     },
     Terminal {
@@ -3396,6 +3396,7 @@ impl ToolCallContent {
                         language_registry.clone(),
                     )
                 });
+                let source = Arc::new(source);
                 Self::LegacyDiff { source, diff }
             }
             PreparedToolCallContent::Terminal { terminal, meta } => {
@@ -3448,7 +3449,7 @@ impl ToolCallContent {
                     && source.old_text == new_source.old_text
                     && source.new_text == new_source.new_text =>
             {
-                *source = new_source;
+                *source = Arc::new(new_source);
             }
             (
                 Self::Terminal { terminal, meta },

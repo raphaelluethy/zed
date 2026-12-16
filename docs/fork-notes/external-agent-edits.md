@@ -55,17 +55,18 @@ evict another file's history. There is no global cap.
 
 `agent.review_external_agent_edits` defaults to `false`. Each local ACP session
 observes the setting so it can start or stop recording without restarting the
-agent. With review off there are no file checks, retained reports or workers.
-Disabling the setting or releasing the session cancels pending work. Remote
+agent. With review off the adapter keeps only the settings observer. Disabling
+the setting or releasing the thread or session cancels pending work. Remote
 projects never install the observer. History and calls that began before
-recording started stay out of review.
+recording started stay out of review, including replayed v2 content chunks.
 
 An edit announcement starts tracking an already open file without changing the
 agent's last read time. For other paths the adapter checks for absence in the
 background. **Reject can delete a file only if all three checks pass**:
 
 1. A check for this call found the file missing before completion. A permission
-   prompt invalidates all pending absence checks in the session.
+   prompt invalidates all pending absence checks on the connection, including
+   checks in parent and child sessions. No checks start while a prompt is open.
 2. The agent omitted v1 `oldText` or reported a v2 `Add`.
 3. The reported creation accounts for the entire file after reversing later edits.
 
@@ -73,10 +74,14 @@ A completion-only `Add` cannot prove creation. If there's no reliable prior text
 either, Zed skips the report. An explicit empty `oldText` describes an existing
 file: Reject restores an empty file.
 
-At completion, the adapter opens the buffer through the project and compares a
-clean snapshot with disk on a background worker. It reverses unique v1 text
-replacements or validated v2 Git patch hunks, newest first, and submits one
-versioned report per path to AE1. `AcpThread::write_text_file` already calls
+At completion, the adapter reads the diffs that `AcpThread` retained for the
+call, even if the final update only changed its status. It groups reports by
+normalized path and opens the buffer through the project. Before opening and
+before each disk read, a background worker checks the file type, size and
+canonical path against the worktree root. It compares a clean snapshot with
+disk and reverses unique v1 text replacements or validated v2 Git patch hunks,
+newest first. The adapter submits one versioned report per path to AE1.
+`AcpThread::write_text_file` already calls
 `buffer_edited` and saves the buffer. The shared AE1 reload check excludes those
 writes. Dirty buffers, ambiguous matches and unsupported patches stay out of
 review.
@@ -86,8 +91,7 @@ available. One five-second deadline covers opening, waiting and reconstruction.
 Further reports never extend it. On timeout the adapter logs the path and drops
 the batch. This replaces Lathe's 50 ms polling and unbounded settling loop.
 The session permits four concurrent opens or reconstructions, up to 64 pending
-paths, and at most 32 reports or 16 MiB per path. Retained v1 announcements
-share a separate 16 MiB budget.
+paths, and at most 32 reports or 16 MiB per path.
 
 ### Upstream integration points
 
@@ -95,11 +99,15 @@ share a separate 16 MiB budget.
   `assets/settings/default.json` and `docs/src/reference/all-settings.md` declare,
   load, default and document the setting.
 - `crates/agent_servers/src/acp.rs` holds the session adapter, installs it for
-  subagents, and routes v2 updates and permission requests.
+  subagents, and routes v2 tool updates, content chunks and permission requests.
 - `crates/agent_servers/src/acp/v1.rs` and `crates/agent_servers/src/acp/v2.rs`
   install the adapter and register the fake-agent tests. The v1 handler also
-  passes on the original notification after Zed applies its copy and invalidates
-  absence checks on permission requests.
+  passes on the call ID after a successful update. It invalidates absence checks
+  both on receipt of a permission request and when the async task registers it.
+- `crates/acp_thread/src/acp_thread.rs` shares `LegacyDiff.source` through an
+  `Arc` at its declaration, construction and replacement (+3/−2). This lets the
+  worker reverse v1 snippets without copying text on the main thread or forcing
+  the deferred diff to build a multibuffer.
 - `crates/acp_thread/src/diff.rs` retains the parsed new-file row of each hunk.
   The adapter can use the existing read-only diff without parsing a patch twice.
 - `crates/agent_servers/Cargo.toml` and `Cargo.lock` add existing workspace

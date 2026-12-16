@@ -10714,13 +10714,13 @@ fn handle_request_permission(
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
-    let session_id = acp_v2::SessionId::new(args.session_id.0);
-    super::external_edits::invalidate_absence(ctx, &session_id, cx);
-    let thread = match session_thread(ctx, &session_id) {
+    super::external_edits::invalidate_absence(&ctx.sessions, cx);
+    let thread = match session_thread(ctx, &acp_v2::SessionId::new(args.session_id.0)) {
         Ok(t) => t,
         Err(e) => return respond_err(responder, e),
     };
 
+    let sessions = ctx.sessions.clone();
     let cancellation = responder.cancellation();
     cx.spawn(async move |cx| {
         let options = match args
@@ -10746,6 +10746,7 @@ fn handle_request_permission(
             Ok(request) => request,
             Err(error) => return respond_err(responder, error),
         };
+        super::external_edits::invalidate_absence(&sessions, cx);
         let result = cancellation
             .run_until_cancelled(async { Ok(task.await) })
             .await;
@@ -10899,7 +10900,7 @@ fn apply_v1_subagent_update(
 }
 
 fn handle_session_notification(
-    mut notification: acp::SessionNotification,
+    notification: acp::SessionNotification,
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
@@ -11033,9 +11034,7 @@ fn handle_session_notification(
     // Forward the update to the acp_thread as usual.
     if let Err(err) = thread
         .update(cx, |thread, cx| {
-            thread.handle_session_update(notification.update.clone(), cx)?;
-            super::external_edits::update_v1(ctx, &mut notification.update, thread, cx);
-            Ok::<_, acp::Error>(())
+            thread.handle_session_update(notification.update.clone(), cx)
         })
         .flatten_acp()
     {
@@ -11043,6 +11042,8 @@ fn handle_session_notification(
             "Failed to handle session update for {:?}: {err:?}",
             session_id
         );
+    } else {
+        super::external_edits::update_v1(ctx, &session_id, &notification.update, cx);
     }
 
     // Post-handle: stream terminal output/exit if present on ToolCallUpdate meta.

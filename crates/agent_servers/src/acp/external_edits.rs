@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 use text::{LineEnding, Rope};
-use util::ResultExt;
+use util::{ResultExt, paths::normalize_path};
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPORTS: usize = 32;
@@ -30,7 +30,6 @@ const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) struct ExternalEdits {
     active: Option<Box<Review>>,
     _settings: Subscription,
-    _release: Subscription,
 }
 
 struct Review {
@@ -39,13 +38,13 @@ struct Review {
     calls: HashMap<usize, Announcement>,
     files: HashMap<PathBuf, PendingFile>,
     opens: Arc<Semaphore>,
+    _thread_release: Subscription,
+    _session_release: Subscription,
 }
 
 #[derive(Default)]
 struct Announcement {
     missing: HashMap<PathBuf, Task<bool>>,
-    diffs: Vec<acp::Diff>,
-    bytes: usize,
 }
 
 struct PendingFile {
@@ -70,7 +69,6 @@ impl ExternalEdits {
             return None;
         }
         Some(cx.new(|cx| {
-            let log = thread.read(cx).action_log().clone();
             let settings = cx.observe_global::<SettingsStore>({
                 let thread = thread.downgrade();
                 move |this: &mut Self, cx| {
@@ -79,21 +77,16 @@ impl ExternalEdits {
                     }
                 }
             });
-            let release = cx.observe_release(thread, |this, thread, cx| {
-                this.stop(thread.action_log(), cx);
-            });
-            cx.on_release(move |this, cx| this.stop(&log, cx)).detach();
             let mut this = Self {
                 active: None,
                 _settings: settings,
-                _release: release,
             };
             this.sync(thread, cx);
             this
         }))
     }
 
-    fn sync(&mut self, thread: &Entity<AcpThread>, cx: &mut App) {
+    fn sync(&mut self, thread: &Entity<AcpThread>, cx: &mut Context<Self>) {
         let enabled =
             AgentSettings::try_get(cx).is_some_and(|settings| settings.review_external_agent_edits);
         if enabled == self.active.is_some() {
@@ -111,6 +104,10 @@ impl ExternalEdits {
             calls: HashMap::default(),
             files: HashMap::default(),
             opens: Arc::new(Semaphore::new(4)),
+            _thread_release: cx.observe_release(thread, |this, thread, cx| {
+                this.stop(thread.action_log(), cx);
+            }),
+            _session_release: cx.on_release(move |this, cx| this.stop(&log, cx)),
         }));
     }
 
@@ -121,23 +118,22 @@ impl ExternalEdits {
     }
 }
 
-// A file can appear while a permission prompt is open, even for another call.
+// A file can appear while a permission prompt is open in a sibling session.
 pub(super) fn invalidate_absence(
-    context: &ClientContext,
-    id: &acp_v2::SessionId,
+    sessions: &RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
     cx: &mut AsyncApp,
 ) {
-    let sessions = context.sessions.borrow();
-    if let Some(review) = sessions
-        .get(id)
-        .and_then(|session| session.external_edits.as_ref())
-        && review.read_with(cx, |review, _| review.active.is_some())
-    {
+    let reviews = sessions
+        .borrow()
+        .values()
+        .filter_map(|session| session.external_edits.as_ref())
+        .filter(|review| review.read_with(cx, |review, _| review.active.is_some()))
+        .cloned()
+        .collect::<Vec<_>>();
+    for review in reviews {
         review.update(cx, |review, _| {
             if let Some(active) = &mut review.active {
-                for call in active.calls.values_mut() {
-                    call.missing.clear();
-                }
+                active.calls.clear();
             }
         });
     }
@@ -145,68 +141,78 @@ pub(super) fn invalidate_absence(
 
 pub(super) fn update_v1(
     context: &ClientContext,
-    update: &mut acp::SessionUpdate,
-    thread: &AcpThread,
-    cx: &mut Context<AcpThread>,
+    session_id: &acp_v2::SessionId,
+    update: &acp::SessionUpdate,
+    cx: &mut AsyncApp,
 ) {
-    let (id, content) = match update {
-        acp::SessionUpdate::ToolCall(call) => (&call.tool_call_id, Some(&mut call.content)),
-        acp::SessionUpdate::ToolCallUpdate(update) => {
-            (&update.tool_call_id, update.fields.content.as_mut())
-        }
+    let id = match update {
+        acp::SessionUpdate::ToolCall(call) => &call.tool_call_id,
+        acp::SessionUpdate::ToolCallUpdate(update) => &update.tool_call_id,
         _ => return,
     };
-    let sessions = context.sessions.borrow();
-    let Some(session) = sessions.get(thread.session_id()) else {
-        return;
-    };
-    let Some(review) = &session.external_edits else {
-        return;
-    };
-    if review.read(cx).active.is_none() {
-        return;
+    if let Some(review) = capture(&context.sessions, session_id, &id.0, cx) {
+        review(cx);
     }
-    review.update(cx, |this, cx| {
-        if let Some(active) = &mut this.active {
-            let id = acp_v2::ToolCallId::new(id.0.clone());
-            active.process(
-                thread,
-                &id,
-                content.map(std::mem::take),
-                session.is_replaying(thread.session_id()),
-                cx,
-            );
-        }
-    });
 }
 
-pub(super) fn apply_v2(
-    notification: InboundSessionNotification,
+pub(super) fn capture_v2<'a>(
+    notification: &InboundSessionNotification,
+    sessions: &'a RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
+    cx: &AsyncApp,
+) -> Option<impl FnOnce(&mut AsyncApp) + 'a> {
+    let id = match &notification.update {
+        InboundSessionUpdate::ToolCallUpdate(update) => &update.tool_call_id,
+        InboundSessionUpdate::ToolCallContentChunk(chunk) => &chunk.tool_call_id,
+        _ => return None,
+    };
+    capture(sessions, &notification.session_id, &id.0, cx)
+}
+
+fn capture<'a>(
+    sessions: &'a RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
+    session_id: &acp_v2::SessionId,
+    id: &Arc<str>,
+    cx: &AsyncApp,
+) -> Option<impl FnOnce(&mut AsyncApp) + 'a> {
+    let entries = sessions.borrow();
+    let session = entries.get(session_id)?;
+    let review = session.external_edits.as_ref()?;
+    if review.read_with(cx, |this, _| this.active.is_none()) {
+        return None;
+    }
+    let review = review.clone();
+    let thread = session.thread.upgrade()?;
+    let replaying = session.is_replaying(session_id);
+    let id = acp_v2::ToolCallId::new(id.clone());
+    Some(move |cx: &mut AsyncApp| {
+        thread.update(cx, |thread, cx| {
+            review.update(cx, |this, cx| {
+                if let Some(active) = &mut this.active {
+                    active.process(thread, &id, replaying, sessions, cx);
+                }
+            });
+        });
+    })
+}
+
+fn permission_pending(
+    thread: &AcpThread,
     sessions: &RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
-    replaying: bool,
-    thread: &mut AcpThread,
-    cx: &mut Context<AcpThread>,
-) -> Result<()> {
-    let InboundSessionUpdate::ToolCallUpdate(update) = &notification.update else {
-        return notification.apply(thread, cx);
-    };
-    let review = sessions
-        .borrow()
-        .get(&notification.session_id)
-        .and_then(|session| session.external_edits.as_ref())
-        .filter(|review| review.read(cx).active.is_some())
-        .cloned();
-    let Some(review) = review else {
-        return notification.apply(thread, cx);
-    };
-    let id = update.tool_call_id.clone();
-    notification.apply(thread, cx)?;
-    review.update(cx, |this, cx| {
-        if let Some(active) = &mut this.active {
-            active.process(thread, &id, None, replaying, cx);
-        }
-    });
-    Ok(())
+    cx: &App,
+) -> bool {
+    thread.pending_permission_requests().next().is_some()
+        || sessions
+            .borrow()
+            .iter()
+            .filter(|(id, _)| *id != thread.session_id())
+            .filter_map(|(_, session)| session.thread.upgrade())
+            .any(|thread| {
+                thread
+                    .read(cx)
+                    .pending_permission_requests()
+                    .next()
+                    .is_some()
+            })
 }
 
 impl Review {
@@ -214,8 +220,8 @@ impl Review {
         &mut self,
         thread: &AcpThread,
         id: &acp_v2::ToolCallId,
-        content: Option<Vec<acp::ToolCallContent>>,
         replaying: bool,
+        sessions: &RefCell<HashMap<acp_v2::SessionId, AcpSession>>,
         cx: &mut Context<ExternalEdits>,
     ) {
         let Some((index, call)) = thread.tool_call(id) else {
@@ -229,31 +235,16 @@ impl Review {
             return;
         }
         let mut announcement = self.calls.remove(&index).unwrap_or_default();
-        if let Some(content) = content {
-            announcement.diffs = content
-                .into_iter()
-                .filter_map(|item| match item {
-                    acp::ToolCallContent::Diff(diff) => Some(diff),
-                    _ => None,
-                })
-                .collect();
-            announcement.bytes = announcement.diffs.iter().map(diff_bytes).sum();
-        }
         match call.status() {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress
             | ToolCallStatus::WaitingForConfirmation
             | ToolCallStatus::Paused => {
-                if self.calls.len() < MAX_PATHS
-                    && *call.kind() == acp_v2::ToolKind::Edit
-                    && announcement.bytes
-                        + self.calls.values().map(|call| call.bytes).sum::<usize>()
-                        <= MAX_BYTES
-                {
-                    if thread.pending_permission_requests().next().is_none() {
-                        announcement.check_paths(call, thread, &self.opens, cx);
+                if self.calls.len() < MAX_PATHS && !permission_pending(thread, sessions, cx) {
+                    announcement.check_paths(call, thread, &self.opens, cx);
+                    if !announcement.missing.is_empty() {
+                        self.calls.insert(index, announcement);
                     }
-                    self.calls.insert(index, announcement);
                 }
                 return;
             }
@@ -262,17 +253,17 @@ impl Review {
         }
         let mut reports = HashMap::<PathBuf, (Vec<Report>, usize)>::default();
         let mut uncertain = HashSet::default();
-        for diff in std::mem::take(&mut announcement.diffs) {
-            if diff.old_text.is_none() && !announcement.was_missing(&diff.path) {
-                uncertain.insert(diff.path);
-                continue;
-            }
-            let (pending, bytes) = reports.entry(diff.path.clone()).or_default();
-            *bytes += diff_bytes(&diff);
-            pending.push(Report::Legacy(Arc::new(diff)));
-        }
         for item in call.content() {
-            if let ToolCallContent::DiffPatch { source, render } = item
+            if let ToolCallContent::LegacyDiff { source, .. } = item {
+                let path = normalize_path(&source.path);
+                if source.old_text.is_none() && !announcement.was_missing(&path) {
+                    uncertain.insert(path);
+                    continue;
+                }
+                let (pending, bytes) = reports.entry(path).or_default();
+                *bytes += diff_bytes(source);
+                pending.push(Report::Legacy(source.clone()));
+            } else if let ToolCallContent::DiffPatch { source, render } = item
                 && let Some(patch) = &source.patch
             {
                 for file in &render.files {
@@ -282,11 +273,12 @@ impl Review {
                     if let Some(change) = source.changes.get(file.change_index)
                         && let Some((path, created)) = patch_path(change)
                     {
-                        if created && !announcement.was_missing(path) {
-                            uncertain.insert(path.to_owned());
+                        let path = normalize_path(path);
+                        if created && !announcement.was_missing(&path) {
+                            uncertain.insert(path);
                             continue;
                         }
-                        let (pending, bytes) = reports.entry(path.to_owned()).or_default();
+                        let (pending, bytes) = reports.entry(path).or_default();
                         *bytes += patch.text.len();
                         let mut hunks = file
                             .hunks
@@ -356,8 +348,8 @@ impl Review {
                 let result = select_biased! {
                     _ = deadline.fuse() => Err(anyhow::anyhow!("timed out waiting for reload")),
                     result = async {
-                        let buffer = open_buffer(&project, project_path, &path, &opens, cx).await?;
-                        reconcile(&this, &log, &buffer, &path, updates, &opens, cx).await
+                        let (buffer, root) = open_buffer(&project, project_path, &path, &opens, cx).await?;
+                        reconcile(&this, &log, &buffer, &path, root, updates, &opens, cx).await
                     }.fuse() => result,
                 };
                 if let Err(error) = result {
@@ -403,11 +395,16 @@ impl Announcement {
             ToolCallContent::DiffPatch { source, .. } => Some(&source.changes),
             _ => None,
         });
+        let legacy = call.content().iter().filter_map(|item| match item {
+            ToolCallContent::LegacyDiff { source, .. } => Some(source.path.as_path()),
+            _ => None,
+        });
         for path in call
             .locations
             .iter()
+            .filter(|_| *call.kind() == acp_v2::ToolKind::Edit)
             .map(|location| location.path.as_path())
-            .chain(self.diffs.iter().map(|diff| diff.path.as_path()))
+            .chain(legacy)
             .chain(
                 patches
                     .flatten()
@@ -415,11 +412,15 @@ impl Announcement {
                     .map(|(path, _)| path),
             )
         {
-            if self.missing.len() >= MAX_PATHS || self.missing.contains_key(path) {
+            if self.missing.len() >= MAX_PATHS {
+                break;
+            }
+            let path = normalize_path(path);
+            if self.missing.contains_key(&path) {
                 continue;
             }
             let project = thread.project().read(cx);
-            let Some(project_path) = project.project_path_for_absolute_path(path, cx) else {
+            let Some(project_path) = project.project_path_for_absolute_path(&path, cx) else {
                 continue;
             };
             let fs = project.fs().clone();
@@ -432,12 +433,11 @@ impl Announcement {
                 thread
                     .action_log()
                     .update(cx, |log, cx| log.agent_will_write_file(buffer, cx));
-                self.missing.insert(path.to_owned(), Task::ready(false));
+                self.missing.insert(path, Task::ready(false));
             } else {
                 self.missing.insert(
-                    path.to_owned(),
+                    path.clone(),
                     cx.background_spawn({
-                        let path = path.to_owned();
                         let opens = opens.clone();
                         async move {
                             let _permit = opens.acquire().await;
@@ -450,13 +450,31 @@ impl Announcement {
     }
 }
 
+async fn check_file(fs: &dyn fs::Fs, path: &Path, root: &Path) -> Result<()> {
+    let metadata = fs.metadata(path).await?.context("missing file")?;
+    ensure!(
+        !metadata.is_dir
+            && !metadata.is_fifo
+            && !metadata.is_symlink
+            && metadata.len <= MAX_BYTES as u64,
+        "not a regular file within the review size limit"
+    );
+    ensure!(
+        fs.canonicalize(path)
+            .await?
+            .starts_with(fs.canonicalize(root).await?),
+        "file outside worktree"
+    );
+    Ok(())
+}
+
 async fn open_buffer(
     project: &Entity<Project>,
     project_path: ProjectPath,
     path: &Path,
     opens: &Semaphore,
     cx: &mut AsyncApp,
-) -> Result<Entity<Buffer>> {
+) -> Result<(Entity<Buffer>, Arc<Path>)> {
     let _permit = opens.acquire().await;
     let (root, fs) = project.read_with(cx, |project, cx| {
         let worktree = project
@@ -467,28 +485,14 @@ async fn open_buffer(
     })?;
     cx.background_spawn({
         let path = path.to_owned();
-        async move {
-            let metadata = fs.metadata(&path).await?.context("missing file")?;
-            ensure!(
-                !metadata.is_dir
-                    && !metadata.is_fifo
-                    && !metadata.is_symlink
-                    && metadata.len <= MAX_BYTES as u64,
-                "not a regular file within the review size limit"
-            );
-            ensure!(
-                fs.canonicalize(&path)
-                    .await?
-                    .starts_with(fs.canonicalize(&root).await?),
-                "file outside worktree"
-            );
-            anyhow::Ok(())
-        }
+        let root = root.clone();
+        async move { check_file(fs.as_ref(), &path, &root).await }
     })
     .await?;
-    project
+    let buffer = project
         .update(cx, |project, cx| project.open_buffer(project_path, cx))
-        .await
+        .await?;
+    Ok((buffer, root))
 }
 
 async fn reconcile(
@@ -496,6 +500,7 @@ async fn reconcile(
     log: &Entity<ActionLog>,
     buffer: &Entity<Buffer>,
     path: &Path,
+    root: Arc<Path>,
     mut updates: watch::Receiver<()>,
     opens: &Semaphore,
     cx: &mut AsyncApp,
@@ -507,7 +512,7 @@ async fn reconcile(
             sender.send(()).log_err();
         }
     });
-    loop {
+    'reconcile: loop {
         drop(updates.borrow());
         drop(reloads.borrow());
         let reports = this
@@ -524,7 +529,13 @@ async fn reconcile(
             match report {
                 Report::Legacy(diff) => edits.push(Edit::Legacy(diff)),
                 Report::Patch { hunks, created } => {
-                    patch_edits(&hunks, created, &mut edits, cx).await?
+                    select_biased! {
+                        result = updates.changed().fuse() => {
+                            result?;
+                            continue 'reconcile;
+                        },
+                        result = patch_edits(&hunks, created, &mut edits, cx).fuse() => result?,
+                    }
                 }
             }
         }
@@ -543,8 +554,14 @@ async fn reconcile(
             .background_spawn({
                 let path = path.to_owned();
                 let fs = fs.clone();
+                let root = root.clone();
                 async move {
+                    check_file(fs.as_ref(), &path, &root).await?;
                     let bytes = fs.load_bytes(&path).await?;
+                    ensure!(
+                        bytes.len() <= MAX_BYTES,
+                        "file grew beyond the review size limit"
+                    );
                     let (text, _, errors) = encoding.decode(&bytes);
                     ensure!(!errors, "invalid text encoding");
                     let mut text = text.into_owned();
@@ -613,8 +630,8 @@ async fn patch_edits(
     edits: &mut Vec<Edit>,
     cx: &mut AsyncApp,
 ) -> Result<()> {
-    for (row, buffer) in hunks {
-        let buffer = buffer.upgrade().context("patch replaced")?;
+    for (row, hunk) in hunks {
+        let buffer = hunk.upgrade().context("patch replaced")?;
         let current = buffer
             .read_with(cx, |buffer, _| buffer.all_buffers_iter().next())
             .context("missing patch buffer")?;
@@ -629,9 +646,11 @@ async fn patch_edits(
                     sender.send(()).log_err();
                 }
             });
+            // Replacing the patch drops the render and closes the event channel.
+            drop(buffer);
             loop {
                 receiver.changed().await?;
-                if let Some(diff) = buffer.read_with(cx, |buffer, _| buffer.diff_for(buffer_id)) {
+                if let Some(diff) = hunk.read_with(cx, |buffer, _| buffer.diff_for(buffer_id))? {
                     break diff;
                 }
             }

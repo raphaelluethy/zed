@@ -145,7 +145,7 @@ async fn opt_in_excludes_disabled_and_replayed_calls(cx: &mut TestAppContext) {
     session.send(
         acp::SessionUpdate::ToolCall(
             acp::ToolCall::new("live", "Write")
-                .kind(acp::ToolKind::Edit)
+                .kind(acp::ToolKind::Execute)
                 .status(acp::ToolCallStatus::InProgress)
                 .content(vec![
                     acp::Diff::new("/a/file", "before")
@@ -218,7 +218,10 @@ async fn one_reload_for_two_writes(cx: &mut TestAppContext) {
         .await;
     session.send(edit("first", "/a/file", Some("before"), "middle"), cx);
     session.fs.insert_file("/a/file", b"after\n".to_vec()).await;
-    session.send(edit("second", "/a/file", Some("middle"), "after"), cx);
+    session.send(
+        edit("second", "/a/dir/../file", Some("middle"), "after"),
+        cx,
+    );
     session.assert_changes(0, cx);
     session.fs.unpause_events_and_flush();
     cx.run_until_parked();
@@ -233,6 +236,55 @@ async fn one_reload_for_two_writes(cx: &mut TestAppContext) {
             .expect("restored"),
         "before\n"
     );
+}
+
+#[gpui::test]
+async fn omitted_old_text_cannot_delete_an_unopened_existing_file(cx: &mut TestAppContext) {
+    let session = Session::new(true, vec![], cx).await;
+    session.send(
+        acp::SessionUpdate::ToolCall(
+            acp::ToolCall::new("overwrite", "Write")
+                .kind(acp::ToolKind::Edit)
+                .status(acp::ToolCallStatus::InProgress)
+                .content(vec![acp::Diff::new("/a/file", "written").into()]),
+        ),
+        cx,
+    );
+    assert!(
+        session
+            .project
+            .read_with(cx, |project, cx| project.opened_buffers(cx).is_empty())
+    );
+    session.fs.insert_file("/a/file", b"written".to_vec()).await;
+    session.send(edit("overwrite", "/a/file", None, "written"), cx);
+    session.reject(cx).await;
+    assert_eq!(
+        session
+            .fs
+            .load(Path::new("/a/file"))
+            .await
+            .expect("preserved"),
+        "written"
+    );
+}
+
+#[gpui::test]
+async fn retry_skips_a_file_replaced_by_a_symlink(cx: &mut TestAppContext) {
+    let session = Session::new(true, vec![], cx).await;
+    let _buffer = session.open(cx).await;
+    session
+        .fs
+        .insert_file("/a/target", b"before\n".to_vec())
+        .await;
+    session.fs.pause_events();
+    session.send(edit("one", "/a/file", Some("original"), "middle"), cx);
+    session
+        .fs
+        .insert_symlink("/a/file", "/a/target".into())
+        .await;
+    session.send(edit("two", "/a/file", Some("middle"), "before"), cx);
+    session.assert_changes(0, cx);
+    session.fs.unpause_events_and_flush();
 }
 
 #[gpui::test]

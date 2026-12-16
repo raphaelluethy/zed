@@ -3,18 +3,46 @@ use fs::Fs;
 use gpui::UpdateGlobal;
 use settings::SettingsStore;
 
-fn patch(id: &str, operation: &str, text: &str) -> acp::SessionUpdate {
+fn diff(id: &str, operation: &str, text: &str) -> acp::ToolCallContent {
     let diff = serde_json::from_value(json!({
         "changes": [{"operation": operation, "path": session_path(&format!("a/{id}"))}],
         "patch": {"format": "git_patch", "text": text}
     }))
     .expect("git patch");
+    acp::ToolCallContent::Diff(diff)
+}
+
+fn patch(id: &str, operation: &str, text: &str) -> acp::SessionUpdate {
     acp::SessionUpdate::ToolCallUpdate(
         acp::ToolCallUpdate::new(id.to_owned())
             .kind(acp::ToolKind::Edit)
             .status(acp::ToolCallStatus::Completed)
-            .content(vec![acp::ToolCallContent::Diff(diff)]),
+            .content(vec![diff(id, operation, text)]),
     )
+}
+
+fn announce(id: &str) -> acp::SessionUpdate {
+    acp::SessionUpdate::ToolCallUpdate(
+        acp::ToolCallUpdate::new(id.to_owned())
+            .kind(acp::ToolKind::Edit)
+            .status(acp::ToolCallStatus::InProgress)
+            .locations(vec![acp::ToolCallLocation::new(session_path(&format!(
+                "a/{id}"
+            )))]),
+    )
+}
+
+fn complete(id: &str) -> acp::SessionUpdate {
+    acp::SessionUpdate::ToolCallUpdate(
+        acp::ToolCallUpdate::new(id.to_owned()).status(acp::ToolCallStatus::Completed),
+    )
+}
+
+fn chunk(id: &str) -> acp::SessionUpdate {
+    acp::SessionUpdate::ToolCallContentChunk(acp::ToolCallContentChunk::new(
+        id.to_owned(),
+        diff(id, "modify", "@@ -1 +1 @@\n-before\n+after\n"),
+    ))
 }
 
 async fn setup(cx: &mut TestAppContext) -> SessionHarness {
@@ -39,15 +67,7 @@ async fn review_git_patches(cx: &mut TestAppContext) {
     let fs = harness
         .project
         .read_with(cx, |project, _| project.fs().as_fake());
-    harness.send_update(
-        &session.0,
-        acp::SessionUpdate::ToolCallUpdate(
-            acp::ToolCallUpdate::new("created")
-                .kind(acp::ToolKind::Edit)
-                .status(acp::ToolCallStatus::InProgress)
-                .locations(vec![acp::ToolCallLocation::new(session_path("a/created"))]),
-        ),
-    );
+    harness.send_update(&session.0, announce("created"));
     harness.drain_updates(cx).await;
     cx.run_until_parked();
     fs.insert_file(session_path("a/unknown"), b"existing\n".to_vec())
@@ -124,6 +144,152 @@ async fn review_git_patches(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn disabled_review_does_not_open_reported_files(cx: &mut TestAppContext) {
+    let harness = SessionHarness::new(session_capabilities(), vec![], vec![], cx).await;
+    let thread = harness.thread(cx).await;
+    let fs = harness
+        .project
+        .read_with(cx, |project, _| project.fs().as_fake());
+    fs.insert_file(session_path("a/file"), b"after\n".to_vec())
+        .await;
+    cx.run_until_parked();
+    let checks = fs.metadata_call_count();
+    harness.send_update(
+        "session",
+        patch("file", "modify", "@@ -1 +1 @@\n-before\n+after\n"),
+    );
+    harness.drain_updates(cx).await;
+    cx.run_until_parked();
+    assert_eq!(fs.metadata_call_count(), checks);
+    thread.read_with(cx, |thread, cx| {
+        assert!(thread.tool_call(&"file".into()).is_some());
+        assert!(thread.project().read(cx).opened_buffers(cx).is_empty());
+    });
+}
+
+#[gpui::test]
+async fn add_cannot_delete_an_unopened_existing_file(cx: &mut TestAppContext) {
+    let harness = setup(cx).await;
+    let thread = harness.thread(cx).await;
+    let fs = harness
+        .project
+        .read_with(cx, |project, _| project.fs().as_fake());
+    let path = session_path("a/file");
+    fs.insert_file(&path, b"existing".to_vec()).await;
+    harness.send_update(
+        "session",
+        acp::SessionUpdate::ToolCallUpdate(
+            acp::ToolCallUpdate::new("file")
+                .kind(acp::ToolKind::Edit)
+                .status(acp::ToolCallStatus::InProgress)
+                .content(vec![diff("file", "add", "@@ -0,0 +1 @@\n+written\n")]),
+        ),
+    );
+    harness.drain_updates(cx).await;
+    cx.run_until_parked();
+    assert!(
+        harness
+            .project
+            .read_with(cx, |project, cx| project.opened_buffers(cx).is_empty())
+    );
+    fs.insert_file(&path, b"written\n".to_vec()).await;
+    harness.send_update("session", patch("file", "add", "@@ -0,0 +1 @@\n+written\n"));
+    harness.drain_updates(cx).await;
+    cx.run_until_parked();
+    let log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+    log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+        .await;
+    assert_eq!(fs.load(&path).await.expect("preserved"), "written\n");
+}
+
+#[gpui::test]
+async fn permission_invalidates_absence_across_the_connection(cx: &mut TestAppContext) {
+    let harness = setup(cx).await;
+    let parent = harness.thread(cx).await;
+    harness.send_update(
+        "session",
+        acp::SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new("child")),
+    );
+    harness.drain_updates(cx).await;
+    let child = parent
+        .read_with(cx, |thread, _| thread.subagent(&"child".into()).cloned())
+        .expect("subagent");
+    let fs = harness
+        .project
+        .read_with(cx, |project, _| project.fs().as_fake());
+    for (file, writer, requester) in [
+        ("same", &parent, &parent),
+        ("parent", &parent, &child),
+        ("child", &child, &parent),
+    ] {
+        let writer_id = writer.read_with(cx, |thread, _| thread.session_id().clone());
+        let requester_id = requester.read_with(cx, |thread, _| thread.session_id().clone());
+        let path = session_path(&format!("a/{file}"));
+        harness.send_update(&writer_id.0, announce(file));
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        let permission = harness
+            .agent
+            .send_request(acp::RequestPermissionRequest::new(
+                requester_id,
+                "Run",
+                vec![acp::PermissionOption::new(
+                    "allow",
+                    "Allow",
+                    acp::PermissionOptionKind::AllowOnce,
+                )],
+            ));
+        harness.drain_updates(cx).await;
+        fs.insert_file(&path, b"user".to_vec()).await;
+        requester.update(cx, |thread, cx| {
+            let request = thread
+                .pending_permission_requests()
+                .next()
+                .expect("prompt")
+                .id;
+            thread.select_permission_option(request, "allow".into(), cx);
+        });
+        bounded(permission.block_task(), cx)
+            .await
+            .expect("permission");
+        fs.insert_file(&path, b"written\n".to_vec()).await;
+        harness.send_update(
+            &writer_id.0,
+            patch(file, "add", "@@ -0,0 +1 @@\n+written\n"),
+        );
+        harness.drain_updates(cx).await;
+        cx.run_until_parked();
+        let log = writer.read_with(cx, |thread, _| thread.action_log().clone());
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        assert_eq!(
+            fs.load(&path).await.expect("preserved"),
+            "written\n",
+            "{file}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn live_chunk_after_completion_is_reviewed(cx: &mut TestAppContext) {
+    let harness = setup(cx).await;
+    let thread = harness.thread(cx).await;
+    let fs = harness
+        .project
+        .read_with(cx, |project, _| project.fs().as_fake());
+    let path = session_path("a/file");
+    fs.insert_file(&path, b"after\n".to_vec()).await;
+    harness.send_update("session", complete("file"));
+    harness.send_update("session", chunk("file"));
+    harness.drain_updates(cx).await;
+    cx.run_until_parked();
+    let log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+    log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+        .await;
+    assert_eq!(fs.load(&path).await.expect("restored"), "before\n");
+}
+
+#[gpui::test]
 async fn replay_does_not_open_a_buffer(cx: &mut TestAppContext) {
     let harness = setup(cx).await;
     let fs = harness
@@ -139,13 +305,19 @@ async fn replay_does_not_open_a_buffer(cx: &mut TestAppContext) {
         "saved",
         patch("file", "modify", "@@ -1 +1 @@\n-before\n+after\n"),
     );
+    fs.insert_file(session_path("a/history"), b"after\n".to_vec())
+        .await;
+    harness.send_update("saved", chunk("history"));
     responder
         .respond(acp::ResumeSessionResponse::new())
         .expect("resumed");
     let thread = bounded(loading, cx).await.expect("thread");
+    harness.send_update("saved", complete("history"));
+    harness.drain_updates(cx).await;
     cx.run_until_parked();
     thread.read_with(cx, |thread, cx| {
         assert!(thread.tool_call(&"file".into()).is_some());
+        assert!(thread.tool_call(&"history".into()).is_some());
         assert!(thread.project().read(cx).opened_buffers(cx).is_empty());
     });
 }

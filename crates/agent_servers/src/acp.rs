@@ -1048,9 +1048,12 @@ fn apply_v2_session_notification(
         *config_options.config_options.borrow_mut() = update.config_options.clone();
         config_options.tx.borrow_mut().send(()).log_err();
     }
-    thread.update(cx, |thread, cx| {
-        external_edits::apply_v2(notification, sessions, replaying, thread, cx)
-    })?
+    let review = external_edits::capture_v2(&notification, sessions, cx);
+    thread.update(cx, |thread, cx| notification.apply(thread, cx))??;
+    if let Some(review) = review {
+        review(cx);
+    }
+    Ok(())
 }
 
 fn handle_v2_session_notification(
@@ -1111,7 +1114,7 @@ fn handle_v2_request_permission(
     cx: &mut AsyncApp,
     context: &ClientContext,
 ) {
-    external_edits::invalidate_absence(context, &request.session_id, cx);
+    external_edits::invalidate_absence(&context.sessions, cx);
     let cancelled = || {
         acp_v2::RequestPermissionResponse::new(acp_v2::RequestPermissionOutcome::Cancelled(
             Default::default(),
