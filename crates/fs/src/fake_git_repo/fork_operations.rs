@@ -11,7 +11,11 @@ impl ForkGitOperations for FakeGitRepository {
         self.restore_commit(commit, false).boxed()
     }
 
-    fn checkout_detached(&self, commit: String) -> BoxFuture<'_, Result<()>> {
+    fn checkout_detached(
+        &self,
+        commit: String,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
         async move {
             let status = self.status(&[RepoPath::new("")?]).await?;
             anyhow::ensure!(
@@ -26,8 +30,8 @@ impl ForkGitOperations for FakeGitRepository {
     fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>> {
         self.executor
             .spawn(self.with_state_async(false, move |state| {
-                let base = state.commit_contents(&base)?;
-                let head = state.commit_contents(&head)?;
+                let base = state.commit_contents(state.resolve_revision(&base))?;
+                let head = state.commit_contents(state.resolve_revision(&head))?;
                 let paths = base.keys().chain(head.keys()).collect::<BTreeSet<_>>();
                 let mut files = Vec::new();
                 for path in paths {
@@ -55,8 +59,14 @@ impl ForkGitOperations for FakeGitRepository {
 }
 
 impl FakeGitRepositoryState {
-    fn commit_contents(&self, revision: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
-        let sha = self.refs.get(revision).map_or(revision, String::as_str);
+    fn resolve_revision<'a>(&'a self, revision: &'a str) -> &'a str {
+        self.refs
+            .get(revision)
+            .or_else(|| self.refs.get(&format!("refs/heads/{revision}")))
+            .map_or(revision, String::as_str)
+    }
+
+    fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
         if self.refs.get("HEAD").map(String::as_str) == Some(sha) {
             return Ok(&self.head_contents);
         }
@@ -64,7 +74,7 @@ impl FakeGitRepositoryState {
             .iter()
             .find(|entry| entry.sha == sha)
             .map(|entry| &entry.head_contents)
-            .with_context(|| format!("Unknown commit: {revision}"))
+            .with_context(|| format!("Unknown commit: {sha}"))
     }
 }
 
@@ -72,9 +82,22 @@ impl FakeGitRepository {
     async fn restore_commit(&self, commit: String, detach: bool) -> Result<()> {
         let worktree = self.dot_git_path.parent().context("missing worktree")?;
         let reset = self.with_state_async(true, move |state| {
-            let sha = state.refs.get(&commit).cloned().unwrap_or(commit);
+            let sha = state.resolve_revision(&commit).to_owned();
             if state.refs.get("HEAD") != Some(&sha) {
-                state.head_contents = state.commit_contents(&sha)?.clone();
+                let target = state.commit_contents(&sha)?.clone();
+                let head_contents = std::mem::replace(&mut state.head_contents, target);
+                if let Some(previous) = state.refs.get("HEAD")
+                    && !state
+                        .commit_history
+                        .iter()
+                        .any(|entry| entry.sha == *previous)
+                {
+                    state.commit_history.push(FakeCommitSnapshot {
+                        sha: previous.clone(),
+                        head_contents,
+                        index_contents: state.index_contents.clone(),
+                    });
+                }
             }
             if detach {
                 state.current_branch_name = None;
@@ -107,8 +130,13 @@ impl FakeGitRepository {
                 .await?;
         }
         for (path, content) in restored {
-            self.fs
-                .write_file_internal(worktree.join(path.as_std_path()), content, false)?;
+            let path = worktree.join(path.as_std_path());
+            if let Some(parent) = path.parent()
+                && parent != worktree
+            {
+                self.fs.create_dir(parent).await?;
+            }
+            self.fs.write_file_internal(path, content, false)?;
         }
         Ok(())
     }

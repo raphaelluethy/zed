@@ -1,20 +1,37 @@
 use super::*;
 
+const REMOTE_UNSUPPORTED: &str = "Not supported in remote projects";
+
 impl RepositoryState {
     fn into_local(self) -> Result<LocalRepositoryState> {
         match self {
             Self::Local(state) => Ok(state),
-            Self::Remote(_) => bail!("Not supported in remote projects"),
+            Self::Remote(_) => bail!(REMOTE_UNSUPPORTED),
         }
     }
 }
 
 impl Repository {
+    fn reject_remote_mutation(&self) -> Option<oneshot::Receiver<Result<()>>> {
+        let Some(Ok(RepositoryState::Remote(_))) = self.repository_state.clone().now_or_never()
+        else {
+            return None;
+        };
+        let (sender, receiver) = oneshot::channel();
+        if let Err(result) = sender.send(Err(anyhow!(REMOTE_UNSUPPORTED))) {
+            result.log_err();
+        }
+        Some(receiver)
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
+        if let Some(rejection) = self.reject_remote_mutation() {
+            return rejection;
+        }
         let receiver = self.send_job(
             "hard_reset",
             Some(format!("git reset --hard {commit}").into()),
@@ -32,14 +49,20 @@ impl Repository {
         commit: String,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
-        let receiver =
-            self.send_job(
-                "checkout_detached",
-                Some(format!("git checkout --detach {commit}").into()),
-                move |state, _| async move {
-                    state.into_local()?.backend.checkout_detached(commit).await
-                },
-            );
+        if let Some(rejection) = self.reject_remote_mutation() {
+            return rejection;
+        }
+        let receiver = self.send_job(
+            "checkout_detached",
+            Some(format!("git checkout --detach {commit}").into()),
+            move |state, _| async move {
+                let local = state.into_local()?;
+                local
+                    .backend
+                    .checkout_detached(commit, local.environment)
+                    .await
+            },
+        );
         self.schedule_local_scan(cx);
         receiver
     }

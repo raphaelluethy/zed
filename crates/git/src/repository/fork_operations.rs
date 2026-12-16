@@ -38,7 +38,11 @@ pub trait ForkGitOperations {
     ) -> BoxFuture<'_, Result<()>>;
 
     /// Checks out `commit` without moving or attaching to a branch.
-    fn checkout_detached(&self, commit: String) -> BoxFuture<'_, Result<()>>;
+    fn checkout_detached(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
 
     /// Compares the two trees directly, without resolving a merge base.
     fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>>;
@@ -69,12 +73,25 @@ impl ForkGitOperations for RealGitRepository {
             .boxed()
     }
 
-    fn checkout_detached(&self, commit: String) -> BoxFuture<'_, Result<()>> {
+    fn checkout_detached(
+        &self,
+        commit: String,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
                 ensure_revision_is_not_an_option(&commit)?;
-                git?.run(&["checkout", "--detach", &commit, "--"]).await?;
+                let output = git?
+                    .build_command(&["checkout", "--detach", &commit, "--"])
+                    .envs(environment.iter())
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "Failed to check out commit:\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
                 Ok(())
             })
             .boxed()

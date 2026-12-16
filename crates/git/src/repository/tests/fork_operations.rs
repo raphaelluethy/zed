@@ -54,7 +54,7 @@ async fn checkout_detached_leaves_both_branches_in_place(cx: &mut TestAppContext
     let second = git_command_output(path, ["rev-parse", "HEAD"]);
 
     repository
-        .checkout_detached("target".into())
+        .checkout_detached("target".into(), Arc::default())
         .await
         .expect("detach at target");
 
@@ -65,6 +65,35 @@ async fn checkout_detached_leaves_both_branches_in_place(cx: &mut TestAppContext
     assert_eq!(
         fs::read_to_string(path.join("tracked")).expect("read tracked file"),
         "initial\n"
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn detached_checkout_passes_project_environment_to_hooks(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, repository) = setup_repository(cx);
+    repository.set_trusted(true);
+    let hooks = directory.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).expect("create hooks directory");
+    let hook = hooks.join("post-checkout");
+    fs::write(
+        &hook,
+        "#!/bin/sh\nprintf %s \"$PROJECT_CHECKOUT_VALUE\" > hook-result\n",
+    )
+    .expect("write hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("make hook executable");
+
+    let mut environment = HashMap::default();
+    environment.insert("PROJECT_CHECKOUT_VALUE".into(), "project value".into());
+    repository
+        .checkout_detached("HEAD".into(), Arc::new(environment))
+        .await
+        .expect("detach at HEAD");
+    assert_eq!(
+        fs::read_to_string(directory.path().join("hook-result")).expect("hook output"),
+        "project value"
     );
 }
 
@@ -178,7 +207,7 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
             .await
             .expect_err("reset revision"),
         repository
-            .checkout_detached(option.into())
+            .checkout_detached(option.into(), Arc::default())
             .await
             .expect_err("checkout revision"),
         repository
