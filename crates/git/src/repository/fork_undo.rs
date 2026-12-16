@@ -1,4 +1,5 @@
 use super::*;
+use util::paths::PathExt as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UndoHead {
@@ -68,13 +69,13 @@ impl ForkUndo for RealGitRepository {
                         let after = after.to_string();
                         ensure_revision_is_not_an_option(&after)?;
                         anyhow::ensure!(
-                            !git.cached_diff_has_changes(&[&after]).await?,
+                            !git.cached_diff_has_changes(&["--ignore-submodules=none", &after])
+                                .await?,
                             "Cannot undo: the index has staged changes"
                         );
                     }
                     RestoreMode::Hard => {
-                        // Avoid collecting the entire status. The two-tree merge
-                        // checks for untracked files it would overwrite.
+                        // Avoid collecting the entire status.
                         let mut child = git
                             .build_command(&[
                                 "status",
@@ -161,11 +162,56 @@ impl ForkUndo for RealGitRepository {
                 let before = before.to_string();
                 ensure_revision_is_not_an_option(&after)?;
                 ensure_revision_is_not_an_option(&before)?;
-                git?.envs(Arc::unwrap_or_clone(environment))
-                    .run(&["read-tree", "-m", flag, &after, &before])
-                    .await?;
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                if mode == RestoreMode::Hard {
+                    git.check_undo_additions(&after, &before).await?;
+                }
+                git.run(&["read-tree", "-m", flag, &after, &before]).await?;
                 Ok(())
             })
             .boxed()
+    }
+}
+
+impl GitBinary {
+    async fn check_undo_additions(&self, after: &str, before: &str) -> Result<()> {
+        // read-tree protects ordinary untracked files but silently replaces ignored files.
+        let mut child = self
+            .build_command(&[
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--diff-filter=A",
+                after,
+                before,
+                "--",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdout = BufReader::new(child.stdout.take().context("git diff has no stdout")?);
+        let mut bytes = Vec::new();
+        while stdout.read_until(0, &mut bytes).await? != 0 {
+            let path = <&Path>::try_from_bytes(
+                bytes
+                    .strip_suffix(&[0])
+                    .context("Incomplete git diff path")?,
+            )?;
+            match std::fs::symlink_metadata(self.working_directory.join(path)) {
+                Ok(_) => bail!("Undo would overwrite {}", path.display()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Checking {}", path.display()));
+                }
+            }
+            bytes.clear();
+        }
+        anyhow::ensure!(
+            child.status().await?.success(),
+            "Cannot list paths to restore"
+        );
+        Ok(())
     }
 }

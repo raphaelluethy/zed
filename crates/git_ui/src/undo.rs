@@ -71,7 +71,10 @@ fn undo(
         let result: Result<()> = async { job?.await? }.await;
         let message = match result {
             Ok(()) => "Git operation undone".into(),
-            Err(error) => format!("{error:#}"),
+            Err(error) => {
+                log::error!("Git undo failed: {error:#}");
+                error.to_string()
+            }
         };
         workspace
             .update(cx, |workspace, cx| {

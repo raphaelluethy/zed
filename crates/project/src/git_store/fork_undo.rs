@@ -158,14 +158,23 @@ impl RestoreTip {
         backend
             .compare_and_swap_ref(reference, target, expected)
             .await?;
-        if let Err(error) = backend
-            .sync_after_undo(expected, target, self.mode, local.environment.clone())
-            .await
-        {
+        let restore = async {
+            let head = backend.undo_head().await?;
+            anyhow::ensure!(
+                head.oid == target && head.reference == *reference,
+                "Cannot undo: HEAD changed while restoring the ref"
+            );
+            backend
+                .sync_after_undo(expected, target, self.mode, local.environment.clone())
+                .await
+                .context("Cannot undo: could not restore the index or working tree")
+        }
+        .await;
+        if let Err(error) = restore {
             backend
                 .compare_and_swap_ref(reference, expected, target)
                 .await
-                .with_context(|| format!("{error:#}. Failed to roll back {reference}"))?;
+                .with_context(|| format!("{error}. Failed to roll back {reference}"))?;
             return Err(error);
         }
         Ok(())

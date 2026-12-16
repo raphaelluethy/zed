@@ -206,6 +206,16 @@ async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContex
         std::fs::read_to_string(path.join("added")).expect("collision"),
         "collision"
     );
+    std::fs::write(path.join(".gitignore"), "added\n").expect("ignore collision");
+    assert_eq!(git(path, &["status", "--porcelain", "-uno"]).await, "");
+    undo(&repository, cx).await.expect_err("ignored collision");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["write-tree"]).await, index);
+    assert_eq!(
+        std::fs::read_to_string(path.join("added")).expect("ignored file"),
+        "collision"
+    );
+    std::fs::remove_file(path.join(".gitignore")).expect("remove ignore rule");
     std::fs::remove_file(path.join("added")).expect("clear collision");
     undo(&repository, cx)
         .await
@@ -387,6 +397,7 @@ async fn undo_rolls_back_the_ref_if_a_file_changes_after_precheck(cx: &mut TestA
     let tip = git(path, &["rev-parse", "HEAD"]).await;
     record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
     let base = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["branch", "other"]).await;
     let state = repository
         .read_with(cx, |repository, _| repository.repository_state.clone())
         .await
@@ -411,8 +422,21 @@ async fn undo_rolls_back_the_ref_if_a_file_changes_after_precheck(cx: &mut TestA
         std::fs::read_to_string(path.join("tracked")).expect("concurrent edit"),
         "concurrent"
     );
-    std::fs::remove_file(hook).expect("remove hook");
     git(path, &["restore", "tracked"]).await;
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nif test \"$1\" = committed; then git -c core.hooksPath=/dev/null symbolic-ref HEAD refs/heads/other; fi\n",
+    )
+    .expect("switch HEAD after CAS");
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("concurrent checkout");
+    assert!(error.to_string().contains("HEAD changed"), "{error:#}");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "other");
+    assert_eq!(git(path, &["rev-parse", "main"]).await, base);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+    std::fs::remove_file(hook).expect("remove hook");
+    git(path, &["switch", "main"]).await;
     undo(&repository, cx).await.expect("retry after rollback");
     assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
     assert_eq!(git(path, &["status", "--porcelain"]).await, "");
