@@ -10,7 +10,7 @@ main() {
     arch="$(uname -m)"
     channel="${ZED_CHANNEL:-stable}"
     cli_name="zed"
-    if [ "$channel" = "dev" ]; then
+    if [ "$channel" = "preview" ]; then
         cli_name="zed-fork"
     fi
     ZED_VERSION="${ZED_VERSION:-latest}"
@@ -153,7 +153,7 @@ linux() {
     fi
     sed -i "s|Icon=zed|Icon=$HOME/.local/zed$suffix.app/share/icons/hicolor/512x512/apps/zed.png|g" "${desktop_file_path}"
     sed -i "s|Exec=zed|Exec=$cli_path|g" "${desktop_file_path}"
-    if [ "$channel" = "dev" ]; then
+    if [ "$channel" = "preview" ]; then
         sed -i '/^MimeType=/s|x-scheme-handler/zed;||' "${desktop_file_path}"
     fi
 }

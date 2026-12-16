@@ -199,7 +199,8 @@ impl ReleaseChannel {
 
     /// Returns whether we want to poll for updates for this [`ReleaseChannel`]
     pub fn poll_for_updates(&self) -> bool {
-        !matches!(self, ReleaseChannel::Dev)
+        // The fork ships as Preview; polling would replace it with upstream's Preview release.
+        !matches!(self, ReleaseChannel::Dev | ReleaseChannel::Preview)
     }
 
     /// Returns the display name for this [`ReleaseChannel`].

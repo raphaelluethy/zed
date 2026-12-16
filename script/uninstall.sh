@@ -34,7 +34,7 @@ main() {
     platform="$(uname -s)"
     channel="${ZED_CHANNEL:-stable}"
     cli_name="zed"
-    if [ "$channel" = "dev" ]; then
+    if [ "$channel" = "preview" ]; then
         cli_name="zed-fork"
     fi
 

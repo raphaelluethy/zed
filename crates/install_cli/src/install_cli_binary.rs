@@ -82,7 +82,7 @@ async fn install_script(cli_name: &str, cx: &AsyncApp) -> Result<Option<PathBuf>
 pub fn install_cli_binary(window: &mut Window, cx: &mut Context<Workspace>) {
     const LINUX_PROMPT_DETAIL: &str = "If you installed Zed from our official release add ~/.local/bin to your PATH.\n\nIf you installed Zed from a different source like your package manager, then you may need to create an alias/symlink manually.\n\nDepending on your package manager, the CLI might be named zeditor, zedit, zed-editor or something else.";
 
-    let is_fork = ReleaseChannel::global(cx) == ReleaseChannel::Dev;
+    let is_fork = ReleaseChannel::global(cx) == ReleaseChannel::Preview;
     let cli_name = if is_fork { "zed-fork" } else { "zed" };
     cx.spawn_in(window, async move |workspace, cx| {
         if cfg!(any(target_os = "linux", target_os = "freebsd")) {

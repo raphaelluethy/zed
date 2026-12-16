@@ -34,12 +34,8 @@ struct ServerRelease {
 
 impl ServerRelease {
     fn for_client(channel: ReleaseChannel, version: Version) -> Result<Self> {
-        if channel == ReleaseChannel::Dev
-            && !cfg!(any(
-                debug_assertions,
-                feature = "build-remote-server-binary"
-            ))
-        {
+        // The fork ships as Preview, but upstream has no Preview server for its version.
+        if channel == ReleaseChannel::Preview && !cfg!(feature = "build-remote-server-binary") {
             return Ok(Self {
                 channel: ReleaseChannel::Nightly,
                 cache_version: UPSTREAM_NIGHTLY.to_owned(),

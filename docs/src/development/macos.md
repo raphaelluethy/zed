@@ -61,9 +61,9 @@ And to run the tests:
 cargo test --workspace
 ```
 
-To use the fork alongside Zed Nightly, keep `crates/zed/RELEASE_CHANNEL` set to `dev` and build the app with `script/bundle-mac -i`. Open **Zed Dev** and choose **Install CLI** to add `zed-fork` to your PATH without replacing Nightly's `zed` command.
+The fork builds as Zed Preview, so it installs alongside Zed Nightly with its own red icon. Keep `crates/zed/RELEASE_CHANNEL` set to `preview` and build the app with `script/bundle-mac -i`. Open **Zed Preview** and choose **Install CLI** to add `zed-fork` to your PATH without replacing Nightly's `zed` command. The fork's Preview build never checks for updates, so upstream's Preview release can't replace it, and it leaves `zed://` links to Nightly.
 
-Local Dev builds skip the separate remote server archive. Add `-r` to build that archive too. The optimized Dev app downloads the official Nightly server pinned in [transport.rs](../../../crates/remote/src/transport.rs). When updating the fork, match `UPSTREAM_NIGHTLY` to the upstream commit you merged.
+Local Preview builds skip the separate remote server archive. Add `-r` to build that archive too. The Preview app downloads the official Nightly server pinned in [transport.rs](../../../crates/remote/src/transport.rs). When updating the fork, match `UPSTREAM_NIGHTLY` to the upstream commit you merged.
 
 In remote projects, selection expansion uses the syntax tree. Copy Symbol ID, Go to Supertype and Go to Subtype require a local project.
 
