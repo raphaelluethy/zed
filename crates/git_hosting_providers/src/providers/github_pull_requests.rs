@@ -20,7 +20,10 @@ use http_client::{
     AsyncBody, HttpClient, HttpRequestExt, RedirectPolicy, Request, StatusCode as HttpStatus,
     http::{HeaderMap, HeaderValue, header},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -336,8 +339,7 @@ struct User {
 }
 
 #[derive(Deserialize)]
-struct Branch {
-    r#ref: SharedString,
+struct HeadSha {
     sha: Option<Oid>,
 }
 
@@ -348,17 +350,17 @@ struct Pull {
     title: SharedString,
     user: Option<User>,
     state: String,
-    merged_at: Option<SharedString>,
+    merged_at: Option<IgnoredAny>,
     #[serde(default)]
     draft: bool,
     updated_at: SharedString,
-    head: Option<Branch>,
+    head: Option<HeadSha>,
     pull_request: Option<SearchPull>,
 }
 
 #[derive(Deserialize)]
 struct SearchPull {
-    merged_at: Option<SharedString>,
+    merged_at: Option<IgnoredAny>,
 }
 
 impl Pull {
@@ -445,10 +447,10 @@ impl PullRequestHost for Github {
             )?;
             api.page::<Vec<Pull>>(&endpoint, cursor).await?
         };
-        let items = pulls
-            .into_iter()
-            .map(Pull::summary)
-            .collect::<Result<_>>()?;
+        let mut items = Vec::with_capacity(pulls.len());
+        for pull in pulls {
+            items.push(pull.summary()?);
+        }
         Ok(Page { items, next_page })
     }
 
@@ -460,9 +462,23 @@ impl PullRequestHost for Github {
         client: &dyn HttpClient,
     ) -> Result<PullRequestDetail> {
         #[derive(Deserialize)]
+        struct Branch {
+            r#ref: SharedString,
+            sha: Option<Oid>,
+        }
+
+        #[derive(Deserialize)]
         struct Detail {
-            #[serde(flatten)]
-            pull: Pull,
+            number: u32,
+            html_url: String,
+            title: SharedString,
+            user: Option<User>,
+            state: String,
+            merged_at: Option<IgnoredAny>,
+            #[serde(default)]
+            draft: bool,
+            updated_at: SharedString,
+            head: Option<Branch>,
             base: Branch,
             body: Option<SharedString>,
             created_at: SharedString,
@@ -476,17 +492,27 @@ impl PullRequestHost for Github {
         let api = GithubApi::new(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}"))?;
         let (detail, _, _) = api.get::<Detail>(&endpoint, None).await?;
-        let head = detail
-            .pull
-            .head
-            .as_ref()
-            .context("Missing pull request head")?;
+        let head = detail.head.context("Missing pull request head")?;
+        let head_sha = head.sha.context("Missing pull request head SHA")?;
+        let summary = Pull {
+            number: detail.number,
+            html_url: detail.html_url,
+            title: detail.title,
+            user: detail.user,
+            state: detail.state,
+            merged_at: detail.merged_at,
+            draft: detail.draft,
+            updated_at: detail.updated_at,
+            head: Some(HeadSha { sha: head.sha }),
+            pull_request: None,
+        }
+        .summary()?;
         Ok(PullRequestDetail {
-            source_branch: head.r#ref.clone(),
+            summary,
+            source_branch: head.r#ref,
             target_branch: detail.base.r#ref,
-            head_sha: head.sha.context("Missing pull request head SHA")?,
+            head_sha,
             base_sha: detail.base.sha,
-            summary: detail.pull.summary()?,
             body: detail.body.unwrap_or_default(),
             created_at: detail.created_at,
             mergeable: detail.mergeable,

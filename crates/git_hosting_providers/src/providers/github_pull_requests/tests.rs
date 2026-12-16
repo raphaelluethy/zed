@@ -598,7 +598,11 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
                     url.query_pairs()
                         .any(|(key, value)| key == "state" && value == "open")
                 );
-                json!([pull(1)])
+                json!([pull(1), {
+                    "number": 2, "html_url": "https://github.com/octo/tools/pull/2",
+                    "title": "Update docs", "state": "open", "head": {"sha": BASE},
+                    "updated_at": "2026-10-22T00:00:00Z"
+                }])
             }
             "/search/issues" => {
                 assert!(url.query_pairs().any(|(key, value)| key == "q"
@@ -608,6 +612,10 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
                     "number": 3, "html_url": "https://github.com/octo/tools/pull/3",
                     "title": "Fix the build", "state": "closed", "user": {"login":"Alice"},
                     "updated_at":"2026-11-12T15:23:00Z", "pull_request":{"merged_at":"2026-11-12T15:23:00Z"}
+                }, {
+                    "number": 4, "html_url": "https://github.com/octo/tools/pull/4",
+                    "title": "Superseded", "state": "closed", "pull_request":{"merged_at": null},
+                    "updated_at":"2026-10-22T00:00:00Z"
                 }]})
             }
             path => anyhow::bail!("unexpected request to {path}"),
@@ -633,6 +641,10 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
     assert_eq!(summary.state, PullRequestState::Open);
     assert_eq!(summary.head_sha, Some(HEAD.parse()?));
     assert!(summary.draft);
+    assert_eq!(
+        first.items.last().context("SHA-only head")?.head_sha,
+        Some(BASE.parse()?)
+    );
     let filter = PullRequestFilter {
         author: Some("alice".into()),
         review_requested: Some("BOB".into()),
@@ -652,6 +664,10 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
     assert!(!summary.draft);
     assert_eq!(summary.state, PullRequestState::Merged);
     assert!(summary.head_sha.is_none());
+    assert_eq!(
+        filtered.items.last().context("unmerged pull")?.state,
+        PullRequestState::Closed
+    );
     Ok(())
 }
 
