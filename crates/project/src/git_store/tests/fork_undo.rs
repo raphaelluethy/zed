@@ -2,7 +2,7 @@ mod git_flow;
 
 use super::*;
 use crate::git_store::fork_undo::{RecordedOperation, RecordedOutcome};
-use git::repository::{OperationOutcome, RestoreMode};
+use git::repository::{DiscardPaths, OperationOutcome, RestoreMode};
 
 fn reset(commit: &str, mode: RestoreMode) -> RecordedOperation {
     RecordedOperation::Reset {
@@ -150,6 +150,104 @@ async fn real_repository(
         project.active_repository(cx).expect("repository")
     });
     (directory, project, repository)
+}
+
+#[gpui::test]
+async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    let write = |file: &str, value: &str| std::fs::write(path.join(file), value).expect("write");
+    let read = |file: &str| std::fs::read_to_string(path.join(file)).expect("read");
+    for file in ["deleted", "full", "unrelated"] {
+        write(file, "original");
+    }
+    git(path, &["add", "."]).await;
+    git(path, &["commit", "-m", "files"]).await;
+    git(path, &["rm", "deleted"]).await;
+    for file in ["tracked", "full", "new,file"] {
+        write(file, "staged");
+    }
+    git(path, &["add", "."]).await;
+    for file in ["tracked", "full", "new,file"] {
+        write(file, "unstaged");
+    }
+    write("-untracked", "raw");
+    write("unrelated", "leave alone");
+    let saved = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            all: vec![repo_path("full"), repo_path("deleted")],
+            unstaged: vec![repo_path("tracked")],
+            added: vec![repo_path("new,file")],
+            untracked: vec![repo_path("-untracked")],
+        }),
+        cx,
+    )
+    .await;
+    let id = saved.undo.await.expect("undo id");
+    assert_eq!(read("full"), "original");
+    assert_eq!(read("deleted"), "original");
+    assert_eq!(read("tracked"), "staged");
+    assert_eq!(git(path, &["show", ":tracked"]).await, "staged");
+    assert!(!path.join("new,file").exists());
+    assert!(!path.join("-untracked").exists());
+    assert_eq!(read("unrelated"), "leave alone");
+    assert!(git(path, &["stash", "list"]).await.is_empty());
+    git(path, &["gc", "--prune=now"]).await;
+    git(path, &["stash", "push", "--", "unrelated"]).await;
+    let stash = git(path, &["rev-parse", "refs/stash"]).await;
+    write("unrelated", "later");
+    git(path, &["add", "unrelated"]).await;
+    write("tracked", "later");
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("later worktree edit");
+    assert!(error.to_string().contains("tracked"));
+    assert_eq!(read("full"), "original");
+    assert_eq!(read("tracked"), "later");
+    git(path, &["add", "tracked"]).await;
+    write("tracked", "staged");
+    let error = undo(&repository, cx).await.expect_err("later staged edit");
+    assert!(error.to_string().contains("index"));
+    assert_eq!(git(path, &["show", ":tracked"]).await, "later");
+    git(path, &["add", "tracked"]).await;
+    git(path, &["switch", "-c", "other"]).await;
+    undo(&repository, cx).await.expect_err("branch changed");
+    git(path, &["switch", "main"]).await;
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("retry");
+    for file in ["tracked", "full", "new,file"] {
+        assert_eq!(read(file), "unstaged");
+        assert_eq!(git(path, &["show", &format!(":{file}")]).await, "staged");
+    }
+    assert!(!path.join("deleted").exists());
+    assert_eq!(read("-untracked"), "raw");
+    assert!(
+        git(path, &["ls-files", "--", "deleted", "-untracked"])
+            .await
+            .is_empty()
+    );
+    assert_eq!(read("unrelated"), "later");
+    assert_eq!(git(path, &["show", ":unrelated"]).await, "later");
+    assert_eq!(git(path, &["rev-parse", "refs/stash"]).await, stash);
+    assert!(
+        git(path, &["for-each-ref", "refs/zed/discard"])
+            .await
+            .is_empty()
+    );
 }
 
 #[gpui::test]

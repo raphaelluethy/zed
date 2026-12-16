@@ -1,6 +1,9 @@
+mod discard;
+
 use super::*;
 use git::repository::{
-    FlowOperation, FlowUndo, GitOperation, OperationOutcome, RestoreMode, UndoHead,
+    DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
+    RestoreMode, UndoHead,
 };
 
 const MAX_ENTRIES: usize = 50;
@@ -12,6 +15,7 @@ pub enum RecordedOperation {
     CherryPick(Vec<String>),
     Revert(Vec<String>),
     Flow(FlowOperation),
+    Discard(DiscardPaths),
 }
 
 impl RecordedOperation {
@@ -24,6 +28,7 @@ impl RecordedOperation {
             Self::Revert(_) => "Revert",
             Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
             Self::Flow(FlowOperation::Finish(_)) => "Git Flow finish",
+            Self::Discard(_) => "Discard",
         }
     }
 
@@ -46,6 +51,7 @@ impl RecordedOperation {
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
             Self::Flow(_) => bail!("Git Flow requires multi-ref undo"),
+            Self::Discard(_) => bail!("Discard requires a file backup"),
         }
         Ok(OperationOutcome::Completed)
     }
@@ -85,6 +91,7 @@ pub(super) type UndoLog = Rc<RefCell<VecDeque<UndoEntry>>>;
 enum Restore {
     Tip(RestoreTip),
     Flow(Box<FlowUndo>),
+    Discard(Arc<DiscardBackup>),
 }
 
 pub(super) struct UndoEntry {
@@ -288,6 +295,8 @@ impl Repository {
         }
         let log = self.undo_log.get_or_insert_default().clone();
         let id = UndoId(self.job_id);
+        let repository = cx.weak_entity();
+        let async_cx = cx.to_async();
         self.local_mutation(
             "run_recorded",
             operation.label().into(),
@@ -300,6 +309,23 @@ impl Repository {
                 );
                 UndoEntry::discard_external_stop(&log)?;
                 let (ready, undo) = oneshot::channel();
+                if let RecordedOperation::Discard(paths) = operation {
+                    let backup = discard::run(local, paths, repository, &async_cx).await?;
+                    let outcome = Ok(OperationOutcome::Completed);
+                    UndoEntry::record(
+                        &log,
+                        id,
+                        Restore::Discard(Arc::new(backup)),
+                        &*backend,
+                        &outcome,
+                        Some(ready),
+                    )
+                    .await?;
+                    return Ok(RecordedOutcome {
+                        outcome: outcome?,
+                        undo,
+                    });
+                }
                 if let RecordedOperation::Flow(operation) = operation {
                     let (result, flow) = local.backend.run_flow(operation, local.environment).await;
                     let outcome = result.map(|()| OperationOutcome::Completed);
@@ -374,7 +400,7 @@ impl Repository {
             };
             let stopped = log.borrow().back().and_then(|entry| match &entry.restore {
                 Restore::Tip(tip) => Some((entry.stop.clone()?, tip.clone())),
-                Restore::Flow(_) => None,
+                Restore::Flow(_) | Restore::Discard(_) => None,
             });
             let Some((stop, tip)) = stopped else {
                 return job(local).await;
@@ -430,6 +456,8 @@ impl Repository {
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
         let log = self.undo_log.clone();
+        let repository = cx.weak_entity();
+        let async_cx = cx.to_async();
         self.local_mutation(
             "undo",
             "Undo Git operation".into(),
@@ -455,6 +483,12 @@ impl Repository {
                     Restore::Tip(tip) => tip.restore(local).await?,
                     Restore::Flow(flow) => {
                         local.backend.undo_flow(*flow, local.environment).await?
+                    }
+                    Restore::Discard(backup) => {
+                        repository.read_with(&async_cx, |repository, cx| {
+                            repository.check_discard_buffers(backup.paths().iter(), cx)
+                        })??;
+                        local.backend.restore_discard(backup).await?;
                     }
                 }
                 log.borrow_mut().pop_back();
