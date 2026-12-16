@@ -1,0 +1,40 @@
+use super::*;
+
+impl RepositoryState {
+    fn into_local(self) -> Result<LocalRepositoryState> {
+        match self {
+            Self::Local(state) => Ok(state),
+            Self::Remote(_) => bail!("Not supported in remote projects"),
+        }
+    }
+}
+
+impl Repository {
+    pub fn hard_reset(
+        &mut self,
+        commit: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job(
+            "hard_reset",
+            Some(format!("git reset --hard {commit}").into()),
+            move |state, _| async move {
+                let local = state.into_local()?;
+                local.backend.hard_reset(commit, local.environment).await
+            },
+        );
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    fn schedule_local_scan(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = self.git_store()
+            && let GitStoreState::Local { downstream, .. } = &store.read(cx).state
+        {
+            let updates = downstream
+                .as_ref()
+                .map(|downstream| downstream.updates_tx.clone());
+            self.schedule_scan(updates, cx);
+        }
+    }
+}

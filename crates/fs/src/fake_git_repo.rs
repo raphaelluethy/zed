@@ -1,3 +1,5 @@
+mod fork_operations;
+
 use std::path::Path;
 
 use crate::{FakeFs, FakeFsEntry, Fs, RemoveOptions, RenameOptions};

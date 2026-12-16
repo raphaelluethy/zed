@@ -1,5 +1,6 @@
 mod conflict_set;
 pub mod diff_buffer_list;
+mod fork_operations;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
@@ -12032,6 +12033,8 @@ fn blame_entry_for_rows(
 
 #[cfg(test)]
 mod tests {
+    mod fork_operations;
+
     use super::*;
     use crate::Project;
     use fs::{FakeBlobReadGate, FakeFs, Fs};
