@@ -79,7 +79,24 @@ pub(super) fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperatio
             return Ok(Some(operation));
         }
     }
-    Ok(None)
+    // A manual commit or a failed checkout between picks can leave only the sequencer.
+    use std::io::Read as _;
+    let todo = match std::fs::File::open(git_dir.join("sequencer/todo")) {
+        Ok(todo) => todo,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("opening sequencer/todo"),
+    };
+    let mut prefix = Vec::new();
+    todo.take(7)
+        .read_to_end(&mut prefix)
+        .context("reading sequencer/todo")?;
+    Ok(if prefix.starts_with(b"pick ") {
+        Some(GitOperation::CherryPick)
+    } else if prefix.starts_with(b"revert ") {
+        Some(GitOperation::Revert)
+    } else {
+        None
+    })
 }
 
 #[derive(Debug, Error)]

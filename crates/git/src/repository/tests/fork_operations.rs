@@ -418,12 +418,32 @@ async fn manual_commit_leaves_only_the_sequencer(cx: &mut TestAppContext) {
     assert!(repository.git_dir.join("sequencer/todo").is_file());
     assert_eq!(
         repository.operation_in_progress().await.expect("state"),
-        None
+        Some(GitOperation::CherryPick)
     );
     repository
         .cherry_pick(commits, operation_environment())
         .await
         .expect_err("unfinished sequence");
+    repository
+        .abort_operation(operation_environment())
+        .await
+        .expect("abort sequence");
+    assert_eq!(
+        repository.operation_in_progress().await.expect("aborted"),
+        None
+    );
+}
+
+#[gpui::test]
+async fn detects_revert_from_sequencer_todo(cx: &mut TestAppContext) {
+    let (_directory, repository) = setup_repository(cx);
+    let sequencer = repository.git_dir.join("sequencer");
+    fs::create_dir(&sequencer).expect("create sequencer");
+    fs::write(sequencer.join("todo"), b"revert abcdef0 subject\n").expect("write todo");
+    assert_eq!(
+        repository.operation_in_progress().await.expect("state"),
+        Some(GitOperation::Revert)
+    );
 }
 
 #[gpui::test]
