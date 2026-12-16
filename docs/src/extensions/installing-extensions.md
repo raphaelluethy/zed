@@ -13,6 +13,8 @@ Open the Extension Gallery with {#kb zed::Extensions}, or select "Zed > Extensio
 
 Choose **Disable** from an installed extension's `⋯` menu to stop using it without uninstalling it. Zed unloads the extension and stops syncing it to remote servers. Select **Enable** on the extension card to load it again.
 
+If the extension provides snippets, you can still use them until you restart Zed.
+
 By default, Zed enables all installed extensions. To disable one in `settings.json`, set its ID to `true` in `disabled_extensions`. Remove the entry or set it to `false` to enable it again.
 
 ```json [settings]
