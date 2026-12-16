@@ -81,6 +81,10 @@ impl DebugAdapter for ExtensionDapAdapter {
         self.debug_adapter_name.as_ref().into()
     }
 
+    fn extension_id(&self) -> Option<Arc<str>> {
+        Some(self.extension.manifest().id.clone())
+    }
+
     fn dap_schema(&self) -> serde_json::Value {
         self.schema.clone()
     }

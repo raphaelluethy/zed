@@ -2995,7 +2995,7 @@ async fn test_headless_dev_reload_replaces_registrations(cx: &mut TestAppContext
         )],
         debug_adapters: Vec::new(),
         debug_locators: Vec::new(),
-        wasm_extension: Some(Arc::new(FakeExtension)),
+        wasm_extension: Some(Arc::new(FakeExtension("fake-extension"))),
         content_fingerprint: None,
     };
     let foo = LanguageName::new("Foo");
@@ -4188,13 +4188,13 @@ async fn insert_language_extension(fs: &Arc<FakeFs>, id: &str, language: &str, s
     .await;
 }
 
-struct FakeExtension;
+struct FakeExtension(&'static str);
 
 #[async_trait]
 impl Extension for FakeExtension {
     fn manifest(&self) -> Arc<ExtensionManifest> {
         Arc::new(ExtensionManifest {
-            id: "fake-extension".into(),
+            id: self.0.into(),
             name: "Fake Extension".to_string(),
             version: "1.0.0".into(),
             schema_version: SchemaVersion(1),

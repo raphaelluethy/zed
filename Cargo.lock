@@ -6127,6 +6127,7 @@ dependencies = [
  "criterion",
  "ctor",
  "dap",
+ "debug_adapter_extension",
  "extension",
  "fs",
  "futures 0.3.34",
