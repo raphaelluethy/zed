@@ -50,7 +50,7 @@ pub use fork_operations::{
     OperationOutcome, RangeDiffTooLarge,
 };
 pub use fork_rebase::{ForkRebase, RebaseAction, RebaseCommit, RebasePlan, RebasePlanTooLarge};
-pub use fork_undo::ForkUndo;
+pub use fork_undo::{ForkUndo, UndoHead};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 
@@ -809,7 +809,7 @@ pub enum GitAccess {
     No,
 }
 
-pub trait GitRepository: ForkGitOperations + ForkUndo + Send + Sync {
+pub trait GitRepository: ForkGitOperations + Send + Sync {
     /// Returns the contents of an entry in the repository's index, or None if there is no entry for the given path.
     ///
     /// Also returns `None` for symlinks.

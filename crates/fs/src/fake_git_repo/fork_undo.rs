@@ -1,16 +1,28 @@
 use super::*;
-use git::repository::ForkUndo;
+use git::repository::{ForkUndo, UndoHead};
 
 impl ForkUndo for FakeGitRepository {
+    fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>> {
+        self.with_state_async(false, |state| {
+            Ok(UndoHead {
+                reference: match &state.current_branch_name {
+                    Some(branch) => format!("refs/heads/{branch}"),
+                    None => "HEAD".into(),
+                },
+                oid: state.refs.get("HEAD").context("Missing HEAD")?.parse()?,
+            })
+        })
+    }
+
     fn compare_and_swap_ref(
         &self,
         reference: &str,
-        target: &str,
-        expected: &str,
+        target: Oid,
+        expected: Oid,
     ) -> BoxFuture<'_, Result<()>> {
         let reference = reference.to_owned();
-        let target = target.to_owned();
-        let expected = expected.to_owned();
+        let target = target.to_string();
+        let expected = expected.to_string();
         self.with_state_async(true, move |state| {
             anyhow::ensure!(
                 state.refs.get(&reference) == Some(&expected),

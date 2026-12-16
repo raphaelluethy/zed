@@ -102,7 +102,7 @@ impl BlobBudget {
     }
 }
 
-pub trait ForkGitOperations: ForkRebase {
+pub trait ForkGitOperations: ForkRebase + ForkUndo {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
     fn merge(
