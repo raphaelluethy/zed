@@ -6756,26 +6756,9 @@ impl LspStore {
         server_id: LanguageServerId,
         capabilities_json: &str,
     ) {
-        if let Some(mut capabilities) =
+        if let Some(capabilities) =
             serde_json::from_str::<SyncedServerCapabilities>(capabilities_json).log_err()
         {
-            if self.as_remote().is_some() {
-                // Hosts may advertise local providers that have no corresponding project RPC.
-                for capabilities in iter::once(&mut capabilities.server_capabilities)
-                    .chain(capabilities.initial_server_capabilities.iter_mut())
-                {
-                    capabilities.inline_value_provider = None;
-                    capabilities.inline_completion_provider = None;
-                    capabilities.selection_range_provider = None;
-                    capabilities.moniker_provider = None;
-                }
-                if let Some(registrations) = &mut capabilities.text_document_registrations {
-                    registrations.remove("textDocument/inlineValue");
-                    registrations.remove("textDocument/inlineCompletion");
-                    registrations.remove("textDocument/selectionRange");
-                    registrations.remove("textDocument/moniker");
-                }
-            }
             self.lsp_server_capabilities
                 .insert(server_id, capabilities.server_capabilities);
             match capabilities.initial_server_capabilities {

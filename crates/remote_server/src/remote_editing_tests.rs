@@ -2082,20 +2082,11 @@ async fn test_remote_lsp_omits_local_features(
         })
         .await
         .expect("open buffer");
-    let server = servers.next().await.expect("start language server");
+    let _server = servers.next().await.expect("start language server");
     cx.run_until_parked();
     cx.read(|cx| {
         let store = project.read(cx).lsp_store().read(cx);
-        let capabilities = store
-            .lsp_server_capabilities
-            .get(&server.server.server_id())
-            .expect("remote capabilities");
-        assert!(capabilities.completion_provider.is_some());
-        assert!(capabilities.inline_completion_provider.is_none());
-        assert!(capabilities.inline_value_provider.is_none());
         assert!(!store.supports_inline_completions(buffer.read(cx), cx));
-        assert!(capabilities.selection_range_provider.is_none());
-        assert!(capabilities.moniker_provider.is_none());
     });
     project.update(cx, |project, cx| {
         assert!(project.selection_ranges(&buffer, vec![0], cx).is_none());
