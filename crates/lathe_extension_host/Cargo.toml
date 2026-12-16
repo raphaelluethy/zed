@@ -1,0 +1,21 @@
+[package]
+name = "lathe_extension_host"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lathe_extension_host.rs"
+doctest = false
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde = { workspace = true, features = ["derive"] }
+toml.workspace = true
+wasmtime.workspace = true

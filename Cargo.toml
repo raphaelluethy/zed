@@ -121,6 +121,7 @@ members = [
     "crates/language_selector",
     "crates/language_tools",
     "crates/languages",
+    "crates/lathe_extension_host",
     "crates/line_ending_selector",
     "crates/livekit_api",
     "crates/livekit_client",
