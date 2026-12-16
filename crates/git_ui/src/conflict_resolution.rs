@@ -18,9 +18,13 @@ use workspace::{
     notifications::NotificationId,
 };
 
+mod merge_editor;
 mod render;
 #[cfg(test)]
 mod tests;
+
+pub(super) use merge_editor::MergeControls;
+use merge_editor::{MergeEditor, SidePanes};
 
 actions!(
     git,
@@ -170,22 +174,24 @@ enum Preview {
 }
 
 impl Preview {
-    fn from_stages(stages: Result<ConflictStages>) -> Self {
+    fn from_stages(stages: Result<ConflictStages>) -> Result<(SharedString, [Vec<u8>; 2]), Self> {
         let stages = match stages {
             Ok(stages) => stages,
             Err(error) if error.is::<ConflictStagesTooLarge>() => {
-                return Self::WholeFile(
+                return Err(Self::WholeFile(
                     "File too large to preview. Choose a whole file version.".into(),
-                );
+                ));
             }
             Err(error) => {
-                return Self::Failed(format!("Could not load conflict stages: {error:#}").into());
+                return Err(Self::Failed(
+                    format!("Could not load conflict stages: {error:#}").into(),
+                ));
             }
         };
         if stages.ours.is_none() && stages.theirs.is_none() {
-            return Self::Failed(
+            return Err(Self::Failed(
                 "No file versions available. Check the index for a submodule conflict.".into(),
-            );
+            ));
         }
         let size = |content: &Option<Vec<u8>>| match content {
             Some(bytes) => format!("{} B", bytes.len()),
@@ -198,11 +204,15 @@ impl Preview {
             size(&stages.theirs)
         );
         if stages.is_binary {
-            Self::WholeFile(format!("Binary file   ·   {summary}").into())
-        } else if stages.ours.is_none() || stages.theirs.is_none() {
-            Self::WholeFile(format!("{summary}. Choosing the absent side deletes the file.").into())
+            Err(Self::WholeFile(
+                format!("Binary file   ·   {summary}").into(),
+            ))
+        } else if let (Some(ours), Some(theirs)) = (stages.ours, stages.theirs) {
+            Ok((summary.into(), [ours, theirs]))
         } else {
-            Self::Text(summary.into())
+            Err(Self::WholeFile(
+                format!("{summary}. Choosing the absent side deletes the file.").into(),
+            ))
         }
     }
 }
@@ -223,7 +233,8 @@ struct ConflictResolutionView {
     selected: Option<RepoPath>,
     preview: Option<Preview>,
     load: Option<Task<()>>,
-    editors: HashMap<RepoPath, Entity<Editor>>,
+    editors: HashMap<RepoPath, MergeEditor>,
+    sides: Option<SidePanes>,
     mutation: Option<Task<()>>,
     error: Option<SharedString>,
     _subscription: Subscription,
@@ -242,14 +253,16 @@ impl ConflictResolutionView {
                 return;
             }
             let snapshot = repository.read(cx);
-            if operation != snapshot.merge.operation
-                || head != snapshot.merge.operation_head
-                || this
-                    .selected
-                    .as_ref()
-                    .is_some_and(|path| !this.unmerged(path, cx))
-            {
+            if operation != snapshot.merge.operation || head != snapshot.merge.operation_head {
                 this.clear_selection(cx);
+            } else if let Some(path) = &this.selected
+                && !this.unmerged(path, cx)
+            {
+                if this.file_dirty(path, cx) {
+                    this.show_retained_editor();
+                } else {
+                    this.clear_selection(cx);
+                }
             }
             operation = snapshot.merge.operation;
             head = snapshot.merge.operation_head.clone();
@@ -266,6 +279,7 @@ impl ConflictResolutionView {
             preview: None,
             load: None,
             editors: HashMap::default(),
+            sides: None,
             mutation: None,
             error: None,
             _subscription: subscription,
@@ -292,27 +306,36 @@ impl ConflictResolutionView {
                 .map(|entry| entry.repo_path.clone()),
         );
         // Staging or aborting outside Zed must not strand an unsaved editor.
+        let unmerged_count = self.files.len();
         for (path, editor) in &self.editors {
-            if editor.read(cx).is_dirty(cx) && !self.unmerged(path, cx) {
+            if editor.result.read(cx).is_dirty(cx) && !self.unmerged(path, cx) {
                 self.files.push(path.clone());
             }
         }
+        self.files[unmerged_count..].sort_unstable();
     }
 
     fn file_dirty(&self, path: &RepoPath, cx: &App) -> bool {
         self.editors
             .get(path)
-            .is_some_and(|editor| editor.read(cx).is_dirty(cx))
+            .is_some_and(|editor| editor.result.read(cx).is_dirty(cx))
     }
 
     fn clear_selection(&mut self, cx: &App) {
         self.load = None;
         self.preview = None;
+        self.sides = None;
         if let Some(path) = self.selected.take()
             && !self.file_dirty(&path, cx)
         {
             self.editors.remove(&path);
         }
+    }
+
+    fn show_retained_editor(&mut self) {
+        self.load = None;
+        self.sides = None;
+        self.preview = Some(Preview::Text("No longer conflicted in the index.".into()));
     }
 
     fn select(&mut self, path: RepoPath, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,43 +349,55 @@ impl ConflictResolutionView {
         self.error = None;
         cx.notify();
         if !self.unmerged(&path, cx) {
-            self.preview = Some(Preview::Text("No longer conflicted in the index.".into()));
+            self.show_retained_editor();
             return;
         }
         let repository = self.repository.read(cx);
         let stages = repository.load_conflict_stages(path.clone(), cx);
         let project_path = repository.repo_path_to_project_path(&path, cx);
         let project = self.project.clone();
-        let existing = self.editors.contains_key(&path);
+        let existing = self.editors.get(&path).map(|editor| editor.buffer.clone());
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
-            let mut preview = Preview::from_stages(stages.await);
-            let mut buffer = None;
-            if matches!(preview, Preview::Text(_)) && !existing {
-                if let Some(project_path) = project_path {
-                    match project
+            let opened = async {
+                let (summary, stages) = Preview::from_stages(stages.await)?;
+                let buffer = if let Some(buffer) = existing {
+                    buffer
+                } else if let Some(project_path) = project_path {
+                    project
                         .update(cx, |project, cx| project.open_buffer(project_path, cx))
                         .await
-                    {
-                        Ok(opened) => buffer = Some(opened),
-                        Err(error) => {
-                            preview =
-                                Preview::WholeFile(format!("Could not open file: {error:#}").into())
-                        }
-                    }
+                        .map_err(|error| {
+                            Preview::WholeFile(format!("Could not open file: {error:#}").into())
+                        })?
                 } else {
-                    preview = Preview::WholeFile("File outside the project.".into());
-                }
+                    return Err(Preview::WholeFile("File outside the project.".into()));
+                };
+                let sides = buffer
+                    .read_with(cx, |buffer, cx| MergeEditor::decode(buffer, stages, cx))
+                    .await;
+                Ok((summary, buffer, sides))
             }
+            .await;
             this.update_in(cx, |this, window, cx| {
                 if this.selected.as_ref() != Some(&path) {
                     return;
                 }
                 this.load = None;
-                this.preview = Some(preview);
-                if let Some(buffer) = buffer {
-                    let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
-                    this.editors.insert(path.clone(), editor.clone());
+                cx.notify();
+                let (summary, buffer, sides) = match opened {
+                    Ok(opened) => opened,
+                    Err(preview) => {
+                        this.preview = Some(preview);
+                        return;
+                    }
+                };
+                this.preview = Some(Preview::Text(summary));
+                if !this.editors.contains_key(&path) {
+                    let merge = MergeEditor::new(path.clone(), project, buffer, window, cx);
+                    let editor = merge.result.clone();
+                    this.editors.insert(path.clone(), merge);
                     cx.emit(ItemEvent::UpdateTab);
+                    let path = path.clone();
                     cx.subscribe(&editor, move |this, _, event, cx| match event {
                         EditorEvent::DirtyChanged | EditorEvent::Saved => {
                             if !this.file_dirty(&path, cx) {
@@ -383,7 +418,10 @@ impl ConflictResolutionView {
                     })
                     .detach();
                 }
-                cx.notify();
+                this.sides = Some(SidePanes::Pending {
+                    ropes: sides,
+                    queued: false,
+                });
             })
             .log_err();
         }));
@@ -396,8 +434,8 @@ impl ConflictResolutionView {
     ) -> Task<Result<()>> {
         let mut tasks = Vec::new();
         for editor in self.editors.values() {
-            if editor.read(cx).is_dirty(cx) {
-                tasks.push(editor.update(cx, &mut update));
+            if editor.result.read(cx).is_dirty(cx) {
+                tasks.push(editor.result.update(cx, &mut update));
             }
         }
         cx.spawn(async move |_, _| {
@@ -417,6 +455,17 @@ impl ConflictResolutionView {
                 .contains_key(&self.repository.read(cx).id)
     }
 
+    fn notify_mutation(&self, cx: &mut Context<Self>) {
+        if let Some(editor) = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.editors.get(path))
+        {
+            App::notify(cx, editor.result.entity_id());
+        }
+        cx.notify();
+    }
+
     fn track(&mut self, task: Task<Result<()>>, file: Option<RepoPath>, cx: &mut Context<Self>) {
         self.error = None;
         self.mutation = Some(cx.spawn(async move |this, cx| {
@@ -429,11 +478,11 @@ impl ConflictResolutionView {
                     }
                     _ => format!("{error:#}").into(),
                 });
-                cx.notify();
+                this.notify_mutation(cx);
             })
             .log_err();
         }));
-        cx.notify();
+        self.notify_mutation(cx);
     }
 
     fn mark_resolved(&mut self, cx: &mut Context<Self>) {
@@ -446,11 +495,7 @@ impl ConflictResolutionView {
         {
             return;
         }
-        let Some(buffer) = self
-            .editors
-            .get(&path)
-            .and_then(|editor| editor.read(cx).buffer().read(cx).as_singleton())
-        else {
+        let Some(buffer) = self.editors.get(&path).map(|editor| editor.buffer.clone()) else {
             return;
         };
         if buffer.read(cx).is_dirty() || buffer.read(cx).has_conflict() {
@@ -728,7 +773,7 @@ impl Item for ConflictResolutionView {
         visit: &mut dyn FnMut(gpui::EntityId, &dyn ProjectItem),
     ) {
         for editor in self.editors.values() {
-            editor.read(cx).for_each_project_item(cx, visit);
+            editor.result.read(cx).for_each_project_item(cx, visit);
         }
     }
 
@@ -739,13 +784,13 @@ impl Item for ConflictResolutionView {
     fn is_dirty(&self, cx: &App) -> bool {
         self.editors
             .values()
-            .any(|editor| editor.read(cx).is_dirty(cx))
+            .any(|editor| editor.result.read(cx).is_dirty(cx))
     }
 
     fn has_conflict(&self, cx: &App) -> bool {
         self.editors
             .values()
-            .any(|editor| editor.read(cx).has_conflict(cx))
+            .any(|editor| editor.result.read(cx).has_conflict(cx))
     }
 
     fn can_save(&self, _: &App) -> bool {

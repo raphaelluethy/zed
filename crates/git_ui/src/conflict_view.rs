@@ -248,6 +248,7 @@ fn conflicts_updated(
         }))
         .into_iter();
     let mut blocks = Vec::new();
+    let merge = crate::conflict_resolution::MergeControls::for_editor(editor, &conflict_set, cx);
     for conflict in new_conflicts {
         let block_anchor = converted_ranges.next().flatten().map(|range| range.start);
         let outer = converted_ranges.next().flatten();
@@ -259,6 +260,10 @@ fn conflicts_updated(
 
         if let Some(anchor) = block_anchor {
             let editor_handle = editor_handle.clone();
+            if let Some(merge) = &merge {
+                blocks.push(merge.block(anchor, conflict, editor_handle));
+                continue;
+            }
             blocks.push(BlockProperties {
                 placement: BlockPlacement::Above(anchor),
                 height: Some(1),
@@ -332,7 +337,7 @@ fn update_conflict_highlighting(
     );
 }
 
-fn render_conflict_buttons(
+pub(crate) fn render_conflict_buttons(
     conflict: &ConflictRegion,
     editor: WeakEntity<Editor>,
     cx: &mut BlockContext,

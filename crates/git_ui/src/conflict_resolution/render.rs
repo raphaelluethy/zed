@@ -74,7 +74,12 @@ impl ConflictResolutionView {
             .overflow_hidden()
             .child(self.file_header(path, cx))
             .when_some(self.editors.get(path), |panel, editor| {
-                panel.child(div().flex_1().min_h_0().child(editor.clone()))
+                let body = div().flex_1().min_h_0();
+                panel.child(if let Some(sides) = &self.sides {
+                    body.child(editor.panes(sides, self, cx))
+                } else {
+                    body.child(editor.result.clone())
+                })
             })
     }
 
@@ -147,8 +152,9 @@ impl ConflictResolutionView {
 }
 
 impl Render for ConflictResolutionView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
+        self.queue_side_panes(window, cx);
         let operation = self.repository.read(cx).merge.operation;
         v_flex()
             .track_focus(&self.focus_handle)
