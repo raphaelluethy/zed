@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::OperationOutcome;
+use git::repository::{OperationOutcome, RebasePlan};
 
 impl Repository {
     pub fn rebase(
@@ -33,5 +33,18 @@ impl Repository {
                     .await
             },
         )
+    }
+
+    pub fn rebase_plan(&self, upstream: String, cx: &App) -> Task<Result<RebasePlan>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let local = repository_state
+                .await
+                .map_err(|error| anyhow!(error))?
+                .into_local()?;
+            let _permit = object_read_limiter.acquire_arc().await;
+            local.backend.rebase_plan(upstream).await
+        })
     }
 }

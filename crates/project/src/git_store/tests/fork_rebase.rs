@@ -1,5 +1,37 @@
 use super::*;
-use git::repository::{GitOperation, OperationOutcome};
+use git::repository::{GitOperation, OperationOutcome, RebaseCommit, RebasePlan};
+
+pub(super) fn sample_plan() -> RebasePlan {
+    let head = Oid::from_bytes(&[1; 20]).expect("head");
+    RebasePlan {
+        upstream: "main".into(),
+        upstream_oid: Oid::from_bytes(&[2; 20]).expect("main"),
+        head,
+        head_ref: "refs/heads/topic".into(),
+        commits: Arc::from([RebaseCommit {
+            sha: head,
+            subject: "change".into(),
+            is_merge: false,
+        }]),
+    }
+}
+
+#[gpui::test]
+async fn rebase_plan_reads_the_local_backend(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    fs.with_git_state(Path::new(util::path!("/project/.git")), false, |state| {
+        state.fork_operations.rebase_plan = Some(sample_plan());
+    })
+    .expect("seed plan");
+    let plan = repository
+        .read_with(cx, |repository, cx| {
+            repository.rebase_plan("main".into(), cx)
+        })
+        .await
+        .expect("plan");
+    assert_eq!(plan, sample_plan());
+}
 
 #[gpui::test]
 async fn rebase_jobs_share_the_operation_queue(cx: &mut TestAppContext) {

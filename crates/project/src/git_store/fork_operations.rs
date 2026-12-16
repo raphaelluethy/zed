@@ -31,7 +31,7 @@ impl MergeDetails {
 }
 
 impl RepositoryState {
-    fn into_local(self) -> Result<LocalRepositoryState> {
+    pub(super) fn into_local(self) -> Result<LocalRepositoryState> {
         match self {
             Self::Local(state) => Ok(state),
             Self::Remote(_) => bail!(REMOTE_UNSUPPORTED),

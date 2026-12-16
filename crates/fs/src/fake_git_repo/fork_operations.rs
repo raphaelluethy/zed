@@ -10,6 +10,7 @@ pub struct FakeGitOperationsState {
     pub operation_in_progress: Option<GitOperation>,
     pub conflict_stages: HashMap<RepoPath, ConflictStages>,
     pub started: Vec<(GitOperation, Vec<String>)>,
+    pub rebase_plan: Option<git::repository::RebasePlan>,
 }
 
 impl ForkGitOperations for FakeGitRepository {

@@ -101,3 +101,42 @@ async fn rebase_branch_passes_both_revisions_to_one_command(cx: &mut TestAppCont
         "topic change\nmain change\ninitial"
     );
 }
+
+#[gpui::test]
+async fn plan_excludes_other_branches_and_identifies_merges(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["branch", "base"]);
+    diverge_without_conflicts(path);
+    git_command(path, ["commit", "--allow-empty", "-m", "second change"]);
+    repository
+        .rebase_plan("--all".into())
+        .await
+        .expect_err("option-like upstream");
+    let plan = repository.rebase_plan("base".into()).await.expect("plan");
+    assert_eq!(plan.head_ref, "refs/heads/main");
+    assert_eq!(
+        plan.upstream_oid.to_string(),
+        git_command_output(path, ["rev-parse", "base"])
+    );
+    let [first, second] = plan.commits.as_ref() else {
+        panic!("unexpected plan {plan:?}")
+    };
+    assert_eq!(first.subject.as_str(), "main change");
+    assert_eq!(second.subject.as_str(), "second change");
+    assert_eq!(second.sha, plan.head);
+    assert!(!first.is_merge && !second.is_merge);
+    git_command(path, ["merge", "--no-edit", "topic"]);
+    let plan = repository
+        .rebase_plan("base".into())
+        .await
+        .expect("plan with merge");
+    assert_eq!(plan.commits.len(), 4);
+    let merges = plan
+        .commits
+        .iter()
+        .filter(|commit| commit.is_merge)
+        .map(|commit| commit.sha)
+        .collect::<Vec<_>>();
+    assert_eq!(merges, [plan.head]);
+}
