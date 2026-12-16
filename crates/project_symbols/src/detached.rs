@@ -25,7 +25,7 @@ impl ProjectSymbolsDelegate {
     pub(super) fn track_query(
         &mut self,
         request: Task<anyhow::Result<Vec<Symbol>>>,
-    ) -> impl Future<Output = Option<Vec<Symbol>>> + use<> {
+    ) -> impl Future<Output = anyhow::Result<Vec<Symbol>>> + use<> {
         // Only the latest task owns its token. Dropping an older task cannot
         // clear a newer query's loading state, even if cancellation is delayed.
         let pending = self.detached_query.as_mut().map(|query| {
@@ -36,10 +36,12 @@ impl ProjectSymbolsDelegate {
         async move {
             // Detached pickers still display the previous query's results, so
             // a failed replacement must clear them. Standalone already filtered.
-            request
-                .await
-                .log_err()
-                .or_else(|| pending.map(|_| Vec::new()))
+            let result = request.await;
+            if pending.is_some() {
+                Ok(result.log_err().unwrap_or_default())
+            } else {
+                result
+            }
         }
     }
 }

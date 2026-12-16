@@ -234,7 +234,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .update(cx, |project, cx| project.symbols(&query, cx));
         let symbols = self.track_query(symbols);
         cx.spawn_in(window, async move |this, cx| {
-            if let Some(symbols) = symbols.await {
+            let symbols = symbols.await.log_err();
+            if let Some(symbols) = symbols {
                 this.update_in(cx, |this, window, cx| {
                     let delegate = &mut this.delegate;
                     let project = delegate.project.read(cx);
