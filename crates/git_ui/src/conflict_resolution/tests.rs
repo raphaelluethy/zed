@@ -195,6 +195,7 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
 async fn notifies_once_per_operation_even_for_external_merges(cx: &mut TestAppContext) {
     let (fs, project) = project(cx).await;
     let (workspace, mut cx) = window(project.clone(), cx);
+    assert!(cx.update(|window, cx| window.is_action_available(&ResolveConflicts, cx)));
     let id = project.read_with(&cx, |project, cx| {
         assert!(resolve_button(project).is_some());
         notification_id(
@@ -238,7 +239,7 @@ async fn notifies_once_per_operation_even_for_external_merges(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-async fn no_notification_or_resolve_button_in_remote_projects(cx: &mut TestAppContext) {
+async fn no_notification_button_or_action_in_remote_projects(cx: &mut TestAppContext) {
     let (fs, project) = project(cx).await;
     project.update(cx, |project, _| project.mark_as_collab_for_testing());
     let (workspace, mut cx) = window(project.clone(), cx);
@@ -254,16 +255,7 @@ async fn no_notification_or_resolve_button_in_remote_projects(cx: &mut TestAppCo
         );
         assert!(!workspace.has_notification(&notification_id(repository.read(cx).id)));
     });
-    cx.dispatch_action(ResolveConflicts);
-    workspace.read_with(&cx, |workspace, cx| {
-        assert!(workspace.has_notification(&NotificationId::unique::<ResolveConflicts>()));
-        assert!(
-            workspace
-                .items_of_type::<ConflictResolutionView>(cx)
-                .next()
-                .is_none()
-        );
-    });
+    assert!(!cx.update(|window, cx| window.is_action_available(&ResolveConflicts, cx)));
 }
 
 #[gpui::test]
@@ -294,14 +286,25 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer("Cancel");
     close.await.expect("cancel close");
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state
+            .fork_operations
+            .conflict_stages
+            .get_mut(&repo_path("a.md"))
+            .expect("a.md stages")
+            .is_binary = true;
+    })
+    .expect("replace stages");
     select(&view, "a.md", &mut cx);
-    view.read_with(&cx, |view, cx| {
+    view.update_in(&mut cx, |view, window, cx| {
+        assert!(matches!(view.preview, Some(Preview::WholeFile(_))));
         assert_eq!(view.editors.len(), 1, "release clean editors");
         let editor = view
             .editors
             .get(&repo_path("a.md"))
             .expect("retained editor");
         assert_eq!(editor.read(cx).text(cx), "my resolution");
+        assert!(editor.focus_handle(cx).is_rendered(window));
     });
     assert_eq!(
         fs.load(path!("/project/a.md").as_ref())
@@ -309,6 +312,88 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
             .expect("working file"),
         MARKERS
     );
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.unmerged_paths.clear();
+    })
+    .expect("stage externally");
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(view.repository.read(cx).status_summary().conflict, 0);
+        assert_eq!(
+            view.repository.read(cx).merge.operation,
+            Some(GitOperation::Merge)
+        );
+        assert!(!view.can_run(OperationAction::Continue, cx));
+    });
+}
+
+#[gpui::test]
+async fn unsaved_resolution_in_ordinary_editor_blocks_abort(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let (workspace, mut cx) = window(project.clone(), cx);
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let path = project.read_with(&cx, |project, cx| {
+        project
+            .active_repository(cx)
+            .expect("repository")
+            .read(cx)
+            .repo_path_to_project_path(&repo_path("a.md"), cx)
+            .expect("project path")
+    });
+    let editor = workspace
+        .update_in(&mut cx, |workspace, window, cx| {
+            workspace.open_path(path, None, true, window, cx)
+        })
+        .await
+        .expect("open file")
+        .downcast::<Editor>()
+        .expect("editor");
+    let view = tab(&workspace, &mut cx);
+    view.update_in(&mut cx, |view, window, cx| {
+        assert!(view.editors.is_empty());
+        view.run_operation(OperationAction::Abort, window, cx);
+    });
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.set_text("ordinary tab edit", window, cx);
+    });
+    cx.simulate_prompt_answer("Abort");
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(
+            view.repository.read(cx).merge.operation,
+            Some(GitOperation::Merge)
+        );
+        assert!(
+            view.error
+                .as_ref()
+                .is_some_and(|error| error.contains("a.md"))
+        );
+        assert_eq!(editor.read(cx).text(cx), "ordinary tab edit");
+    });
+    view.update_in(&mut cx, |view, window, cx| {
+        view.run_operation(OperationAction::Abort, window, cx);
+    });
+    assert!(!cx.has_pending_prompt());
+}
+
+#[gpui::test]
+async fn switching_files_during_validation_does_not_show_stale_errors(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let (workspace, mut cx) = window(project, cx);
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let view = tab(&workspace, &mut cx);
+    select(&view, "a.md", &mut cx);
+    view.update_in(&mut cx, |view, window, cx| {
+        view.mark_resolved(cx);
+        view.select(repo_path("b.txt"), window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, _| {
+        assert_eq!(view.selected, Some(repo_path("b.txt")));
+        assert!(view.error.is_none(), "{:?}", view.error);
+    });
 }
 
 #[gpui::test]
@@ -336,6 +421,9 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
         "before\n>>>>>>> branch\n",
         "||||||| base\n",
         "<<<<<<< HEAD\n",
+        "<<<<<<<<<< HEAD\n",
+        "|||||||\n",
+        "x\n>>>>>>>",
         "Heading\n=======\n",
     ] {
         editor.update_in(&mut cx, |editor, window, cx| {
@@ -358,12 +446,13 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
         .await
         .expect("save");
         cx.run_until_parked();
+        assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), text);
         view.update(&mut cx, ConflictResolutionView::mark_resolved);
         cx.run_until_parked();
         if text.starts_with("Heading") {
             assert_eq!(staged().as_deref(), Some(text.as_bytes()));
         } else {
-            assert!(staged().is_none());
+            assert!(staged().is_none(), "staged {text:?}");
             view.read_with(&cx, |view, _| {
                 assert!(
                     view.error
@@ -424,6 +513,65 @@ async fn only_the_selected_file_loads_and_superseded_loads_are_dropped(cx: &mut 
     assert!(view.read_with(&cx, |view, cx| {
         view.repository.read(cx).merge.operation.is_none()
     }));
+}
+
+#[gpui::test]
+async fn operation_bar_shows_skip_for_sequenced_operations(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let (workspace, mut cx) = window(project, cx);
+    cx.simulate_accessibility_activation();
+    let view = tab(&workspace, &mut cx);
+    for operation in [
+        GitOperation::Merge,
+        GitOperation::CherryPick,
+        GitOperation::Revert,
+        GitOperation::Rebase,
+    ] {
+        conflict(&fs, operation);
+        cx.run_until_parked();
+        let tree = cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.debug_a11y_tree_json().expect("operation bar")
+        });
+        assert!(tree.contains("\"Continue\""), "{operation:?}: {tree}");
+        assert_eq!(
+            tree.contains("\"Skip\""),
+            operation != GitOperation::Merge,
+            "{operation:?}"
+        );
+    }
+    for (path, resolution, label, expected) in [
+        (
+            "a.md",
+            ConflictResolution::Ours,
+            "Use Rebase Target",
+            "ours",
+        ),
+        (
+            "b.txt",
+            ConflictResolution::Theirs,
+            "Use Replayed Commit",
+            "theirs",
+        ),
+    ] {
+        select(&view, path, &mut cx);
+        view.update_in(&mut cx, |view, window, cx| {
+            view.resolve(resolution, window, cx)
+        });
+        cx.simulate_prompt_answer(label);
+        cx.run_until_parked();
+        fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+            assert_eq!(
+                state
+                    .index_contents
+                    .get(&repo_path(path))
+                    .map(Vec::as_slice),
+                Some(expected.as_bytes())
+            );
+        })
+        .expect("read index");
+    }
 }
 
 #[gpui::test]

@@ -67,17 +67,28 @@ impl ConflictResolutionView {
     }
 
     fn file_panel(&self, path: &RepoPath, cx: &Context<Self>) -> impl IntoElement {
-        let mut panel = v_flex().flex_1().min_w_0().h_full().overflow_hidden();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_hidden()
+            .child(self.file_header(path, cx))
+            .when_some(self.editors.get(path), |panel, editor| {
+                panel.child(div().flex_1().min_h_0().child(editor.clone()))
+            })
+    }
+
+    fn file_header(&self, path: &RepoPath, cx: &Context<Self>) -> impl IntoElement {
         let (summary, editable) = match &self.preview {
             Some(Preview::Text(summary)) => (summary.clone(), true),
             Some(Preview::WholeFile(summary)) => (summary.clone(), false),
             Some(Preview::Failed(error)) => {
-                return panel
+                return v_flex()
                     .p_3()
                     .child(Label::new(error.clone()).color(Color::Error));
             }
             None => {
-                return panel
+                return v_flex()
                     .p_3()
                     .child(Label::new("Loading file versions…").color(Color::Muted));
             }
@@ -112,32 +123,26 @@ impl ConflictResolutionView {
                         .on_click(cx.listener(|this, _, _, cx| this.mark_resolved(cx))),
                 )
             });
-        panel = panel.child(
-            v_flex()
-                .p_2()
-                .gap_1()
-                .flex_none()
-                .border_b_1()
-                .border_color(cx.theme().colors().border)
-                .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
-                .child(
-                    Label::new(summary)
+        v_flex()
+            .p_2()
+            .gap_1()
+            .flex_none()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
+            .child(
+                Label::new(summary)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .when(self.unmerged(path, cx), |header| header.child(actions))
+            .when(dirty, |header| {
+                header.child(
+                    Label::new("Save your changes before resolving this file.")
                         .size(LabelSize::Small)
-                        .color(Color::Muted),
+                        .color(Color::Warning),
                 )
-                .when(self.unmerged(path, cx), |header| header.child(actions))
-                .when(dirty, |header| {
-                    header.child(
-                        Label::new("Save your changes before resolving this file.")
-                            .size(LabelSize::Small)
-                            .color(Color::Warning),
-                    )
-                }),
-        );
-        if editable && let Some(editor) = self.editors.get(path) {
-            panel = panel.child(div().flex_1().min_h_0().child(editor.clone()));
-        }
-        panel
+            })
     }
 }
 

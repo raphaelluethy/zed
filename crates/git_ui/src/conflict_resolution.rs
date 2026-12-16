@@ -42,17 +42,13 @@ pub(super) fn resolve_button(project: &Project) -> Option<Button> {
 }
 
 pub(super) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    let project = workspace.project().read(cx);
+    if !project.is_local() {
+        return;
+    }
+    let store = project.git_store().clone();
     workspace.register_action(|workspace, _: &ResolveConflicts, window, cx| {
-        let project = workspace.project().read(cx);
-        if !project.is_local() {
-            workspace.show_toast(
-                Toast::new(
-                    NotificationId::unique::<ResolveConflicts>(),
-                    "The conflict resolution tab is only available in local projects.",
-                ),
-                cx,
-            );
-        } else if let Some(repository) = project.git_store().read(cx).active_repository() {
+        if let Some(repository) = workspace.project().read(cx).active_repository(cx) {
             open(workspace, repository, window, cx);
         } else {
             workspace.show_toast(
@@ -66,11 +62,6 @@ pub(super) fn register(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
         }
     });
 
-    let project = workspace.project().read(cx);
-    if !project.is_local() {
-        return;
-    }
-    let store = project.git_store().clone();
     let mut notified = HashMap::default();
     for repository in store
         .read(cx)
@@ -426,13 +417,15 @@ impl ConflictResolutionView {
                 .contains_key(&self.repository.read(cx).id)
     }
 
-    fn track(&mut self, task: Task<Result<()>>, cx: &mut Context<Self>) {
+    fn track(&mut self, task: Task<Result<()>>, file: Option<RepoPath>, cx: &mut Context<Self>) {
         self.error = None;
         self.mutation = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.mutation = None;
-                this.error = result.err().map(|error| format!("{error:#}").into());
+                if file.is_none() || file == this.selected {
+                    this.error = result.err().map(|error| format!("{error:#}").into());
+                }
                 cx.notify();
             })
             .log_err();
@@ -473,9 +466,9 @@ impl ConflictResolutionView {
             let mut lines = snapshot.text_for_range(0..snapshot.len()).lines();
             while let Some(line) = lines.next() {
                 ensure!(
-                    !line.starts_with("<<<<<<< ")
-                        && !line.starts_with(">>>>>>> ")
-                        && !line.starts_with("||||||| "),
+                    !line.starts_with("<<<<<<<")
+                        && !line.starts_with(">>>>>>>")
+                        && !line.starts_with("|||||||"),
                     "Remove the remaining conflict markers and save the file before staging."
                 );
             }
@@ -518,7 +511,7 @@ impl ConflictResolutionView {
             })??
             .await
         });
-        self.track(stage, cx);
+        self.track(stage, self.selected.clone(), cx);
     }
 
     fn resolve(
@@ -574,7 +567,7 @@ impl ConflictResolutionView {
                 .await?;
             Ok(())
         });
-        self.track(task, cx);
+        self.track(task, self.selected.clone(), cx);
     }
 
     fn can_run(&self, action: OperationAction, cx: &App) -> bool {
@@ -591,6 +584,20 @@ impl ConflictResolutionView {
             }
     }
 
+    fn check_open_resolutions(&self, cx: &App) -> Result<()> {
+        let repository = self.repository.read(cx);
+        for path in self.project.read(cx).dirty_buffers(cx) {
+            if let Some(path) = repository.project_path_to_repo_path(&path, cx) {
+                ensure!(
+                    !repository.has_conflict(&path),
+                    "Save or discard your edits to {} before proceeding.",
+                    path.as_unix_str()
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn run_operation(
         &mut self,
         action: OperationAction,
@@ -598,6 +605,13 @@ impl ConflictResolutionView {
         cx: &mut Context<Self>,
     ) {
         if self.mutation.is_some() || !self.can_run(action, cx) {
+            return;
+        }
+        if action != OperationAction::Continue
+            && let Err(error) = self.check_open_resolutions(cx)
+        {
+            self.error = Some(error.to_string().into());
+            cx.notify();
             return;
         }
         let repository = self.repository.clone();
@@ -634,6 +648,7 @@ impl ConflictResolutionView {
                         && this.can_run(action, cx),
                     "The operation or your edits changed. Check the files and try again."
                 );
+                this.check_open_resolutions(cx)?;
                 anyhow::Ok(repository.update(cx, |repository, cx| match action {
                     OperationAction::Continue => repository.continue_operation(cx),
                     OperationAction::Skip => repository.skip_operation(cx),
@@ -652,7 +667,7 @@ impl ConflictResolutionView {
             }
             Ok(())
         });
-        self.track(task, cx);
+        self.track(task, None, cx);
     }
 }
 

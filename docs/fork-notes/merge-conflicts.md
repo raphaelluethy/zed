@@ -5,10 +5,12 @@
 Open the tab from the notification, **Resolve** in the Git panel's Conflicts
 section, or {#action git::ResolveConflicts}. The notification opens the
 repository that stopped, even if another repository is active. Remote projects
-keep the upstream inline controls.
+keep the upstream inline controls and do not register the action.
 
-The workspace watches `RepositoryEvent::StatusesChanged` through `GitStore`.
-It reads `merge.operation` and the current unmerged count from the snapshot.
+Each local workspace subscribes to `GitStore` when it opens. The notification
+listener does O(1) work per event and runs no Git commands or file operations.
+On `RepositoryEvent::StatusesChanged`, it reads `merge.operation` and the
+current unmerged count from the snapshot.
 `ConflictsUpdated` describes edits to open buffers, so it would miss a merge
 started in a terminal with no files open. An operation can stop several times.
 Changing `operation_head` invalidates the selected file but does not repeat
@@ -25,12 +27,18 @@ commit. An absent side means deletion.
 
 The editor uses the existing `ConflictSet` and inline controls. **Mark Resolved**
 requires a saved buffer. It checks a text snapshot off the UI thread for
-opening, closing and diff3 base markers, including incomplete blocks that
-`ConflictSet` cannot display. A line of equals signs alone can underline a
-Markdown heading. It checks the file's modification time, path and buffer
-version before calling `stage_entries`, which would otherwise save dirty
-buffers. **Continue** never stages files. It waits for zero unmerged paths and
-no unsaved resolutions. The Git panel's own staging controls remain unchanged.
+opening, closing and diff3 base markers of seven or more characters, even
+without labels. This catches incomplete blocks that `ConflictSet` cannot
+display. A line of equals signs alone can underline a Markdown heading.
+
+The tab checks the file's modification time, path and buffer version before
+calling `stage_entries`, which would otherwise save dirty buffers. The check
+and staging are not atomic: an autosave or external write between the final
+check and the queued `git add` can change what Git stages.
+
+**Continue** never stages files. It waits for zero unmerged paths. Continue,
+Skip and Abort check for unsaved resolutions in the tab and in ordinary
+editors before running. The Git panel's own staging controls remain unchanged.
 
 Upstream files to check during a sync:
 
