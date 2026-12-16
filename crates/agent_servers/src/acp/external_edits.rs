@@ -14,6 +14,7 @@ use multi_buffer::MultiBuffer;
 use project::{Project, ProjectPath};
 use settings::{Settings, SettingsStore};
 use std::{
+    borrow::Cow,
     cell::RefCell,
     path::{Path, PathBuf},
     sync::Arc,
@@ -584,6 +585,7 @@ async fn reconcile(
                     let (text, _, errors) = encoding.decode(&bytes);
                     ensure!(!errors, "invalid text encoding");
                     let mut text = text.into_owned();
+                    drop(bytes);
                     LineEnding::normalize(&mut text);
                     let matches_disk = snapshot.as_rope().chunks().equals_str(&text);
                     let before = if matches_disk && can_attribute {
@@ -686,34 +688,40 @@ async fn patch_edits(
     Ok(())
 }
 
+fn normalized_text(text: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(text);
+    if text.contains('\r') {
+        LineEnding::normalize(text.to_mut());
+    }
+    text
+}
+
 // A mismatch may mean the watcher hasn't delivered the write yet. Only a
 // creation matching the entire file may yield AE1's destructive `None`.
 fn reverse_edits(mut text: String, edits: Vec<Edit>) -> Option<Option<Rope>> {
     for (index, edit) in edits.into_iter().enumerate().rev() {
         let (start, old, new, created) = match edit {
-            Edit::Legacy(diff) => {
-                let mut new = diff.new_text.clone();
-                LineEnding::normalize(&mut new);
+            Edit::Legacy(ref diff) => {
+                let mut new = normalized_text(&diff.new_text);
                 if let Some(rest) = new.strip_prefix('\u{feff}')
                     && text.starts_with(rest)
                 {
-                    if text.contains(&new) {
+                    if text.contains(new.as_ref()) {
                         return None;
                     }
-                    new.remove(0);
+                    new.to_mut().remove(0);
                 }
-                let start = text.find(&new)?;
+                let start = text.find(new.as_ref())?;
                 // Include overlapping matches. A deletion without coordinates
                 // can be placed only if it emptied the file.
                 if let Some(first) = text.get(start..)?.chars().next()
-                    && text.get(start + first.len_utf8()..)?.contains(&new)
+                    && text.get(start + first.len_utf8()..)?.contains(new.as_ref())
                 {
                     return None;
                 }
-                let mut old = diff.old_text.clone().unwrap_or_default();
-                LineEnding::normalize(&mut old);
+                let mut old = normalized_text(diff.old_text.as_deref().unwrap_or_default());
                 if start == 0 && old.starts_with('\u{feff}') {
-                    old.remove(0);
+                    old.to_mut().remove(0);
                 }
                 (start, old, new, diff.old_text.is_none())
             }
@@ -733,7 +741,7 @@ fn reverse_edits(mut text: String, edits: Vec<Edit>) -> Option<Option<Rope>> {
                 if !new.is_empty() && !new.ends_with('\n') && !rest.is_empty() {
                     return None;
                 }
-                (start, old.to_string(), new, created)
+                (start, Cow::Owned(old.to_string()), Cow::Owned(new), created)
             }
         };
         if created {
