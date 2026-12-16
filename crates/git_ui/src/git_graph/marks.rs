@@ -38,6 +38,26 @@ impl GitGraph {
         }
     }
 
+    pub(super) fn comparison_pair(&self, cx: &App) -> Option<[Oid; 2]> {
+        if self.selected_commits().len() != 2 {
+            return None;
+        }
+        let mut selected = self.selected_commits().iter().copied();
+        let (first, second) = (selected.next()?, selected.next()?);
+        let repository = self.get_repository(cx)?;
+        let graph = repository
+            .read(cx)
+            .get_graph_data(self.log_source.clone(), self.log_order)?;
+        let indices = &graph.commit_oid_to_index;
+        let first_is_lower = indices.get(&first)? > indices.get(&second)?;
+        let oldest_first = self.log_order == LogOrder::ReverseChronological;
+        Some(if first_is_lower != oldest_first {
+            [first, second]
+        } else {
+            [second, first]
+        })
+    }
+
     pub(super) fn mark_color(&self, index: usize, cx: &App) -> Option<Hsla> {
         if self.marked_commits.is_empty() {
             return None;

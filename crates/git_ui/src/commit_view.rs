@@ -1,3 +1,5 @@
+mod compare_commits;
+
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::HashMap;
@@ -77,6 +79,7 @@ pub fn init(cx: &mut App) {
 
 pub struct CommitView {
     commit: CommitDetails,
+    comparison: Option<Box<compare_commits::Comparison>>,
     editor: Entity<SplittableEditor>,
     message: Entity<Markdown>,
     message_expanded: bool,
@@ -273,14 +276,15 @@ impl CommitView {
                         pane.update(cx, |pane, cx| {
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                                commit_view.is_some_and(|view| {
+                                    view.read(cx).shows_single_commit(&commit_sha)
+                                })
                             });
                             if let Some(ix) = ix {
                                 let existing = pane
                                     .items()
                                     .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
+                                    .find(|view| view.read(cx).shows_single_commit(&commit_sha))
                                     .unwrap();
 
                                 pane.remove_item(existing.item_id(), false, false, window, cx);
@@ -451,6 +455,7 @@ impl CommitView {
 
         Self {
             commit,
+            comparison: None,
             editor,
             message,
             message_expanded: commit_view_settings.expand_description,
@@ -1336,12 +1341,18 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        if let Some(comparison) = &self.comparison {
+            return comparison.title.clone();
+        }
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
     }
 
     fn tab_tooltip_content(&self, _: &App) -> Option<TabTooltipContent> {
+        if let Some(comparison) = &self.comparison {
+            return Some(TabTooltipContent::Text(comparison.tooltip.clone()));
+        }
         let short_sha = self.commit.sha.get(0..16).unwrap_or(&*self.commit.sha);
         let subject = self.commit.message.split('\n').next().unwrap();
 
@@ -1455,6 +1466,9 @@ impl Item for CommitView {
     where
         Self: Sized,
     {
+        if let Some(view) = self.split_comparison(window, cx) {
+            return Task::ready(Some(view));
+        }
         let file_statuses = self
             .editor
             .read(cx)
@@ -1514,6 +1528,7 @@ impl Item for CommitView {
                 message_scroll_handle: ScrollHandle::new(),
                 multibuffer: self.multibuffer.clone(),
                 commit: self.commit.clone(),
+                comparison: None,
                 stash: self.stash,
                 repository: self.repository.clone(),
                 project: self.project.clone(),
@@ -1537,7 +1552,10 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .map(|view| match &self.comparison {
+                Some(comparison) => view.child(comparison.render_header(cx)),
+                None => view.child(self.render_header(window, cx)),
+            })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),
@@ -1691,7 +1709,7 @@ mod tests {
     use util::path;
     use workspace::MultiWorkspace;
 
-    fn init_test(cx: &mut TestAppContext) {
+    pub(super) fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1703,7 +1721,7 @@ mod tests {
     }
 
     /// Opens a commit view for a commit that modifies `a.txt` and `b.txt`.
-    async fn open_test_commit_view(
+    pub(super) async fn open_test_commit_view(
         file_filter: Option<RepoPath>,
         cx: &mut TestAppContext,
     ) -> (Entity<CommitView>, &mut VisualTestContext) {

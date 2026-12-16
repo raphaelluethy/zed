@@ -8108,6 +8108,7 @@ impl GitPanel {
         let context_menu = commit_context_menu(
             CommitContextMenuData {
                 sha: commit.sha,
+                comparison_pair: None,
                 tag_names: commit.tag_names,
             },
             CommitContextMenuSource::GitPanel,

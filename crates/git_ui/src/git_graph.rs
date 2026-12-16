@@ -2963,6 +2963,7 @@ impl GitGraph {
         let context_menu = commit_context_menu(
             CommitContextMenuData {
                 sha: commit.data.sha,
+                comparison_pair: self.comparison_pair(cx),
                 tag_names: commit
                     .data
                     .tag_names()
