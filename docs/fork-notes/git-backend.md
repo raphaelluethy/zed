@@ -100,12 +100,16 @@ all four rebase methods without queuing jobs.
 
 `rebase_plan(upstream)` resolves the two tips and the checked-out ref, then
 reads `upstream..HEAD` with `rev-list --reverse --topo-order`. It includes
-merge commits so callers can warn about them. `rebase_interactive` refuses to
-flatten merges. Pass the original plan and a separate list of `(Oid, RebaseAction)`
-pairs in replay order. Every commit must appear once, including explicit drops.
-The queued operation recomputes the plan before writing anything. It pins the
-upstream by ID and sets `rebase.missingCommitsCheck=error` so Git also checks
-the replacement todo.
+merge commits so callers can warn about them. Plans over 10,000 commits or
+16 MiB of Git output return `RebasePlanTooLarge` instead of a partial list.
+
+`rebase_interactive` refuses to flatten merges. Pass the original plan and a
+separate list of `(Oid, RebaseAction)` pairs in replay order. Every commit must
+appear once, including explicit drops. Reword messages can use up to 1 MiB each
+and 8 MiB total. The queued job validates the actions before starting Git or
+writing files. One `rev-parse` checks HEAD, the upstream ID and the checked-out
+ref against the plan. The job pins the upstream by ID and sets
+`rebase.missingCommitsCheck=error` so Git also checks the replacement todo.
 
 The sequence editor copies the todo from a quoted environment variable. A
 reword reads the message from `<worktree git dir>/zed-rebase/<run>/<commit ID>`.

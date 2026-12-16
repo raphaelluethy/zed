@@ -2,7 +2,7 @@ use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_FILTER_STDERR_BYTES: u64 = 64 * 1024;
+const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictResolution {
@@ -446,7 +446,7 @@ impl RealGitRepository {
                     .kill_on_drop(true)
                     .spawn()?;
                 let stdout = child.stdout.take().context("git cat-file has no stdout")?;
-                let mut stderr = child.stderr.take().context("git cat-file has no stderr")?;
+                let stderr = child.stderr.take().context("git cat-file has no stderr")?;
                 let mut bytes = Vec::new();
                 let read_stage = async {
                     stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
@@ -459,19 +459,10 @@ impl RealGitRepository {
                     );
                     anyhow::Ok(())
                 };
-                let read_stderr = async {
-                    let mut diagnostic = Vec::new();
-                    (&mut stderr)
-                        .take(MAX_FILTER_STDERR_BYTES)
-                        .read_to_end(&mut diagnostic)
-                        .await?;
-                    // A filter may block on a full pipe before it finishes writing stdout.
-                    futures::io::copy(stderr, &mut futures::io::sink()).await?;
-                    anyhow::Ok(diagnostic)
-                };
-                let (_, diagnostic, status) = futures::try_join!(read_stage, read_stderr, async {
-                    child.status().await.context("waiting for git cat-file")
-                })?;
+                let (_, diagnostic, status) =
+                    futures::try_join!(read_stage, read_diagnostic(stderr), async {
+                        child.status().await.context("waiting for git cat-file")
+                    })?;
                 anyhow::ensure!(
                     status.success(),
                     "git cat-file failed for {path:?} ({status}): {}",
@@ -528,7 +519,42 @@ impl RealGitRepository {
     }
 }
 
+pub(super) async fn read_diagnostic(
+    mut stderr: impl futures::io::AsyncRead + Unpin,
+) -> Result<Vec<u8>> {
+    let mut diagnostic = Vec::new();
+    (&mut stderr)
+        .take(MAX_DIAGNOSTIC_BYTES)
+        .read_to_end(&mut diagnostic)
+        .await?;
+    // A child can block on a full stderr pipe before it finishes writing stdout.
+    futures::io::copy(stderr, &mut futures::io::sink()).await?;
+    Ok(diagnostic)
+}
+
+pub(super) fn decode_git_output(stdout: Vec<u8>) -> String {
+    String::from_utf8(stdout)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
 impl GitBinary {
+    pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
+        let output = self
+            .build_command(arguments)
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            GitBinaryCommandError {
+                stdout: decode_git_output(output.stdout),
+                stderr: decode_git_output(output.stderr),
+                status: output.status,
+            }
+        );
+        Ok(decode_git_output(output.stdout))
+    }
+
     // A gitlink occupies a stage but has no blob to load.
     async fn unmerged_objects(&self, path: &RepoPath) -> Result<SmallVec<[(u8, Option<Oid>); 3]>> {
         anyhow::ensure!(!path.is_empty(), "Expected a file path");

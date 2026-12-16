@@ -1,7 +1,21 @@
-use super::fork_operations::operation_in_progress;
+use super::fork_operations::{decode_git_output, operation_in_progress, read_diagnostic};
 use super::*;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
+
+const MAX_REBASE_PLAN_COMMITS: usize = 10_000;
+const MAX_REBASE_PLAN_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_REWORD_MESSAGE_BYTES: usize = 1024 * 1024;
+const MAX_TOTAL_REWORD_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RebasePlanTooLarge {
+    #[error("Rebase plan exceeds {limit} commits. Choose a smaller range.")]
+    CommitCount { limit: usize },
+    #[error("Rebase plan exceeds {limit} bytes. Choose a smaller range.")]
+    Bytes { limit: u64 },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RebasePlan {
@@ -40,6 +54,7 @@ impl RebasePlan {
         );
         let mut remaining: HashSet<_> = self.commits.iter().map(|commit| commit.sha).collect();
         let mut has_previous = false;
+        let mut total_bytes = 0;
         for (sha, action) in actions {
             anyhow::ensure!(
                 remaining.remove(sha),
@@ -54,6 +69,15 @@ impl RebasePlan {
                     );
                 }
                 RebaseAction::Reword(message) => {
+                    anyhow::ensure!(
+                        message.len() <= MAX_REWORD_MESSAGE_BYTES,
+                        "Reword message for {sha} exceeds {MAX_REWORD_MESSAGE_BYTES} bytes"
+                    );
+                    total_bytes += message.len();
+                    anyhow::ensure!(
+                        total_bytes <= MAX_TOTAL_REWORD_BYTES,
+                        "Combined reword messages exceed {MAX_TOTAL_REWORD_BYTES} bytes at {sha}"
+                    );
                     anyhow::ensure!(
                         !message.trim().is_empty() && !message.contains('\0'),
                         "Invalid reword message for {sha}"
@@ -118,7 +142,14 @@ impl ForkRebase for RealGitRepository {
     fn rebase_plan(&self, upstream: String) -> BoxFuture<'_, Result<RebasePlan>> {
         let git = self.git_binary_in_worktree();
         self.executor
-            .spawn(async move { git?.rebase_plan(upstream).await })
+            .spawn(async move {
+                git?.rebase_plan_with_limits(
+                    upstream,
+                    MAX_REBASE_PLAN_COMMITS,
+                    MAX_REBASE_PLAN_BYTES,
+                )
+                .await
+            })
             .boxed()
     }
 
@@ -132,24 +163,32 @@ impl ForkRebase for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
-                anyhow::ensure!(
-                    git.rebase_plan(plan.upstream.clone()).await? == plan,
-                    "Rebase plan is stale; reload it before rebasing"
-                );
                 plan.validate_actions(&actions)?;
-                let upstream = plan.upstream_oid.to_string();
-                ensure_revision_is_not_an_option(&upstream)?;
-
                 anyhow::ensure!(
                     operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
+                let (head, upstream_oid, head_ref) = git.rebase_tips(&plan.upstream).await?;
+                anyhow::ensure!(
+                    head == plan.head
+                        && upstream_oid == plan.upstream_oid
+                        && head_ref == plan.head_ref,
+                    "Rebase plan is stale; reload it before rebasing"
+                );
+                let upstream = plan.upstream_oid.to_string();
+                ensure_revision_is_not_an_option(&upstream)?;
+
                 git.clear_rebase_files()?;
                 let directory = git.git_directory.join("zed-rebase");
                 let builder = &mut fs::DirBuilder::new();
                 #[cfg(unix)]
                 std::os::unix::fs::DirBuilderExt::mode(builder, 0o700);
-                builder.create(&directory)?;
+                if let Err(error) = builder.create(&directory)
+                    && (error.kind() != ErrorKind::AlreadyExists
+                        || !fs::symlink_metadata(&directory)?.is_dir())
+                {
+                    return Err(error.into());
+                }
                 let _cleanup = util::defer(|| git.cleanup_finished_rebase());
                 let run = Uuid::new_v4();
                 let directory = directory.join(run.to_string());
@@ -176,7 +215,7 @@ impl ForkRebase for RealGitRepository {
                 );
                 command
                     .env("ZED_REBASE_TODO", todo)
-                    .env("GIT_SEQUENCE_EDITOR", r#"cp "$ZED_REBASE_TODO""#);
+                    .env("GIT_SEQUENCE_EDITOR", r#"cp -- "$ZED_REBASE_TODO""#);
                 git.run_operation(command, None).await
             })
             .boxed()
@@ -204,7 +243,7 @@ fn write_todo(directory: &Path, run: Uuid, actions: Vec<(Oid, RebaseAction)>) ->
                 writeln!(
                     todo,
                     "exec dir=$(git rev-parse --git-path 'zed-rebase/{run}') && \
-                     before=$(cat \"$dir/before\") && head=$(git rev-parse HEAD) && \
+                     read -r before < \"$dir/before\" && head=$(git rev-parse HEAD) && \
                      {{ test \"$before\" = \"$head\" || \
                      git commit --amend --allow-empty --cleanup=verbatim -F \"$dir/{sha}\"; }}"
                 )?;
@@ -231,7 +270,7 @@ impl GitBinary {
     pub(super) fn clear_rebase_files(&self) -> Result<()> {
         let directory = self.git_directory.join("zed-rebase");
         match fs::symlink_metadata(&directory) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
             Ok(metadata) => {
                 anyhow::ensure!(metadata.is_dir(), "Expected a directory at {directory:?}")
@@ -246,12 +285,16 @@ impl GitBinary {
                 fs::remove_dir_all(entry.path())?;
             }
         }
-        fs::remove_dir(directory)?;
+        if let Err(error) = fs::remove_dir(directory)
+            && error.kind() != ErrorKind::DirectoryNotEmpty
+        {
+            return Err(error.into());
+        }
         Ok(())
     }
 
-    async fn rebase_plan(&self, upstream: String) -> Result<RebasePlan> {
-        ensure_revision_is_not_an_option(&upstream)?;
+    async fn rebase_tips(&self, upstream: &str) -> Result<(Oid, Oid, String)> {
+        ensure_revision_is_not_an_option(upstream)?;
         // A branch switch or an upstream advance can leave the commit list unchanged.
         let tips = self
             .run_cancellable(&[
@@ -270,23 +313,61 @@ impl GitBinary {
         else {
             bail!("Cannot resolve HEAD and upstream {upstream:?} for rebase");
         };
-        let head: Oid = head.parse()?;
-        let upstream_oid: Oid = target.parse()?;
+        Ok((head.parse()?, target.parse()?, head_ref.into()))
+    }
+
+    pub(super) async fn rebase_plan_with_limits(
+        &self,
+        upstream: String,
+        max_commits: usize,
+        max_bytes: u64,
+    ) -> Result<RebasePlan> {
+        let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream).await?;
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
-        let output = self
-            .run_cancellable(&[
+        let mut child = self
+            .build_command(&[
                 "rev-list",
                 "--reverse",
                 "--topo-order",
+                &format!("--max-count={}", max_commits + 1),
                 "--no-commit-header",
                 "--format=%H%x00%P%x00%s%x00",
                 &range,
                 "--",
             ])
-            .await?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().context("git rev-list has no stdout")?;
+        let stderr = child.stderr.take().context("git rev-list has no stderr")?;
+        let read_plan = async {
+            let mut bytes = Vec::new();
+            stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= max_bytes,
+                RebasePlanTooLarge::Bytes { limit: max_bytes }
+            );
+            anyhow::Ok(bytes)
+        };
+        let (bytes, diagnostic, status) =
+            futures::try_join!(read_plan, read_diagnostic(stderr), async {
+                child.status().await.context("waiting for git rev-list")
+            })?;
+        anyhow::ensure!(
+            status.success(),
+            "git rev-list failed ({status}): {}",
+            String::from_utf8_lossy(&diagnostic)
+        );
+        let output = decode_git_output(bytes);
         let mut commits = Vec::new();
         for record in output.split_terminator("\0\n") {
+            anyhow::ensure!(
+                commits.len() < max_commits,
+                RebasePlanTooLarge::CommitCount { limit: max_commits }
+            );
             let (sha, rest) = record.split_once('\0').context("Missing commit ID")?;
             let (parents, subject) = rest.split_once('\0').context("Missing commit subject")?;
             commits.push(RebaseCommit {
@@ -299,25 +380,8 @@ impl GitBinary {
             upstream,
             upstream_oid,
             head,
-            head_ref: head_ref.into(),
+            head_ref,
             commits: commits.into(),
         })
-    }
-
-    pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
-        let output = self
-            .build_command(arguments)
-            .kill_on_drop(true)
-            .output()
-            .await?;
-        anyhow::ensure!(
-            output.status.success(),
-            GitBinaryCommandError {
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-                status: output.status,
-            }
-        );
-        Ok(String::from_utf8(output.stdout)?)
     }
 }

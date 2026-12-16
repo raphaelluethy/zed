@@ -1,7 +1,7 @@
 use super::*;
 use git::repository::{GitOperation, OperationOutcome, RebaseAction, RebaseCommit, RebasePlan};
 
-pub(super) fn sample_plan() -> RebasePlan {
+fn sample_plan() -> RebasePlan {
     let head = Oid::from_bytes(&[1; 20]).expect("head");
     RebasePlan {
         upstream: "main".into(),
@@ -14,6 +14,48 @@ pub(super) fn sample_plan() -> RebasePlan {
             is_merge: false,
         }]),
     }
+}
+
+#[gpui::test]
+async fn remote_repository_rejects_rebases_without_jobs(cx: &mut TestAppContext) {
+    init_test(cx);
+    let repository = cx.new(|cx| {
+        Repository::remote(
+            RepositoryId(1),
+            Path::new(util::path!("/project")).into(),
+            None,
+            None,
+            PathStyle::local(),
+            ProjectId(1),
+            AnyProtoClient::new(rpc::NoopProtoClient::new()),
+            WeakEntity::new_invalid(),
+            Arc::new(Semaphore::new(MAX_CONCURRENT_OBJECT_READS)),
+            cx,
+        )
+    });
+    let next_job = repository.read_with(cx, |repository, _| repository.job_id);
+    let error = repository
+        .read_with(cx, |repository, cx| {
+            repository.rebase_plan("main".into(), cx)
+        })
+        .await
+        .expect_err("remote rebase plan");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
+    repository.update(cx, |repository, cx| {
+        for receiver in [
+            repository.rebase("topic".into(), cx),
+            repository.rebase_branch("main".into(), "topic".into(), cx),
+            repository.rebase_interactive(sample_plan(), Vec::new(), cx),
+        ] {
+            let error = receiver
+                .now_or_never()
+                .expect("immediate rejection")
+                .expect("receive rejection")
+                .expect_err("remote rebase");
+            assert_eq!(error.to_string(), "Not supported in remote projects");
+        }
+        assert_eq!(repository.job_id, next_job);
+    });
 }
 
 #[gpui::test]

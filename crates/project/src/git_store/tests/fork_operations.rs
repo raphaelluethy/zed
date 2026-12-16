@@ -420,9 +420,6 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         let next_job = repository.job_id;
         assert_eq!(repository.merge.operation, None);
         for receiver in [
-            repository.rebase("topic".into(), cx),
-            repository.rebase_branch("main".into(), "topic".into(), cx),
-            repository.rebase_interactive(super::fork_rebase::sample_plan(), Vec::new(), cx),
             repository.merge("topic".into(), cx),
             repository.cherry_pick(vec!["topic".into()], cx),
             repository.revert(vec!["topic".into()], cx),
@@ -451,13 +448,6 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         }
         assert_eq!(repository.job_id, next_job);
     });
-    let error = repository
-        .read_with(cx, |repository, cx| {
-            repository.rebase_plan("main".into(), cx)
-        })
-        .await
-        .expect_err("remote rebase plan");
-    assert_eq!(error.to_string(), "Not supported in remote projects");
     let error = repository
         .read_with(cx, |repository, cx| {
             repository.load_conflict_stages(repo_path("tracked"), cx)
