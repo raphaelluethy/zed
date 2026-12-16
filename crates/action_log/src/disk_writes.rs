@@ -4,7 +4,7 @@ use futures::channel::oneshot;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Task, WeakEntity};
 use language::{Buffer, BufferEvent};
 use std::sync::Arc;
-use text::{BufferSnapshot, Edit, LineEnding, Patch, Rope};
+use text::{BufferSnapshot, Edit, Patch, Rope};
 
 const MAX_UPDATES: usize = 32;
 const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
@@ -29,7 +29,7 @@ struct PendingWrite {
     version: clock::Global,
     before: Rope,
     initial: bool,
-    sender: oneshot::Sender<bool>,
+    sender: Option<oneshot::Sender<bool>>,
 }
 
 #[derive(Clone)]
@@ -106,23 +106,41 @@ impl ActionLog {
         if !self.record_user_updates {
             return Task::ready(false);
         }
+        if before_text.is_none() {
+            return Task::ready(self.queue_disk_write(buffer, None, expected_version, None, cx));
+        }
+        let (sender, receiver) = oneshot::channel();
+        if !self.queue_disk_write(buffer, before_text, expected_version, Some(sender), cx) {
+            return Task::ready(false);
+        }
+        cx.background_spawn(async move { receiver.await.unwrap_or(false) })
+    }
+
+    fn queue_disk_write(
+        &mut self,
+        buffer: Entity<Buffer>,
+        before_text: Option<Rope>,
+        expected_version: clock::Global,
+        sender: Option<oneshot::Sender<bool>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let current = buffer.read(cx);
         if current.version != expected_version
             || current.saved_version() != &expected_version
             || current.is_dirty()
         {
-            return Task::ready(false);
+            return false;
         }
         let tracked = self.tracked_buffers.get(&buffer);
         let initial = tracked.is_none();
         if !initial && before_text.is_none() {
-            return Task::ready(false);
+            return false;
         }
         if let Some(before) = &before_text {
             let mut remaining = MAX_PENDING_BYTES;
             if let Some(writes) = tracked.and_then(|tracked| tracked.disk_writes.as_ref()) {
                 if writes.pending.len() == MAX_UPDATES {
-                    return Task::ready(false);
+                    return false;
                 }
                 remaining -= writes
                     .pending
@@ -131,17 +149,20 @@ impl ActionLog {
                     .sum::<usize>();
             }
             if before.len() > remaining {
-                return Task::ready(false);
+                return false;
             }
         }
-        if let Some(linked) = &self.linked_action_log {
+        if let Some(linked) = &self.linked_action_log
+            && linked.read(cx).record_user_updates
+        {
             linked.update(cx, |log, cx| {
-                drop(log.agent_wrote_file(
+                log.queue_disk_write(
                     buffer.clone(),
                     before_text.clone(),
                     expected_version.clone(),
+                    None,
                     cx,
-                ));
+                );
             });
         }
 
@@ -158,7 +179,7 @@ impl ActionLog {
                 new: 0..tracked.snapshot.max_point().row + 1,
             }]);
             tracked.schedule_diff_update(ChangeAuthor::Agent, cx);
-            return Task::ready(true);
+            return true;
         };
 
         // Re-registering would reset the version used to protect user edits
@@ -172,10 +193,9 @@ impl ActionLog {
                 writes.reloads.contains(&expected_version) || !writes.history.is_empty()
             })
         {
-            return Task::ready(false);
+            return false;
         }
         let writes = tracked.disk_writes.get_or_insert_default();
-        let (sender, receiver) = oneshot::channel();
         writes.pending.push_back(PendingWrite {
             version: expected_version,
             before: before_text,
@@ -183,7 +203,7 @@ impl ActionLog {
             sender,
         });
         tracked.schedule_diff_update(ChangeAuthor::AgentOnDisk, cx);
-        cx.background_spawn(async move { receiver.await.unwrap_or(false) })
+        true
     }
 
     pub(super) async fn apply_disk_write(
@@ -192,7 +212,7 @@ impl ActionLog {
         snapshot: BufferSnapshot,
         cx: &mut AsyncApp,
     ) -> anyhow::Result<()> {
-        let Some((mut before, initial, history, base)) = this.update(cx, |log, _| {
+        let Some((before, initial, history, base)) = this.update(cx, |log, _| {
             let tracked = log.tracked_buffers.get_mut(buffer)?;
             let writes = tracked.disk_writes.as_mut()?;
             let write = writes.pending.front()?;
@@ -220,16 +240,22 @@ impl ActionLog {
             .background_spawn({
                 let history = history.clone();
                 async move {
-                    if before.chunks().any(|chunk| chunk.contains('\r')) {
-                        let mut text = before.to_string();
-                        LineEnding::normalize(&mut text);
-                        before = Rope::from(text);
+                    let normalized = normalize_line_endings(&before);
+                    if initial {
+                        let (text, original) = match normalized {
+                            Some(text) => {
+                                let original = Rope::from(text.as_str());
+                                (text, original)
+                            }
+                            None => (before.to_string(), before),
+                        };
+                        return Some((0, Arc::from(text), original));
                     }
-                    let (index, original) = if initial {
-                        (0, before)
-                    } else {
-                        base_before_reload(&history, &before, &base)?
-                    };
+                    let (index, original) =
+                        base_before_reload(&history, &base, |old| match &normalized {
+                            Some(text) => old.chunks().equals_str(text),
+                            None => same_text(&before, old),
+                        })?;
                     Some((index, Arc::from(original.to_string()), original))
                 }
             })
@@ -264,7 +290,9 @@ impl ActionLog {
                 cx,
             )
             .await?;
-            sender.send(true).ok();
+            if let Some(sender) = sender {
+                sender.send(true).ok();
+            }
         }
         Ok(())
     }
@@ -328,10 +356,33 @@ impl TrackedBuffer {
     }
 }
 
+fn normalize_line_endings(before: &Rope) -> Option<String> {
+    if !before.chunks().any(|chunk| chunk.contains('\r')) {
+        return None;
+    }
+    let mut text = String::with_capacity(before.len());
+    let mut previous_ended_with_cr = false;
+    for chunk in before.chunks() {
+        let mut rest = if previous_ended_with_cr {
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        };
+        while let Some((prefix, suffix)) = rest.split_once('\r') {
+            text.push_str(prefix);
+            text.push('\n');
+            rest = suffix.strip_prefix('\n').unwrap_or(suffix);
+        }
+        text.push_str(rest);
+        previous_ended_with_cr = chunk.ends_with('\r');
+    }
+    Some(text)
+}
+
 fn base_before_reload(
     history: &VecDeque<UserUpdate>,
-    before: &Rope,
     base: &Rope,
+    matches_before: impl Fn(&Rope) -> bool,
 ) -> Option<(usize, Rope)> {
     let mut expected = base;
     for (index, update) in history.iter().enumerate().rev() {
@@ -339,7 +390,7 @@ fn base_before_reload(
         if !same_text(expected, &update.base_after) {
             break;
         }
-        if same_text(before, &update.text_before) {
+        if matches_before(&update.text_before) {
             return Some((index, update.base_before.clone()));
         }
         expected = &update.base_before;
@@ -348,7 +399,31 @@ fn base_before_reload(
 }
 
 fn same_text(left: &Rope, right: &Rope) -> bool {
-    left.len() == right.len() && left.chars().eq(right.chars())
+    if left.summary() != right.summary() {
+        return false;
+    }
+    // The same text can have different chunk boundaries after editing.
+    let mut right_chunks = right.bytes_in_range(0..right.len());
+    let mut remaining: &[u8] = &[];
+    for mut chunk in left.bytes_in_range(0..left.len()) {
+        while !chunk.is_empty() {
+            if remaining.is_empty() {
+                let Some(next) = right_chunks.next() else {
+                    return false;
+                };
+                remaining = next;
+            }
+            let length = chunk.len().min(remaining.len());
+            let (left, left_rest) = chunk.split_at(length);
+            let (right, right_rest) = remaining.split_at(length);
+            if !std::ptr::eq(left, right) && left != right {
+                return false;
+            }
+            chunk = left_rest;
+            remaining = right_rest;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -753,10 +828,12 @@ mod tests {
 
     #[gpui::test]
     async fn test_crlf_reload(cx: &mut TestAppContext) {
-        let original = "first\r\nsecond\r\nlast\r\n";
-        let (fs, buffer, log) = tracked_file(original, cx).await;
-        reload(&fs, "first\r\nchanged\r\nlast\r\n", cx).await;
-        assert!(report(&log, &buffer, Some(original), cx).await);
+        // Split the first CRLF across two rope chunks.
+        let first_line = "x".repeat(127);
+        let original = format!("{first_line}\r\nsecond\r\nlast\r\n");
+        let (fs, buffer, log) = tracked_file(&original, cx).await;
+        reload(&fs, &format!("{first_line}\r\nchanged\r\nlast\r\n"), cx).await;
+        assert!(report(&log, &buffer, Some(&original), cx).await);
         log.update(cx, |log, cx| log.reject_all_edits(None, cx))
             .await;
         cx.run_until_parked();
@@ -769,10 +846,34 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_match_across_different_chunk_boundaries(cx: &mut TestAppContext) {
+        let original = "é".repeat(200);
+        let (fs, buffer, log) = tracked_file(&original, cx).await;
+        reload(&fs, "changed", cx).await;
+        let mut before = Rope::from("é".repeat(48));
+        before.push(&"é".repeat(152));
+        let mut wrong = before.clone();
+        wrong.replace(256..258, "è");
+        assert_eq!(before.summary(), wrong.summary());
+        for (text, expected) in [(wrong, false), (before, true)] {
+            let accepted = log
+                .update(cx, |log, cx| {
+                    log.agent_wrote_file(buffer.clone(), Some(text), buffer.read(cx).version(), cx)
+                })
+                .await;
+            assert_eq!(accepted, expected);
+        }
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), original);
+    }
+
+    #[gpui::test]
     async fn test_untracked_crlf_partial_keep(cx: &mut TestAppContext) {
         let (_, buffer, log) = setup("one\r\nmiddle\r\nthree\r\n", cx).await;
         log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
-        assert!(report(&log, &buffer, Some("1\r\nmiddle\r\n3\r\n"), cx).await);
+        assert!(report(&log, &buffer, Some("1\r\nmiddle\r3\r\n"), cx).await);
         log.update(cx, |log, cx| {
             log.keep_edits_in_range(buffer.clone(), 0..1, None, cx)
         });
