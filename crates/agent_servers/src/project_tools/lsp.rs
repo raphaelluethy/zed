@@ -178,6 +178,9 @@ impl LspQuery {
                     }
                 }
             });
+            if output.text.is_empty() {
+                return Ok("No cached project diagnostics".into());
+            }
             return Ok(format!("Cached project diagnostics\n{}", output.finish()));
         }
 
