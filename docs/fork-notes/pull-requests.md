@@ -19,9 +19,14 @@ Upstream files to check during a sync:
 The upstream avatar client builds `api.{host}`, uses `GITHUB_TOKEN` for any
 host and follows redirects. The separate pull request client preserves the
 enterprise origin and uses `/api/v3/`. Only public GitHub gets the environment
-fallback. The client refuses redirects and cross-origin pagination links.
-For a nonstandard scheme or port, configure the provider's base URL explicitly.
+fallback. The client requires HTTPS except on `localhost`, `127.0.0.1` and
+`::1`. For a custom port, configure the provider's base URL explicitly.
 Upstream `Github::from_remote_url` infers only the hostname and assumes HTTPS.
+
+To support renamed private repositories, the client sends authorization on up
+to three redirects within the same API origin and path. It rejects redirects
+and pagination links outside that boundary. It limits each response body to
+16 MiB on success and 64 KiB on error.
 
 Each collection returns one page per call. Pass `next_page` back with the same
 request and the current account's token. Checks load one page each of check

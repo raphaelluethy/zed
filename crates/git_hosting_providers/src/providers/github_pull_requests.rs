@@ -1,7 +1,10 @@
 #[cfg(test)]
 mod tests;
 
-use std::time::Duration;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
@@ -18,10 +21,14 @@ use http_client::{
     http::{HeaderMap, HeaderValue, header},
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use url::Url;
+use url::{Host, Url};
 use urlencoding::encode;
 
 use super::Github;
+
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 3;
 
 struct GithubApi<'a> {
     client: &'a dyn HttpClient,
@@ -33,21 +40,34 @@ struct GithubApi<'a> {
 impl<'a> GithubApi<'a> {
     fn new(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
         let instance = provider.base_url();
+        let loopback = matches!(
+            instance.host(),
+            Some(
+                Host::Domain("localhost")
+                    | Host::Ipv4(Ipv4Addr::LOCALHOST)
+                    | Host::Ipv6(Ipv6Addr::LOCALHOST)
+            )
+        );
         ensure!(
-            matches!(instance.scheme(), "http" | "https")
+            (instance.scheme() == "https" || (instance.scheme() == "http" && loopback))
                 && instance.has_host()
                 && instance.username().is_empty()
                 && instance.password().is_none(),
             "Invalid GitHub instance URL"
         );
-        let public = instance.host_str() == Some("github.com") && instance.port().is_none();
+        let public = instance.scheme() == "https"
+            && instance.host_str() == Some("github.com")
+            && instance.port().is_none();
         let base = if public {
             Url::parse("https://api.github.com/")?
         } else {
             instance.join("/api/v3/")?
         };
+        let token = token.filter(|token| !token.trim().is_empty());
         let fallback = if public && token.is_none() {
-            std::env::var("GITHUB_TOKEN").ok()
+            std::env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|token| !token.trim().is_empty())
         } else {
             None
         };
@@ -68,6 +88,7 @@ impl<'a> GithubApi<'a> {
     }
 
     fn repository(&self, remote: &ParsedGitRemote, path: &str) -> Result<Url> {
+        validate_repository(remote)?;
         Ok(self.base.join(&format!(
             "repos/{}/{}/{path}",
             encode(&remote.owner),
@@ -75,22 +96,82 @@ impl<'a> GithubApi<'a> {
         ))?)
     }
 
-    async fn get<T: DeserializeOwned>(&self, url: &Url) -> Result<(T, HeaderMap)> {
+    fn validate_url(&self, url: &Url) -> Result<()> {
         ensure!(
-            url.path().starts_with(self.base.path()),
-            "Request outside the GitHub API path"
+            url.scheme() == self.base.scheme()
+                && url.authority() == self.base.authority()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().starts_with(self.base.path()),
+            "Refusing a URL outside the GitHub API base"
         );
-        let mut request = Request::get(url.as_str())
-            .follow_redirects(RedirectPolicy::NoFollow)
-            .header(header::ACCEPT, "application/vnd.github+json");
-        if let Some(authorization) = &self.authorization {
-            request = request.header(header::AUTHORIZATION, authorization);
+        Ok(())
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        endpoint: &Url,
+        cursor: Option<&PageCursor>,
+    ) -> Result<(T, HeaderMap, Url)> {
+        let mut url = match cursor {
+            Some(cursor) => cursor
+                .url_for(endpoint)
+                .context("Page belongs to a different request")?,
+            None => endpoint,
         }
-        let response = self.client.send(request.body(AsyncBody::empty())?).await?;
-        let (parts, mut body) = response.into_parts();
+        .clone();
+        let mut redirects = 0;
+        let (parts, body) = loop {
+            self.validate_url(&url)?;
+            let mut request = Request::get(url.as_str())
+                .follow_redirects(RedirectPolicy::NoFollow)
+                .header(header::ACCEPT, "application/vnd.github+json");
+            if let Some(authorization) = &self.authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let response = self.client.send(request.body(AsyncBody::empty())?).await?;
+            if !matches!(
+                response.status(),
+                HttpStatus::MOVED_PERMANENTLY
+                    | HttpStatus::FOUND
+                    | HttpStatus::SEE_OTHER
+                    | HttpStatus::TEMPORARY_REDIRECT
+                    | HttpStatus::PERMANENT_REDIRECT
+            ) {
+                break response.into_parts();
+            }
+            ensure!(redirects < MAX_REDIRECTS, "Too many GitHub redirects");
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .context("Missing GitHub redirect location")?
+                .to_str()?;
+            url = url.join(location)?;
+            url.set_fragment(None);
+            redirects += 1;
+        };
+        let limit = if parts.status.is_success() {
+            MAX_RESPONSE_BYTES
+        } else {
+            MAX_ERROR_BYTES
+        };
         let mut bytes = Vec::new();
-        body.read_to_end(&mut bytes).await?;
+        body.take(limit as u64 + 1).read_to_end(&mut bytes).await?;
+        ensure!(
+            bytes.len() <= limit,
+            "GitHub response exceeds {limit} bytes"
+        );
         if !parts.status.is_success() {
+            // Search rejects inaccessible repositories and out-of-range pages with the same status.
+            if parts.status == HttpStatus::UNPROCESSABLE_ENTITY
+                && cursor.is_none()
+                && endpoint.path().strip_prefix(self.base.path()) == Some("search/issues")
+            {
+                return Err(PullRequestError::NotFound {
+                    host: self.host.clone(),
+                }
+                .into());
+            }
             return Err(response_error(
                 &self.host,
                 parts.status,
@@ -100,7 +181,7 @@ impl<'a> GithubApi<'a> {
         }
         let value = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid GitHub response for {}", url.path()))?;
-        Ok((value, parts.headers))
+        Ok((value, parts.headers, url))
     }
 
     async fn page<T: DeserializeOwned>(
@@ -108,18 +189,25 @@ impl<'a> GithubApi<'a> {
         endpoint: &Url,
         cursor: Option<&PageCursor>,
     ) -> Result<(T, Option<PageCursor>)> {
-        let url = match cursor {
-            Some(cursor) => cursor
-                .url_for(endpoint)
-                .context("Page belongs to a different request")?,
-            None => endpoint,
-        };
-        let (page, headers) = self.get(url).await?;
-        let next = next_link(&headers, url)?
-            .map(|next| PageCursor::new(endpoint.clone(), next))
+        let (page, headers, url) = self.get(endpoint, cursor).await?;
+        let next = next_link(&headers, &url)?
+            .map(|next| {
+                self.validate_url(&next)?;
+                PageCursor::new(endpoint.clone(), next)
+            })
             .transpose()?;
         Ok((page, next))
     }
+}
+
+fn validate_repository(remote: &ParsedGitRemote) -> Result<()> {
+    for name in [remote.owner.as_ref(), remote.repo.as_ref()] {
+        ensure!(
+            !matches!(name, "" | "." | "..") && !name.contains(char::is_whitespace),
+            "Invalid GitHub repository owner or name"
+        );
+    }
+    Ok(())
 }
 
 fn next_link(headers: &HeaderMap, current: &Url) -> Result<Option<Url>> {
@@ -128,13 +216,16 @@ fn next_link(headers: &HeaderMap, current: &Url) -> Result<Option<Url>> {
             let (target, parameters) =
                 link.split_once('>').context("Invalid GitHub Link header")?;
             for parameter in parameters.trim_end().trim_end_matches(',').split(';') {
-                if let Some(relations) = parameter.trim().strip_prefix("rel=")
+                if let Some((name, relations)) = parameter.split_once('=')
+                    && name.trim().eq_ignore_ascii_case("rel")
                     && relations
+                        .trim()
                         .trim_matches('"')
                         .split_ascii_whitespace()
-                        .any(|relation| relation == "next")
+                        .any(|relation| relation.eq_ignore_ascii_case("next"))
                 {
-                    let next = current.join(target)?;
+                    let mut next = current.join(target)?;
+                    next.set_fragment(None);
                     ensure!(&next != current, "Repeated GitHub pagination link");
                     return Ok(Some(next));
                 }
@@ -187,7 +278,17 @@ fn response_error(
             host: host.to_owned(),
             retry_after: retry_after
                 .and_then(|value| value.to_str().ok()?.parse().ok())
-                .map(Duration::from_secs),
+                .map(Duration::from_secs)
+                .or_else(|| {
+                    let reset = headers
+                        .get("x-ratelimit-reset")?
+                        .to_str()
+                        .ok()?
+                        .parse()
+                        .ok()?;
+                    let reset = UNIX_EPOCH.checked_add(Duration::from_secs(reset))?;
+                    Some(reset.duration_since(SystemTime::now()).unwrap_or_default())
+                }),
         }
         .into();
     }
@@ -278,6 +379,7 @@ impl PullRequestHost for Github {
                 items: Vec<Pull>,
                 incomplete_results: bool,
             }
+            validate_repository(remote)?;
             let mut query = format!("repo:{}/{} is:pr", remote.owner, remote.repo);
             if filter.state != StateFilter::All {
                 query.push_str(&format!(" is:{state}"));
@@ -341,7 +443,7 @@ impl PullRequestHost for Github {
 
         let api = GithubApi::new(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}"))?;
-        let (detail, _) = api.get::<Detail>(&endpoint).await?;
+        let (detail, _, _) = api.get::<Detail>(&endpoint, None).await?;
         let head = detail
             .pull
             .head
@@ -400,6 +502,7 @@ impl PullRequestHost for Github {
                     "added" => StatusCode::Added,
                     "removed" => StatusCode::Deleted,
                     "renamed" => StatusCode::Renamed,
+                    // GitHub's "changed" includes mode-only changes that keep the file type.
                     "modified" | "changed" => StatusCode::Modified,
                     "copied" => StatusCode::Copied,
                     "unchanged" => StatusCode::Unmodified,
@@ -600,9 +703,10 @@ impl PullRequestHost for Github {
                 name: run.name,
                 state: match (run.status.as_str(), run.conclusion.as_deref()) {
                     ("completed", Some("success")) => CheckState::Succeeded,
-                    ("completed", Some("failure" | "timed_out" | "startup_failure")) => {
-                        CheckState::Failed
-                    }
+                    (
+                        "completed",
+                        Some("failure" | "timed_out" | "startup_failure" | "action_required"),
+                    ) => CheckState::Failed,
                     ("completed", _) => CheckState::Neutral,
                     _ => CheckState::Pending,
                 },
@@ -629,7 +733,7 @@ impl PullRequestHost for Github {
         client: &dyn HttpClient,
     ) -> Result<SharedString> {
         let api = GithubApi::new(self, token, client)?;
-        let (user, _) = api.get::<User>(&api.base.join("user")?).await?;
+        let (user, _, _) = api.get::<User>(&api.base.join("user")?, None).await?;
         Ok(user.login)
     }
 }

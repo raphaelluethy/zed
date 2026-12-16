@@ -187,6 +187,8 @@ impl PageCursor {
 /// providers must not retain them between requests, including page loads.
 #[async_trait]
 pub trait PullRequestHost: Send + Sync {
+    /// GitHub uses search for author and review-request filters, limiting each
+    /// query to 1,000 results across all pages.
     async fn list_pull_requests(
         &self,
         remote: &ParsedGitRemote,

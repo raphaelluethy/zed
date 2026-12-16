@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -27,28 +27,36 @@ fn remote() -> ParsedGitRemote {
 #[test]
 fn token_scope_and_enterprise_origin() -> Result<()> {
     // Changing the process environment would race the other HTTP tests.
-    if env::var("GITHUB_TOKEN").as_deref() != Ok("fake-public-token") {
-        let output = block_on(
-            util::command::new_command(env::current_exe()?)
-                .arg("token_scope_and_enterprise_origin")
-                .env("GITHUB_TOKEN", "fake-public-token")
-                .output(),
-        )?;
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{output:?}"
-        );
+    if env::var_os("TEST_GITHUB_TOKEN_SCOPE").is_none() {
+        for fallback in ["fake-public-token", "", "   "] {
+            let output = block_on(
+                util::command::new_command(env::current_exe()?)
+                    .arg("token_scope_and_enterprise_origin")
+                    .env("TEST_GITHUB_TOKEN_SCOPE", "1")
+                    .env("GITHUB_TOKEN", fallback)
+                    .output(),
+            )?;
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        }
         return Ok(());
     }
 
     let public = Github::public_instance();
-    let enterprise = Github::new("GitHub", "http://github.example:8080/ui/".parse()?);
-    for (provider, token, endpoint, expected_auth) in [
+    let enterprise = Github::new("GitHub", "https://github.example:8080/ui/".parse()?);
+    let fallback =
+        (env::var("GITHUB_TOKEN")? == "fake-public-token").then_some("Bearer fake-public-token");
+    for (provider, token, endpoint, expected_authorization) in [
+        (&public, None, "https://api.github.com/user", fallback),
+        (&public, Some(""), "https://api.github.com/user", fallback),
         (
             &public,
-            None,
+            Some("   "),
             "https://api.github.com/user",
-            Some("Bearer fake-public-token"),
+            fallback,
         ),
         (
             &public,
@@ -59,13 +67,13 @@ fn token_scope_and_enterprise_origin() -> Result<()> {
         (
             &enterprise,
             None,
-            "http://github.example:8080/api/v3/user",
+            "https://github.example:8080/api/v3/user",
             None,
         ),
         (
             &enterprise,
             Some("private"),
-            "http://github.example:8080/api/v3/user",
+            "https://github.example:8080/api/v3/user",
             Some("Bearer private"),
         ),
     ] {
@@ -77,7 +85,7 @@ fn token_scope_and_enterprise_origin() -> Result<()> {
                     .get(header::AUTHORIZATION)
                     .map(|value| value.to_str())
                     .transpose()?,
-                expected_auth
+                expected_authorization
             );
             Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#)))
         });
@@ -91,40 +99,56 @@ fn token_scope_and_enterprise_origin() -> Result<()> {
 }
 
 #[test]
-fn redirects_and_pagination_cannot_forward_credentials() -> Result<()> {
-    let provider = Github::public_instance();
-    let host = provider.pull_requests().context("GitHub API")?;
-    for (status, name, value) in [
-        (302, header::LOCATION, "https://other.example/reviews"),
-        (
-            200,
-            header::LINK,
-            r#"<https://other.example/reviews>; rel="next""#,
-        ),
-        (
-            200,
-            header::LINK,
-            r#"<http://api.github.com/reviews>; rel="next""#,
-        ),
-        (
-            200,
-            header::LINK,
-            r#"<https://api.github.com:8443/reviews>; rel="next""#,
-        ),
-        (
-            200,
-            header::LINK,
-            r#"<https://user@api.github.com/reviews>; rel="next""#,
-        ),
+fn allows_http_only_for_local_instances() -> Result<()> {
+    for instance in [
+        "http://github.example",
+        "http://github.com",
+        "http://localhost.example",
     ] {
-        let client = FakeHttpClient::create(move |request| {
-            let name = name.clone();
-            async move {
+        let provider = Github::new("GitHub", instance.parse()?);
+        let host = provider.pull_requests().context("GitHub API")?;
+        let client = FakeHttpClient::create(|_| async { anyhow::bail!("unexpected HTTP request") });
+        let error = block_on(host.authenticated_login(Some("private"), client.as_ref()))
+            .expect_err("insecure instance");
+        assert_eq!(error.to_string(), "Invalid GitHub instance URL");
+    }
+    for instance in [
+        "http://127.0.0.1:8080",
+        "http://[::1]:8080",
+        "http://localhost:8080",
+    ] {
+        let provider = Github::new("GitHub", instance.parse()?);
+        let host = provider.pull_requests().context("GitHub API")?;
+        let client = FakeHttpClient::create(move |request| async move {
+            assert_eq!(request.uri().to_string(), format!("{instance}/api/v3/user"));
+            Ok(Response::new(AsyncBody::from(r#"{"login":"local"}"#)))
+        });
+        assert_eq!(
+            block_on(host.authenticated_login(None, client.as_ref()))?,
+            "local"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn redirects_and_pagination_cannot_forward_credentials() -> Result<()> {
+    let provider = Github::new("Work", "https://code.example".parse()?);
+    let host = provider.pull_requests().context("GitHub API")?;
+    for target in [
+        "https://other.example/api/v3/reviews",
+        "http://code.example/api/v3/reviews",
+        "https://code.example:8443/api/v3/reviews",
+        "https://user@code.example/api/v3/reviews",
+        "/api/v30/reviews",
+        "/api/v3/../reviews",
+    ] {
+        for redirect in [true, false] {
+            let client = FakeHttpClient::create(move |request| async move {
                 assert_eq!(
-                    request.uri().authority().context("authority")?,
-                    "api.github.com"
+                    request.uri(),
+                    "https://code.example/api/v3/repos/octo/tools/pulls/42/reviews?per_page=100"
                 );
-                assert_eq!(request.uri().scheme_str(), Some("https"));
                 assert_eq!(
                     request
                         .headers()
@@ -136,15 +160,179 @@ fn redirects_and_pagination_cannot_forward_credentials() -> Result<()> {
                     request.extensions().get::<RedirectPolicy>(),
                     Some(&RedirectPolicy::NoFollow)
                 );
+                let response = if redirect {
+                    Response::builder()
+                        .status(302)
+                        .header(header::LOCATION, target)
+                } else {
+                    Response::builder().header(header::LINK, format!(r#"<{target}>; rel="next""#))
+                };
+                Ok(response.body(AsyncBody::from("[]"))?)
+            });
+            let error =
+                block_on(host.reviews(&remote(), 42, None, Some("private"), client.as_ref()))
+                    .expect_err("unsafe target");
+            assert_eq!(
+                error.to_string(),
+                "Refusing a URL outside the GitHub API base"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn follows_renames_and_resolves_links_against_the_final_url() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(
+            request.extensions().get::<RedirectPolicy>(),
+            Some(&RedirectPolicy::NoFollow)
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get(header::AUTHORIZATION)
+                .context("token")?,
+            "Bearer private"
+        );
+        let response = match request.uri().path_and_query().context("path")?.as_str() {
+            "/repos/octo/tools/pulls/42/reviews?per_page=100" => {
+                Response::builder().status(301).header(
+                    header::LOCATION,
+                    "https://api.github.com/repositories/9/pulls/42/reviews",
+                )
+            }
+            "/repositories/9/pulls/42/reviews" => Response::builder()
+                .status(307)
+                .header(header::LOCATION, "?page=1"),
+            "/repositories/9/pulls/42/reviews?page=1" => {
+                Response::builder().header(header::LINK, r#"<?page=2>; REL="Next""#)
+            }
+            "/repositories/9/pulls/42/reviews?page=2" => Response::builder(),
+            path => anyhow::bail!("unexpected request to {path}"),
+        };
+        Ok(response.body(AsyncBody::from("[]"))?)
+    });
+    let first = block_on(host.reviews(&remote(), 42, None, Some("private"), client.as_ref()))?;
+    let cursor = first.next_page.context("relative next link")?;
+    let second = block_on(host.reviews(
+        &remote(),
+        42,
+        Some(&cursor),
+        Some("private"),
+        client.as_ref(),
+    ))?;
+    assert!(second.next_page.is_none());
+    Ok(())
+}
+
+#[test]
+fn stops_redirect_loops_and_repeated_pages() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let client = FakeHttpClient::create({
+        let calls = calls.clone();
+        move |_| {
+            let count = calls.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert!(count < 4);
+                Ok(Response::builder()
+                    .status(301)
+                    .header(header::LOCATION, "?again")
+                    .body(AsyncBody::empty())?)
+            }
+        }
+    });
+    let error = block_on(host.authenticated_login(Some("test"), client.as_ref()))
+        .expect_err("redirect loop");
+    assert_eq!(error.to_string(), "Too many GitHub redirects");
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    let client = FakeHttpClient::create(|_| async {
+        Ok(Response::builder().status(301).body(AsyncBody::empty())?)
+    });
+    let error = block_on(host.authenticated_login(Some("test"), client.as_ref()))
+        .expect_err("missing location");
+    assert_eq!(error.to_string(), "Missing GitHub redirect location");
+    let client = FakeHttpClient::create(|_| async {
+        Ok(Response::builder()
+            .header(header::LINK, "<?per_page=100>; rel=next")
+            .body(AsyncBody::from("[]"))?)
+    });
+    let error = block_on(host.reviews(&remote(), 42, None, Some("test"), client.as_ref()))
+        .expect_err("same page");
+    assert_eq!(error.to_string(), "Repeated GitHub pagination link");
+    Ok(())
+}
+
+#[test]
+fn bounds_success_and_error_bodies() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    for (status, limit) in [(200, 16 * 1024 * 1024), (500, 64 * 1024)] {
+        for size in [limit, limit + 1] {
+            let client = FakeHttpClient::create(move |_| async move {
+                let mut body = br#"{"login":"alice","message":"error"}"#.to_vec();
+                body.resize(size, b' ');
                 Ok(Response::builder()
                     .status(status)
-                    .header(name, value)
-                    .body(AsyncBody::from("[]"))?)
+                    .body(AsyncBody::from(body))?)
+            });
+            let result = block_on(host.authenticated_login(Some("test"), client.as_ref()));
+            if size > limit {
+                assert_eq!(
+                    result.expect_err("oversized response").to_string(),
+                    format!("GitHub response exceeds {limit} bytes")
+                );
+            } else if status == 200 {
+                assert_eq!(result?, "alice");
+            } else {
+                assert!(
+                    result
+                        .expect_err("server error")
+                        .to_string()
+                        .ends_with(": error")
+                );
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn uses_rate_limit_reset_unless_retry_after_is_available() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let start = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let reset = start.as_secs() + 120;
+    for (timestamp, retry) in [(reset, None), (0, None), (reset, Some(15))] {
+        let client = FakeHttpClient::create(move |_| async move {
+            let mut response = Response::builder()
+                .status(403)
+                .header("x-ratelimit-remaining", "0")
+                .header("x-ratelimit-reset", timestamp);
+            if let Some(seconds) = retry {
+                response = response.header(header::RETRY_AFTER, seconds);
+            }
+            Ok(response.body(AsyncBody::empty())?)
         });
-        assert!(
-            block_on(host.reviews(&remote(), 42, None, Some("private"), client.as_ref())).is_err()
-        );
+        let error = block_on(host.authenticated_login(Some("test"), client.as_ref()))
+            .expect_err("rate limit");
+        let PullRequestError::RateLimited {
+            retry_after: Some(delay),
+            ..
+        } = error.downcast()?
+        else {
+            anyhow::bail!("expected a retry interval");
+        };
+        if timestamp == reset && retry.is_none() {
+            let end = SystemTime::now().duration_since(UNIX_EPOCH)?;
+            assert!((start + delay..=end + delay).contains(&Duration::from_secs(reset)));
+        } else {
+            assert_eq!(delay, Duration::from_secs(retry.unwrap_or_default()));
+        }
     }
     Ok(())
 }
@@ -241,7 +429,9 @@ fn loads_three_file_pages_on_demand_with_fresh_credentials() -> Result<()> {
                 );
                 let file = json!([{
                     "filename": format!("new/{page}.rs"), "previous_filename": "old.rs",
-                    "status": "renamed", "additions": 4, "deletions": 3, "sha": HEAD
+                    "status": "renamed", "additions": 4, "deletions": 3, "sha": HEAD, "patch": "+new"
+                }, {
+                    "filename": "script", "status": "changed", "additions": 0, "deletions": 0
                 }]);
                 Ok(Response::builder()
                     .header(header::LINK, link)
@@ -264,21 +454,24 @@ fn loads_three_file_pages_on_demand_with_fresh_credentials() -> Result<()> {
         assert_eq!(file.previous_path, Some(RepoPath::new("old.rs")?));
         assert_eq!(file.blob_id, Some(HEAD.parse()?));
         assert_eq!(file.status, StatusCode::Renamed);
+        assert_eq!(file.diff_stat.added, 4);
         assert_eq!(file.diff_stat.deleted, 3);
-        assert!(file.patch.is_none());
+        assert_eq!(file.patch.as_deref(), Some("+new"));
+        let script = page.items.last().context("mode-only change")?;
+        assert_eq!(script.status, StatusCode::Modified);
+        assert!(script.patch.is_none());
         cursor = page.next_page;
         assert_eq!(cursor.is_some(), index < 2);
         if let Some(cursor) = &cursor {
-            assert!(
-                block_on(host.pull_request_files(
-                    &remote(),
-                    43,
-                    Some(cursor),
-                    Some("other"),
-                    client.as_ref()
-                ))
-                .is_err()
-            );
+            let error = block_on(host.pull_request_files(
+                &remote(),
+                43,
+                Some(cursor),
+                Some("other"),
+                client.as_ref(),
+            ))
+            .expect_err("different pull request");
+            assert_eq!(error.to_string(), "Page belongs to a different request");
         }
     }
     Ok(())
@@ -329,6 +522,15 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
         client.as_ref(),
     ))?;
     let summary = first.items.first().context("open pull")?;
+    assert_eq!(summary.pull_request.number, 1);
+    assert_eq!(
+        summary.pull_request.url.as_str(),
+        "https://github.com/octo/tools/pull/1"
+    );
+    assert_eq!(summary.title, "Fix the build");
+    assert_eq!(summary.author.as_deref(), Some("Alice"));
+    assert_eq!(summary.updated_at, "2026-11-12T15:23:00Z");
+    assert_eq!(summary.state, PullRequestState::Open);
     assert_eq!(summary.head_sha, Some(HEAD.parse()?));
     assert!(summary.draft);
     let filter = PullRequestFilter {
@@ -340,8 +542,111 @@ fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Resu
         block_on(host.list_pull_requests(&remote(), &filter, None, Some("test"), client.as_ref()))?;
     let summary = filtered.items.first().context("match")?;
     assert_eq!(summary.pull_request.number, 3);
+    assert_eq!(
+        summary.pull_request.url.as_str(),
+        "https://github.com/octo/tools/pull/3"
+    );
+    assert_eq!(summary.title, "Fix the build");
+    assert_eq!(summary.author.as_deref(), Some("Alice"));
+    assert_eq!(summary.updated_at, "2026-11-12T15:23:00Z");
+    assert!(!summary.draft);
     assert_eq!(summary.state, PullRequestState::Merged);
     assert!(summary.head_sha.is_none());
+    Ok(())
+}
+
+#[test]
+fn validates_repository_names_before_listing_or_searching() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    let client = FakeHttpClient::create(|_| async { anyhow::bail!("unexpected request") });
+    for name in ["", ".", "..", "a b", "a\tb"] {
+        for remote in [
+            ParsedGitRemote {
+                owner: name.into(),
+                ..remote()
+            },
+            ParsedGitRemote {
+                repo: name.into(),
+                ..remote()
+            },
+        ] {
+            for author in [None, Some("alice".into())] {
+                let filter = PullRequestFilter {
+                    author,
+                    ..Default::default()
+                };
+                let error = block_on(host.list_pull_requests(
+                    &remote,
+                    &filter,
+                    None,
+                    Some("test"),
+                    client.as_ref(),
+                ))
+                .expect_err("invalid name");
+                assert_eq!(error.to_string(), "Invalid GitHub repository owner or name");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn distinguishes_inaccessible_search_from_incomplete_and_out_of_range_results() -> Result<()> {
+    let provider = Github::new("Work", "https://code.example:8443".parse()?);
+    let host = provider.pull_requests().context("GitHub API")?;
+    let filter = PullRequestFilter {
+        author: Some("alice".into()),
+        state: StateFilter::All,
+        ..Default::default()
+    };
+    let remote = remote();
+    let rejected = FakeHttpClient::create(|_| async {
+        Ok(Response::builder().status(422).body(AsyncBody::empty())?)
+    });
+    let error =
+        block_on(host.list_pull_requests(&remote, &filter, None, Some("test"), rejected.as_ref()))
+            .expect_err("inaccessible repo");
+    assert!(
+        matches!(error.downcast_ref::<PullRequestError>(), Some(PullRequestError::NotFound { host }) if host == "code.example:8443")
+    );
+    for incomplete in [true, false] {
+        let client = FakeHttpClient::create(move |request| async move {
+            let url = url::Url::parse(&request.uri().to_string())?;
+            assert_eq!(url.path(), "/api/v3/search/issues");
+            assert!(url.query_pairs().any(|(key, value)| key == "q" && value == "repo:octo/tools is:pr author:alice"));
+            Ok(Response::builder()
+                .header(header::LINK, "<?page=2>; rel=next")
+                .body(AsyncBody::from(
+                    json!({"incomplete_results": incomplete, "items": []}).to_string(),
+                ))?)
+        });
+        let result = block_on(host.list_pull_requests(
+            &remote,
+            &filter,
+            None,
+            Some("test"),
+            client.as_ref(),
+        ));
+        if incomplete {
+            assert_eq!(
+                result.expect_err("incomplete").to_string(),
+                "GitHub returned incomplete search results. Try again."
+            );
+        } else {
+            let cursor = result?.next_page.context("second page")?;
+            let error = block_on(host.list_pull_requests(
+                &remote,
+                &filter,
+                Some(&cursor),
+                Some("test"),
+                rejected.as_ref(),
+            ))
+            .expect_err("out of range");
+            assert!(error.downcast_ref::<PullRequestError>().is_none());
+            assert!(error.to_string().contains("422"));
+        }
+    }
     Ok(())
 }
 
@@ -434,15 +739,16 @@ fn checks_load_concurrently_and_resume_only_unfinished_feeds() -> Result<()> {
                     .context("head checks")?;
                 let (body, next) = match (path, request.uri().query()) {
                     ("check-runs", Some("per_page=100")) => (
-                        json!({"check_runs":[{"name":"build", "status":"in_progress"}]}),
+                        json!({"check_runs":[{"name":"build", "status":"in_progress", "html_url":"https://ci.example/build"}]}),
                         Some("runs"),
                     ),
                     ("status", Some("per_page=100")) => (
-                        json!({"statuses":[{"context":"lint","state":"error"}]}),
+                        json!({"statuses":[{"context":"lint","state":"error", "target_url":"https://ci.example/lint"}]}),
                         Some("statuses"),
                     ),
                     ("check-runs", Some("runs")) => (
-                        json!({"check_runs":[{"name":"docs", "status":"completed", "conclusion":"skipped"}]}),
+                        json!({"check_runs":[{"name":"docs", "status":"completed", "conclusion":"skipped"},
+                            {"name":"approval", "status":"completed", "conclusion":"action_required"}]}),
                         None,
                     ),
                     ("status", Some("statuses")) => (json!({"statuses":[]}), Some("last")),
@@ -469,12 +775,19 @@ fn checks_load_concurrently_and_resume_only_unfinished_feeds() -> Result<()> {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         let first = first.await?;
         assert_eq!(
-            first
-                .items
-                .iter()
-                .map(|check| check.state)
-                .collect::<Vec<_>>(),
-            [CheckState::Pending, CheckState::Failed]
+            first.items,
+            [
+                Check {
+                    name: "build".into(),
+                    state: CheckState::Pending,
+                    url: Some("https://ci.example/build".parse()?)
+                },
+                Check {
+                    name: "lint".into(),
+                    state: CheckState::Failed,
+                    url: Some("https://ci.example/lint".parse()?)
+                }
+            ]
         );
         let second = host
             .checks(
@@ -488,6 +801,10 @@ fn checks_load_concurrently_and_resume_only_unfinished_feeds() -> Result<()> {
         assert_eq!(
             second.items.first().context("skipped run")?.state,
             CheckState::Neutral
+        );
+        assert_eq!(
+            second.items.last().context("approval")?.state,
+            CheckState::Failed
         );
         let last = host
             .checks(
