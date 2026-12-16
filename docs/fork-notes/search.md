@@ -63,6 +63,8 @@ Check these upstream files when syncing:
 - `Cargo.toml` registers the member and workspace dependency (two lines).
   `Cargo.lock` records its dependencies. `crates/zed/Cargo.toml` adds the
   dependency and `crates/zed/src/main.rs` calls `init` (one line each).
+  `crates/zed/src/zed.rs` lists `search_everywhere` in the action namespace
+  test (one line).
 - `crates/command_palette/src/command_palette.rs` keeps the standalone
   palette's eager usage lookup and synchronous first result. Detached pickers
   read usage in the matching task and skip the synchronous wait and local
