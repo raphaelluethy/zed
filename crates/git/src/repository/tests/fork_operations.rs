@@ -101,6 +101,28 @@ async fn merge_reports_completion_conflicts_and_failures(cx: &mut TestAppContext
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
     diverge(path);
+    fs::write(path.join("tracked"), "dirty\n").expect("dirty worktree");
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect_err("merge would overwrite unstaged changes");
+    repository
+        .cherry_pick(vec!["topic".into()], operation_environment())
+        .await
+        .expect_err("pick would overwrite unstaged changes");
+    repository
+        .revert(vec!["HEAD".into()], operation_environment())
+        .await
+        .expect_err("revert would overwrite unstaged changes");
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("worktree"),
+        "dirty\n"
+    );
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        None
+    );
+    git_command(path, ["restore", "tracked"]);
     repository
         .merge("missing".into(), operation_environment())
         .await
@@ -141,6 +163,11 @@ async fn merge_reports_completion_conflicts_and_failures(cx: &mut TestAppContext
         git_command_output(path, ["rev-parse", "HEAD^2"]),
         git_command_output(path, ["rev-parse", "topic"])
     );
+    let error = repository
+        .revert(vec!["HEAD".into()], operation_environment())
+        .await
+        .expect_err("merge requires a mainline");
+    assert!(error.to_string().contains("-m"), "{error}");
 }
 
 #[gpui::test]
@@ -170,6 +197,67 @@ async fn cherry_pick_stops_on_conflicting_and_empty_commits(cx: &mut TestAppCont
         OperationOutcome::Stopped
     );
     assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("still empty");
+    assert!(error.to_string().contains("--allow-empty"), "{error}");
+}
+
+#[gpui::test]
+async fn continuing_a_pick_distinguishes_a_new_empty_stop(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    git_command(path, ["checkout", "topic"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "empty"]);
+    git_command(path, ["checkout", "main"]);
+    let pick = || {
+        repository.cherry_pick(
+            vec!["topic^".into(), "topic".into()],
+            operation_environment(),
+        )
+    };
+    assert_eq!(pick().await.expect("pick"), OperationOutcome::Stopped);
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("skip to empty pick"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+    git_command(path, ["cherry-pick", "--abort"]);
+    assert_eq!(pick().await.expect("pick again"), OperationOutcome::Stopped);
+    repository
+        .resolve_conflict(
+            repo_path("tracked"),
+            ConflictResolution::Ours,
+            operation_environment(),
+        )
+        .await
+        .expect("resolve back to HEAD");
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("empty resolution");
+    assert!(error.to_string().contains("--allow-empty"), "{error}");
+    fs::write(path.join("tracked"), "resolved\n").expect("resolve with changes");
+    git_command(path, ["add", "tracked"]);
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("next empty pick"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
 }
 
 #[gpui::test]
@@ -223,6 +311,41 @@ fn start_edit_rebase(path: &Path) {
             "HEAD~2",
         ],
     );
+}
+
+#[gpui::test]
+async fn continue_refuses_unresolved_conflicts(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    diverge(directory.path());
+    for (operation, arguments) in [
+        (GitOperation::Rebase, vec!["rebase", "--merge", "topic"]),
+        (GitOperation::Rebase, vec!["rebase", "--apply", "topic"]),
+        (GitOperation::Merge, vec!["merge", "topic"]),
+        (GitOperation::CherryPick, vec!["cherry-pick", "topic"]),
+        (GitOperation::Revert, vec!["revert", "topic"]),
+    ] {
+        let git = repository.git_binary_in_worktree().expect("git");
+        git.envs(Arc::unwrap_or_clone(operation_environment()))
+            .run(&arguments)
+            .await
+            .expect_err("conflict");
+        assert_eq!(
+            repository.operation_in_progress().await.expect("operation"),
+            Some(operation)
+        );
+        let error = repository
+            .continue_operation(operation_environment())
+            .await
+            .expect_err("still conflicted");
+        assert!(
+            error.to_string().contains("unresolved conflicts"),
+            "{error}"
+        );
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort");
+    }
 }
 
 #[gpui::test]

@@ -324,7 +324,7 @@ impl RealGitRepository {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
-                let git = git?;
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
                 let operation = operation_in_progress(&git.git_directory)?
                     .context("No Git operation in progress")?;
                 anyhow::ensure!(
@@ -334,13 +334,21 @@ impl RealGitRepository {
                 // A failed abort leaves the original conflict in place. It is
                 // never a new stop, so propagate the command failure directly.
                 if flag == "--abort" {
-                    git.envs(Arc::unwrap_or_clone(environment))
-                        .run(&[operation.command(), flag])
-                        .await?;
+                    git.run(&[operation.command(), flag]).await?;
                     return Ok(OperationOutcome::Completed);
                 }
+                let mut previous_pick = None;
+                if flag == "--continue" {
+                    anyhow::ensure!(
+                        !git.cached_diff_has_changes(&["--diff-filter=U"]).await?,
+                        "Cannot continue with unresolved conflicts"
+                    );
+                    if operation == GitOperation::CherryPick {
+                        previous_pick = git.cherry_pick_head()?;
+                    }
+                }
                 let command = git.build_command(&[operation.command(), flag]);
-                git.run_operation(command, &environment).await
+                git.run_operation(command, previous_pick).await
             })
             .boxed()
     }
@@ -354,7 +362,7 @@ impl RealGitRepository {
         let git = self.git_binary_in_worktree();
         self.executor
             .spawn(async move {
-                let git = git?;
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
                 anyhow::ensure!(
                     !revisions.is_empty(),
                     "git {} requires a revision",
@@ -369,7 +377,7 @@ impl RealGitRepository {
                 );
                 let mut command = git.build_command(&[operation.command(), "--no-edit"]);
                 command.args(revisions);
-                git.run_operation(command, &environment).await
+                git.run_operation(command, None).await
             })
             .boxed()
     }
@@ -532,16 +540,38 @@ impl GitBinary {
         Ok(objects)
     }
 
+    fn cherry_pick_head(&self) -> Result<Option<Oid>> {
+        match std::fs::read_to_string(self.git_directory.join("CHERRY_PICK_HEAD")) {
+            Ok(head) => Ok(Some(Oid::from_str(head.trim())?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("reading CHERRY_PICK_HEAD"),
+        }
+    }
+
+    async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
+        let status = self
+            .build_command(&["diff", "--cached", "--quiet"])
+            .args(filters)
+            .arg("--")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => bail!("git diff --cached --quiet failed: {status}"),
+        }
+    }
+
     async fn run_operation(
         &self,
         mut command: util::command::Command,
-        environment: &HashMap<String, String>,
+        previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = command
-            .envs(environment.iter())
-            .env("GIT_EDITOR", "true")
-            .output()
-            .await?;
+        let output = command.env("GIT_EDITOR", "true").output().await?;
         let active = operation_in_progress(&self.git_directory)?;
         if output.status.success() {
             return Ok(if active.is_some() {
@@ -550,24 +580,16 @@ impl GitBinary {
                 OperationOutcome::Completed
             });
         }
+        // Retrying the same empty pick needs Git's guidance, not another stop.
+        let same_pick = previous_pick.is_some() && previous_pick == self.cherry_pick_head()?;
         // A failed commit hook can leave the same markers as a conflict.
-        if output.status.code() == Some(1) && active.is_some() {
-            let unmerged = self
-                .build_command(&["diff", "--cached", "--quiet", "--diff-filter=U", "--"])
-                .envs(environment.iter())
-                .status()
-                .await?;
-            if unmerged.code() == Some(1) {
+        if output.status.code() == Some(1) && active.is_some() && !same_pick {
+            if self.cached_diff_has_changes(&["--diff-filter=U"]).await? {
                 return Ok(OperationOutcome::Stopped);
             }
             // Git also pauses on an empty pick, with no unmerged index entries.
             if active == Some(GitOperation::CherryPick)
-                && self
-                    .build_command(&["diff", "--cached", "--quiet", "--"])
-                    .envs(environment.iter())
-                    .status()
-                    .await?
-                    .success()
+                && !self.cached_diff_has_changes(&[]).await?
             {
                 return Ok(OperationOutcome::Stopped);
             }

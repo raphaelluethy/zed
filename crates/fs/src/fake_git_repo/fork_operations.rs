@@ -52,9 +52,10 @@ impl ForkGitOperations for FakeGitRepository {
                 .fork_operations
                 .operation_in_progress
                 .context("No Git operation in progress")?;
-            if !state.unmerged_paths.is_empty() {
-                return Ok(OperationOutcome::Stopped);
-            }
+            anyhow::ensure!(
+                state.unmerged_paths.is_empty(),
+                "Cannot continue with unresolved conflicts"
+            );
             state.fork_operations.operation_in_progress = None;
             Ok(OperationOutcome::Completed)
         })

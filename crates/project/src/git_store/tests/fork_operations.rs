@@ -38,6 +38,13 @@ async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppConte
     repository.read_with(cx, |repository, _| {
         assert_eq!(repository.merge.operation, Some(GitOperation::Merge))
     });
+    let error = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("still conflicted");
+    assert!(error.to_string().contains("unresolved conflicts"));
+    cx.run_until_parked();
     fs.with_git_state(&dot_git, false, |state| state.load_revisions_calls.clear())
         .expect("reset read log after status scan");
     let stages = repository
