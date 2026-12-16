@@ -27,6 +27,23 @@ impl Repository {
         receiver
     }
 
+    pub fn checkout_detached(
+        &mut self,
+        commit: String,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let receiver =
+            self.send_job(
+                "checkout_detached",
+                Some(format!("git checkout --detach {commit}").into()),
+                move |state, _| async move {
+                    state.into_local()?.backend.checkout_detached(commit).await
+                },
+            );
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
     fn schedule_local_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = self.git_store()
             && let GitStoreState::Local { downstream, .. } = &store.read(cx).state

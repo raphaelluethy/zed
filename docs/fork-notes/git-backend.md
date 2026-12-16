@@ -1,8 +1,9 @@
 # Git backend
 
-## GB1: Hard reset
+## GB1: Hard reset and detached checkout
 
-Hard reset runs only in local repositories. The upstream server understands
+Hard reset and detached checkout run only in local repositories. Checkout
+passes `--detach` even when the revision names a branch. The server understands
 only soft and mixed resets, so `ResetMode` and the `GitReset` RPC stay unchanged.
 
 Upstream files to check during a sync:

@@ -7,6 +7,25 @@ impl ForkGitOperations for FakeGitRepository {
         commit: String,
         _environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
+        self.restore_commit(commit, false).boxed()
+    }
+
+    fn checkout_detached(&self, commit: String) -> BoxFuture<'_, Result<()>> {
+        async move {
+            let status = self.status(&[RepoPath::new("")?]).await?;
+            anyhow::ensure!(
+                status.entries.is_empty(),
+                "Fake checkout requires a clean worktree"
+            );
+            self.restore_commit(commit, true).await
+        }
+        .boxed()
+    }
+}
+
+impl FakeGitRepository {
+    async fn restore_commit(&self, commit: String, detach: bool) -> Result<()> {
+        let worktree = self.dot_git_path.parent().context("missing worktree")?;
         let reset = self.with_state_async(true, move |state| {
             let sha = state.refs.get(&commit).cloned().unwrap_or(commit);
             if state.refs.get("HEAD") != Some(&sha) {
@@ -17,7 +36,9 @@ impl ForkGitOperations for FakeGitRepository {
                     .with_context(|| format!("Unknown commit: {sha}"))?;
                 state.head_contents = snapshot.head_contents.clone();
             }
-            if let Some(branch) = &state.current_branch_name {
+            if detach {
+                state.current_branch_name = None;
+            } else if let Some(branch) = &state.current_branch_name {
                 state
                     .refs
                     .insert(format!("refs/heads/{branch}"), sha.clone());
@@ -33,26 +54,22 @@ impl ForkGitOperations for FakeGitRepository {
             state.index_contents = state.head_contents.clone();
             Ok((removed, state.head_contents.clone()))
         });
-        async move {
-            let worktree = self.dot_git_path.parent().context("missing worktree")?;
-            let (removed, restored) = reset.await?;
-            for path in removed {
-                self.fs
-                    .remove_file(
-                        &worktree.join(path.as_std_path()),
-                        RemoveOptions {
-                            ignore_if_not_exists: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-            }
-            for (path, content) in restored {
-                self.fs
-                    .write_file_internal(worktree.join(path.as_std_path()), content, false)?;
-            }
-            Ok(())
+        let (removed, restored) = reset.await?;
+        for path in removed {
+            self.fs
+                .remove_file(
+                    &worktree.join(path.as_std_path()),
+                    RemoveOptions {
+                        ignore_if_not_exists: true,
+                        ..Default::default()
+                    },
+                )
+                .await?;
         }
-        .boxed()
+        for (path, content) in restored {
+            self.fs
+                .write_file_internal(worktree.join(path.as_std_path()), content, false)?;
+        }
+        Ok(())
     }
 }

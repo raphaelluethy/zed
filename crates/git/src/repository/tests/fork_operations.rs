@@ -44,17 +44,49 @@ async fn hard_reset_moves_branch_and_discards_staged_and_unstaged_changes(cx: &m
 }
 
 #[gpui::test]
+async fn checkout_detached_leaves_both_branches_in_place(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let initial = git_command_output(path, ["rev-parse", "HEAD"]);
+    git_command(path, ["branch", "target"]);
+    fs::write(path.join("tracked"), "second\n").expect("change tracked file");
+    git_command(path, ["commit", "-am", "second"]);
+    let second = git_command_output(path, ["rev-parse", "HEAD"]);
+
+    repository
+        .checkout_detached("target".into())
+        .await
+        .expect("detach at target");
+
+    assert_eq!(git_command_output(path, ["branch", "--show-current"]), "");
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), initial);
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), second);
+    assert_eq!(git_command_output(path, ["rev-parse", "target"]), initial);
+    assert_eq!(
+        fs::read_to_string(path.join("tracked")).expect("read tracked file"),
+        "initial\n"
+    );
+}
+
+#[gpui::test]
 async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let option = "--output=x";
-    let error = repository
-        .hard_reset(option.into(), Arc::default())
-        .await
-        .expect_err("invalid revision");
-    assert!(
-        error
-            .to_string()
-            .contains("revisions cannot start with '-'")
-    );
+    for error in [
+        repository
+            .hard_reset(option.into(), Arc::default())
+            .await
+            .expect_err("reset revision"),
+        repository
+            .checkout_detached(option.into())
+            .await
+            .expect_err("checkout revision"),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("revisions cannot start with '-'")
+        );
+    }
     assert!(!directory.path().join("x").exists());
 }

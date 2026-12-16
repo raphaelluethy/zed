@@ -70,4 +70,12 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         .expect("reset job")
         .expect_err("remote hard reset");
     assert_eq!(error.to_string(), "Not supported in remote projects");
+    let error = repository
+        .update(cx, |repository, cx| {
+            repository.checkout_detached("HEAD".into(), cx)
+        })
+        .await
+        .expect("checkout job")
+        .expect_err("remote detached checkout");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
 }
