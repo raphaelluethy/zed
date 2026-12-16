@@ -1,3 +1,5 @@
+mod detached;
+
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -46,6 +48,7 @@ pub struct ProjectSymbolsDelegate {
     external_match_candidates: Arc<Vec<StringMatchCandidate>>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
+    skip_empty_queries: bool,
 }
 
 impl ProjectSymbolsDelegate {
@@ -59,6 +62,7 @@ impl ProjectSymbolsDelegate {
             external_match_candidates: Default::default(),
             matches: Default::default(),
             show_worktree_root_name: false,
+            skip_empty_queries: false,
         }
     }
 
@@ -211,6 +215,10 @@ impl PickerDelegate for ProjectSymbolsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        if self.skip_empty_queries && query.trim().is_empty() {
+            self.clear_matches();
+            return Task::ready(());
+        }
         // Try to support rust-analyzer's path based symbols feature which
         // allows to search by rust path syntax, in that case we only want to
         // filter names by the last segment
@@ -410,7 +418,7 @@ mod tests {
             symbol("uno", path!("/dir/test.rs")),
         ];
         let fake_server = fake_servers.next().await.unwrap();
-        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
+        let mut requests = fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(
             move |params: lsp::WorkspaceSymbolParams, cx| {
                 let executor = cx.background_executor().clone();
                 let fake_symbols = fake_symbols.clone();
@@ -464,6 +472,16 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_ok());
+
+        let _detached = cx.new_window_entity(|window, cx| {
+            let delegate =
+                ProjectSymbolsDelegate::new(workspace.downgrade(), project).skip_empty_queries();
+            Picker::uniform_list(delegate, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_err());
 
         // Spawn multiples updates before the first update completes,
         // such that in the end, there are no matches. Testing for regression:
