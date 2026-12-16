@@ -7976,19 +7976,7 @@ impl GitPanel {
                 GitPanelTab::History,
                 ActivateHistoryTab.boxed_clone(),
             ))
-            .child(
-                Divider::vertical()
-                    .color(ui::DividerColor::BorderFaded)
-                    .h_full(),
-            )
-            .child(tab(
-                ElementId::Name("explorer-tab".into()),
-                active_tab == GitPanelTab::Explorer,
-                false,
-                "Explorer".into(),
-                GitPanelTab::Explorer,
-                git_explorer::ActivateExplorerTab.boxed_clone(),
-            ))
+            .children(self.explorer_tab(tab))
     }
 
     fn render_history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8175,9 +8163,7 @@ impl GitPanel {
         if self.active_tab == tab {
             return;
         }
-        if self.active_tab == GitPanelTab::Explorer {
-            self.hide_explorer(cx);
-        }
+        self.hide_explorer(cx);
         self.active_tab = tab;
         match tab {
             GitPanelTab::Explorer => self.open_explorer(window, cx),
@@ -10439,10 +10425,8 @@ impl Panel for GitPanel {
     }
 
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.active_tab == GitPanelTab::Explorer
-            && let Some(explorer) = &self.explorer
-        {
-            return explorer.focus_handle(cx);
+        if let Some(focus) = self.explorer_focus_handle(cx) {
+            return focus;
         }
         let focus_commit_editor = match self.commit_editor_layout {
             CommitEditorLayout::Collapsed => false,

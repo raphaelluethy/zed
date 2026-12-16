@@ -16,22 +16,17 @@ actions!(
 #[derive(Clone, PartialEq)]
 enum Target {
     Folder(SharedString),
-    Branch {
-        name: SharedString,
-        remote: bool,
-        sha: Option<SharedString>,
-    },
+    Branch { name: SharedString, remote: bool },
     Worktree(PathBuf),
-    Stash {
-        oid: Oid,
-        index: usize,
-    },
+    Stash(Oid),
 }
 
 struct Row {
     target: Target,
     depth: usize,
     label: SharedString,
+    sha: Option<SharedString>,
+    stash_index: Option<usize>,
     current: bool,
     on_remote: bool,
 }
@@ -42,6 +37,8 @@ impl Row {
             target,
             depth,
             label: label.into(),
+            sha: None,
+            stash_index: None,
             current: false,
             on_remote: false,
         }
@@ -91,11 +88,12 @@ impl Row {
                     target: Target::Branch {
                         name: name.into(),
                         remote,
-                        sha: branch
-                            .most_recent_commit
-                            .as_ref()
-                            .map(|commit| commit.sha.clone()),
                     },
+                    sha: branch
+                        .most_recent_commit
+                        .as_ref()
+                        .map(|commit| commit.sha.clone()),
+                    stash_index: None,
                     depth,
                     label: name[start..].into(),
                     current: branch.is_head,
@@ -118,14 +116,14 @@ impl Row {
         }
         rows.push(Self::new(Target::Folder("stashes".into()), 0, "Stashes"));
         for stash in stashes {
-            rows.push(Self::new(
-                Target::Stash {
-                    oid: stash.oid,
-                    index: stash.index,
-                },
-                1,
-                format!("stash@{{{}}} · {}", stash.index, stash.message),
-            ));
+            rows.push(Self {
+                stash_index: Some(stash.index),
+                ..Self::new(
+                    Target::Stash(stash.oid),
+                    1,
+                    format!("stash@{{{}}} · {}", stash.index, stash.message),
+                )
+            });
         }
         rows
     }
@@ -158,6 +156,7 @@ pub(super) struct GitExplorer {
     collapsed: HashSet<SharedString>,
     indices: Vec<usize>,
     selected: usize,
+    pending_selection: Option<Target>,
     filtered: bool,
     filter_dirty: bool,
     filtering: Option<(Arc<AtomicBool>, Task<()>)>,
@@ -178,6 +177,7 @@ impl GitExplorer {
         cx.subscribe(&filter, |this, _, event, cx| {
             if matches!(event, editor::EditorEvent::BufferEdited) {
                 this.cancel_filter();
+                this.pending_selection = None;
                 this.filter_dirty = true;
                 if this.visible {
                     cx.notify();
@@ -223,6 +223,7 @@ impl GitExplorer {
             collapsed: HashSet::default(),
             indices: Vec::new(),
             selected: 0,
+            pending_selection: None,
             filtered: false,
             filter_dirty: false,
             filtering: None,
@@ -247,6 +248,7 @@ impl GitExplorer {
             self.indices = Vec::new();
             self.collapsed = HashSet::default();
             self.selected = 0;
+            self.pending_selection = None;
             self.scroll = UniformListScrollHandle::new();
         } else if !self.rows.is_empty()
             && let Some(repository) = repository
@@ -280,7 +282,7 @@ impl GitExplorer {
                 && worktrees == old_worktrees
                 && branches == old_branches
             {
-                return None;
+                return (branches, worktrees, stashes, None);
             }
             let rows = Row::build(&branches, &worktrees, &stashes);
             let candidates = rows
@@ -288,20 +290,30 @@ impl GitExplorer {
                 .enumerate()
                 .filter_map(|(index, row)| row.candidate(index))
                 .collect();
-            Some((rows, Arc::new(candidates), branches, worktrees, stashes))
+            (
+                branches,
+                worktrees,
+                stashes,
+                Some((rows, Arc::new(candidates))),
+            )
         });
         self.rebuild = Some(cx.spawn(async move |this, cx| {
-            let result = build.await;
+            let (branches, worktrees, stashes, result) = build.await;
             this.update(cx, |this, cx| {
                 this.rebuild = None;
                 cx.notify();
-                let Some((rows, candidates, branches, worktrees, stashes)) = result else {
-                    return;
-                };
-                let selected = this.row(this.selected).map(|row| row.target.clone());
                 this.branches = branches;
                 this.worktrees = worktrees;
                 this.stashes = stashes;
+                let Some((rows, candidates)) = result else {
+                    return;
+                };
+                let keep = if this.filter_dirty {
+                    this.pending_selection.take()
+                } else {
+                    this.row(this.selected).map(|row| row.target.clone())
+                };
+                this.indices.clear();
                 this.rows = rows;
                 this.candidates = candidates;
                 if !this.collapsed.is_empty() {
@@ -316,18 +328,7 @@ impl GitExplorer {
                         })
                         .collect();
                 }
-                this.filter_rows(cx);
-                if let Some(selected) = selected {
-                    this.selected = this
-                        .indices
-                        .iter()
-                        .position(|index| {
-                            this.rows
-                                .get(*index)
-                                .is_some_and(|row| row.target == selected)
-                        })
-                        .unwrap_or_default();
-                }
+                this.filter_rows(keep, cx);
             })
             .ok();
         }));
@@ -340,18 +341,15 @@ impl GitExplorer {
         }
     }
 
-    fn filter_rows(&mut self, cx: &mut Context<Self>) {
+    fn filter_rows(&mut self, keep: Option<Target>, cx: &mut Context<Self>) {
         self.cancel_filter();
+        self.pending_selection = keep;
         self.filter_dirty = false;
         let query = self.filter.read(cx).text(cx);
-        if self.filtered && query.trim().is_empty() {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Nearest);
-        }
-        self.filtered = !query.trim().is_empty();
-        self.selected = 0;
-        self.indices.clear();
-        if !self.filtered {
+        if query.trim().is_empty() {
+            self.filtered = false;
             self.show_expanded();
+            self.restore_selection(cx);
         } else {
             let candidates = self.candidates.clone();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -379,8 +377,9 @@ impl GitExplorer {
                         .await;
                     this.update(cx, |this, cx| {
                         this.indices = indices;
+                        this.filtered = true;
                         this.filtering = None;
-                        this.select(0, cx);
+                        this.restore_selection(cx);
                     })
                     .ok();
                 }
@@ -422,11 +421,38 @@ impl GitExplorer {
         self.candidates.clone()
     }
 
+    #[cfg(test)]
+    pub(super) fn selection_for_test(&self) -> Option<(usize, SharedString)> {
+        self.row(self.selected)
+            .map(|row| (self.selected, row.label.clone()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn filter_for_test(&self) -> Entity<Editor> {
+        self.filter.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancellation_for_test(&self) -> Option<Arc<AtomicBool>> {
+        self.filtering.as_ref().map(|(cancel, _)| cancel.clone())
+    }
+
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index.min(self.indices.len().saturating_sub(1));
         self.scroll
             .scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
+    }
+
+    fn restore_selection(&mut self, cx: &mut Context<Self>) {
+        let index = self.pending_selection.take().and_then(|target| {
+            self.indices.iter().position(|index| {
+                self.rows
+                    .get(*index)
+                    .is_some_and(|row| row.target == target)
+            })
+        });
+        self.select(index.unwrap_or_default(), cx);
     }
 
     fn toggle(&mut self, path: SharedString, cx: &mut Context<Self>) {
@@ -463,7 +489,7 @@ impl GitExplorer {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty || self.rebuild.is_some() || self.filter_dirty {
+        if self.dirty || self.rebuild.is_some() || self.filter_dirty || self.filtering.is_some() {
             return;
         }
         let project = self.project.read(cx);
@@ -472,6 +498,8 @@ impl GitExplorer {
         };
         let Some(row) = self.row(index) else { return };
         let target = row.target.clone();
+        let sha = row.sha.clone();
+        let stash_index = row.stash_index;
         let store = project.git_store().clone();
         let collab = project.is_via_collab();
         let id = repository.read(cx).id;
@@ -482,7 +510,8 @@ impl GitExplorer {
         self.focus.focus(window, cx);
         match target {
             Target::Folder(path) => self.toggle(path, cx),
-            Target::Branch { sha: Some(sha), .. } => {
+            Target::Branch { .. } => {
+                let Some(sha) = sha else { return };
                 self.workspace
                     .update(cx, |workspace, cx| {
                         crate::git_graph::open_or_reuse_graph_with_focus(
@@ -498,7 +527,6 @@ impl GitExplorer {
                     })
                     .log_err();
             }
-            Target::Branch { sha: None, .. } => {}
             Target::Worktree(path) => {
                 let repository = repository.read(cx);
                 if !collab
@@ -517,12 +545,12 @@ impl GitExplorer {
                     );
                 }
             }
-            Target::Stash { oid, index } => CommitView::open(
+            Target::Stash(oid) => CommitView::open(
                 oid.to_string(),
                 repository.downgrade(),
                 self.workspace.clone(),
                 CommitViewOptions {
-                    stash: Some(index),
+                    stash: stash_index,
                     ..Default::default()
                 },
                 window,
@@ -544,13 +572,13 @@ impl GitExplorer {
             Target::Branch { remote: true, .. } if self.filtered => IconName::Server,
             Target::Branch { .. } => IconName::GitBranch,
             Target::Worktree(_) => IconName::GitWorktree,
-            Target::Stash { .. } => IconName::Archive,
+            Target::Stash(_) => IconName::Archive,
         };
         let disabled_reason = match row.target {
             Target::Worktree(_) if self.project.read(cx).is_via_collab() => {
                 Some("Guests can't switch worktrees")
             }
-            Target::Branch { sha: None, .. } => Some("No commits on this branch yet"),
+            Target::Branch { .. } if row.sha.is_none() => Some("No commits on this branch yet"),
             _ => None,
         };
         let color = if disabled_reason.is_some() {
@@ -620,7 +648,8 @@ impl Render for GitExplorer {
             self.refresh(cx);
         }
         if self.filter_dirty && self.rebuild.is_none() {
-            self.filter_rows(cx);
+            let keep = self.pending_selection.take();
+            self.filter_rows(keep, cx);
         }
         let empty = if self.repository.is_none() {
             "No active repository"
@@ -713,6 +742,42 @@ impl Render for GitExplorer {
 }
 
 impl GitPanel {
+    pub(super) fn explorer_tab(
+        &self,
+        tab: impl FnOnce(
+            ElementId,
+            bool,
+            bool,
+            SharedString,
+            GitPanelTab,
+            Box<dyn Action>,
+        ) -> gpui::Stateful<gpui::Div>,
+    ) -> [AnyElement; 2] {
+        [
+            Divider::vertical()
+                .color(ui::DividerColor::BorderFaded)
+                .h_full()
+                .into_any_element(),
+            tab(
+                ElementId::Name("explorer-tab".into()),
+                self.active_tab == GitPanelTab::Explorer,
+                false,
+                "Explorer".into(),
+                GitPanelTab::Explorer,
+                ActivateExplorerTab.boxed_clone(),
+            )
+            .debug_selector(|| "git-explorer-tab".into())
+            .into_any_element(),
+        ]
+    }
+
+    pub(super) fn explorer_focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        self.explorer
+            .as_ref()
+            .filter(|_| self.active_tab == GitPanelTab::Explorer)
+            .map(|explorer| explorer.focus_handle(cx))
+    }
+
     pub(super) fn activate_explorer_tab(
         &mut self,
         _: &ActivateExplorerTab,
@@ -730,11 +795,19 @@ impl GitPanel {
             self.explorer = Some(cx.new(|cx| {
                 GitExplorer::new(self.project.clone(), self.workspace.clone(), window, cx)
             }));
+            cx.on_focus(&self.focus_handle, window, |this, window, cx| {
+                if let Some(focus) = this.explorer_focus_handle(cx) {
+                    focus.focus(window, cx);
+                }
+            })
+            .detach();
         }
     }
 
     pub(super) fn hide_explorer(&self, cx: &mut App) {
-        if let Some(explorer) = &self.explorer {
+        if let Some(explorer) = &self.explorer
+            && explorer.read(cx).visible
+        {
             explorer.update(cx, |explorer, _| explorer.hide());
         }
     }

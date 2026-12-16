@@ -53,11 +53,16 @@ While another tab is active or the dock is closed, repository updates only mark
 the tree dirty. The next render picks up the latest snapshot. The filter searches
 full names independently of folder expansion.
 
+Explorer splits remote refs at the first slash after `refs/remotes/`, just as
+`Branch::remote_name` does. If a remote name contains `/`, Explorer displays
+the remaining parts of that name as folders under the first part.
+
 Upstream files to check during a sync:
 
 - `crates/git_ui/src/git_panel.rs` adds the tab, action, focus routing, dock
   visibility hook and test module. History must test for its own tab explicitly.
-  Branch mode still belongs to Changes.
+  In `set_active_tab`, keep the focus call after the match so Explorer creates
+  its focus handle before the panel uses it. Branch mode still belongs to Changes.
 - `crates/git_ui/src/git_graph.rs` lets Explorer reveal a commit without moving
   focus, including when the selected commit has scrolled out of view. Existing
   callers keep the original focus behavior.

@@ -38,6 +38,215 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+async fn clicking_active_tab_keeps_navigation_in_explorer(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+        cx,
+        json!({".git": {}, "a": "a", "b": "b"}),
+        &[("a", StatusCode::Modified), ("b", StatusCode::Modified)],
+    )
+    .await;
+    let cx = &mut cx;
+    cx.update(|_, cx| load_default_and_vim_keymaps(cx));
+    let explorer = open_explorer(&workspace, &panel, cx);
+    let changes_selection = panel.read_with(cx, |panel, _| panel.selected_entry);
+    let tab = cx.debug_bounds("git-explorer-tab").expect("Explorer tab");
+    cx.simulate_click(tab.center(), Modifiers::default());
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        explorer
+            .read_with(cx, |explorer, _| explorer.selection_for_test())
+            .expect("selection")
+            .0,
+        1
+    );
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.selected_entry),
+        changes_selection
+    );
+}
+
+#[gpui::test]
+async fn rebuilding_preserves_branch_selection(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
+    let cx = &mut cx;
+    let repository = project
+        .read_with(cx, |project, cx| project.active_repository(cx))
+        .expect("repository");
+    let mut topic = branch("refs/heads/topic");
+    topic.most_recent_commit = Some(CommitSummary {
+        sha: "1".repeat(40).into(),
+        author_name: "user".into(),
+        subject: "first".into(),
+        has_parent: false,
+        commit_timestamp: 1,
+    });
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(vec![topic.clone()], cx)
+    });
+    let explorer = open_explorer(&workspace, &panel, cx);
+    cx.dispatch_action(menu::SelectNext);
+    topic.most_recent_commit.as_mut().expect("commit").sha = "2".repeat(40).into();
+    let mut branches = (0..100)
+        .map(|index| branch(&format!("refs/heads/feature-{index}")))
+        .collect::<Vec<_>>();
+    branches.push(topic);
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(branches, cx)
+    });
+    draw_panel_frames(cx);
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
+        Some((101, "topic".into()))
+    );
+    assert!(cx.debug_bounds("git-explorer-row-101").is_some());
+}
+
+#[gpui::test]
+async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
+    let cx = &mut cx;
+    let explorer = open_explorer(&workspace, &panel, cx);
+    let stash = |byte, index, message: &str| StashEntry {
+        oid: Oid::from_bytes(&[byte; 20]).expect("valid oid"),
+        index,
+        branch: None,
+        message: message.into(),
+        timestamp: 1,
+    };
+    for (index, entries) in [
+        vec![stash(1, 0, "draft")],
+        vec![stash(2, 0, "new"), stash(1, 1, "draft")],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state.stash_entries.entries = entries.into();
+        })
+        .expect("fake repository");
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        draw_panel_frames(cx);
+        if index == 0 {
+            cx.dispatch_action(menu::SelectLast);
+        }
+        let (_, label) = explorer
+            .read_with(cx, |explorer, _| explorer.selection_for_test())
+            .expect("selected stash");
+        assert_eq!(label.as_ref(), format!("stash@{{{index}}} · draft"));
+    }
+}
+
+#[gpui::test]
+async fn rebuilding_preserves_filtered_selection(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
+    let cx = &mut cx;
+    let repository = project
+        .read_with(cx, |project, cx| project.active_repository(cx))
+        .expect("repository");
+    let mut branches = [
+        "refs/heads/topic-a",
+        "refs/heads/topic-b",
+        "refs/heads/topic-c",
+    ]
+    .map(branch)
+    .to_vec();
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(branches.clone(), cx)
+    });
+    let explorer = open_explorer(&workspace, &panel, cx);
+    cx.dispatch_action(Deploy::find());
+    cx.simulate_input("topic");
+    draw_panel_frames(cx);
+    cx.dispatch_action(menu::SelectNext);
+    cx.dispatch_action(menu::SelectNext);
+    let selection = |cx: &VisualTestContext| {
+        explorer
+            .read_with(cx, |explorer, _| explorer.selection_for_test())
+            .expect("selection")
+    };
+    let (index, label) = selection(cx);
+    assert_eq!(index, 2);
+    branches.push(branch("refs/heads/topic"));
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(branches, cx)
+    });
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), (3, label));
+}
+
+#[gpui::test]
+async fn pending_filter_is_cancelled_on_edit_refresh_and_hide(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
+    let cx = &mut cx;
+    let repository = project
+        .read_with(cx, |project, cx| project.active_repository(cx))
+        .expect("repository");
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(
+            vec![branch("refs/heads/main"), branch("refs/heads/topic")],
+            cx,
+        )
+    });
+    let explorer = open_explorer(&workspace, &panel, cx);
+    let filter = explorer.read_with(cx, |explorer, _| explorer.filter_for_test());
+    let start_filter = |query: &'static str, cx: &mut VisualTestContext| {
+        filter.update_in(cx, |editor, window, cx| editor.set_text(query, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        explorer
+            .read_with(cx, |explorer, _| explorer.cancellation_for_test())
+            .expect("filter in flight")
+    };
+    let selection = |cx: &VisualTestContext| {
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test())
+    };
+    let first = start_filter("main", cx);
+    let rows = explorer.read_with(cx, |explorer, _| explorer.rows_for_test());
+    cx.update(|window, cx| window.dispatch_action(Box::new(menu::Confirm), cx));
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.rows_for_test()),
+        rows
+    );
+    start_filter("topic", cx);
+    assert!(first.load(Ordering::Acquire));
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), Some((0, "topic".into())));
+
+    let stale = start_filter("main", cx);
+    assert_eq!(selection(cx), Some((0, "topic".into())));
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(vec![branch("refs/heads/main-new")], cx)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(stale.load(Ordering::Acquire));
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), Some((0, "main-new".into())));
+
+    let pending = start_filter("missing", cx);
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.close_panel::<GitPanel>(window, cx)
+    });
+    assert!(pending.load(Ordering::Acquire));
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), Some((0, "main-new".into())));
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<GitPanel>(window, cx)
+    });
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), None);
+}
+
+#[gpui::test]
 async fn branch_tree_and_filter(cx: &mut TestAppContext) {
     init_test(cx);
     let (_, project, workspace, panel, mut cx) =
@@ -208,9 +417,13 @@ async fn branch_click_reveals_commit_without_moving_focus(cx: &mut TestAppContex
     cx.update(|_, cx| load_default_and_vim_keymaps(cx));
     let [first, second] = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid oid"));
     let dot_git = Path::new(path!("/project/.git"));
+    let commits = (1..=100)
+        .rev()
+        .map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid oid"));
     fs.set_graph_commits(
         dot_git,
-        [second, first]
+        commits
+            .clone()
             .map(|sha| {
                 Arc::new(InitialGraphCommitData {
                     sha,
@@ -218,11 +431,11 @@ async fn branch_click_reveals_commit_without_moving_focus(cx: &mut TestAppContex
                     ref_names: Vec::new(),
                 })
             })
-            .into(),
+            .collect(),
     );
     fs.set_commit_data(
         dot_git,
-        [first, second].map(|sha| {
+        commits.map(|sha| {
             (
                 CommitData {
                     sha,
@@ -280,6 +493,19 @@ async fn branch_click_reveals_commit_without_moving_focus(cx: &mut TestAppContex
     };
     click("git-explorer-row-1", cx);
     assert_graph(first, cx);
+    let scroll = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .item_of_type::<GitGraph>(cx)
+            .expect("graph")
+            .read(cx)
+            .scroll_handle_for_test(cx)
+    });
+    scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    draw_panel_frames(cx);
+    assert_eq!(scroll.logical_scroll_top_index(), 0);
+    click("git-explorer-row-1", cx);
+    assert_graph(first, cx);
+    assert!(scroll.logical_scroll_top_index() > 50);
     click("git-explorer-row-4", cx);
     assert_graph(second, cx);
     cx.dispatch_action(Deploy::find());

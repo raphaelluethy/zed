@@ -1,4 +1,5 @@
 mod marks;
+mod reveal;
 
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
@@ -1311,19 +1312,8 @@ pub(crate) fn open_or_reuse_graph_with_focus(
     if let Some(sha) = sha {
         cx.defer(move |cx| {
             git_graph.update(cx, |graph, cx| {
-                // select_entry skips scrolling when the user has already selected this commit.
-                if !focus
-                    && let Some(index) = graph.selected_entry_idx
-                    && graph
-                        .selected_commit_sha
-                        .is_some_and(|selected| selected.to_string() == sha)
-                {
-                    graph.table_interaction_state.update(cx, |state, cx| {
-                        state
-                            .scroll_handle
-                            .scroll_to_item(index, ScrollStrategy::Center);
-                        cx.notify();
-                    });
+                if !focus {
+                    graph.reveal_if_selected(&sha, cx);
                 }
                 graph.select_commit_by_sha(sha.as_str(), cx);
             });
