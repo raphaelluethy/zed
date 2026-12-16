@@ -40,14 +40,17 @@ Reverting a merge commit would require a mainline parent, which this API does
 not accept. Remote repositories reject the new operations and report no active
 operation. The RPCs stay unchanged.
 
-`Stopped` means Git paused, including an empty cherry-pick or a successful
-interactive rebase step that reached another `edit`. A commit hook can fail and
-leave a marker behind, so the backend checks the index before treating a failed
-command as a conflict. A merge has no step to skip.
+`Stopped` means Git reached a new stop, including an empty cherry-pick or a
+successful interactive rebase step that reached another `edit`. Continue
+rejects unresolved conflicts. If Continue fails on the same `CHERRY_PICK_HEAD`,
+the caller gets Git's diagnostic. A commit hook can fail and leave a marker
+behind, so the backend checks the index before treating a failed command as a
+conflict. A merge has no step to skip.
 
 The background snapshot checks the worktree's own Git directory. It checks
-`rebase-merge` and `rebase-apply` first, excluding `git am` via `applying`, then
-`MERGE_HEAD`, `CHERRY_PICK_HEAD` and `REVERT_HEAD`. It reuses the existing Git
+`rebase-merge` and `rebase-apply/rebasing` first, then `MERGE_HEAD`,
+`CHERRY_PICK_HEAD` and `REVERT_HEAD`. The `rebasing` marker distinguishes
+`git rebase --apply` from `git am` even during cleanup. The snapshot reuses Git
 events and merge-head lookup. Two consecutive `edit` stops can both have clean
 worktrees, so a change in the stopped commit also emits `StatusesChanged`.
 
@@ -58,12 +61,17 @@ operation. Git's error on a subsequent sequence may be the only indication
 that commits remain. Run `git cherry-pick --continue` or `git revert --continue`
 in a terminal to finish.
 
-`load_conflict_stages` reads literal index paths, skips submodule stages and
-returns bytes after Git's checkout filters. It shares the object read limiter
-with range diffs. The reader checks the stored size before starting a filter
-and caps the combined output at 32 MiB per path. `ConflictStagesTooLarge`
-identifies the path and limit. Whole-file resolution needs only index metadata,
-so it also works for oversized and binary files. Ours means index stage 2 and
+`load_conflict_stages` reads literal index paths and skips submodule stages.
+Only trusted repositories run Git's checkout filters. In untrusted repositories
+the reader returns raw blobs without line ending or encoding conversion. LFS
+pointers stay as pointers because Git skips smudge filters.
+
+The reader shares the object read limiter with range diffs. It checks the
+stored size before starting a filter and caps the combined output at 32 MiB
+per path. `ConflictStagesTooLarge` identifies the path and limit.
+
+Whole-file resolution needs only index metadata, so it also works for
+oversized and binary files. Ours means index stage 2 and
 theirs means stage 3, even during a rebase. Choosing a missing side stages a
 deletion. The backend refuses stale resolutions and submodule conflicts.
 
