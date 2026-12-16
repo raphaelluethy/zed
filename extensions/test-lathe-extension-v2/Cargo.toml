@@ -16,6 +16,7 @@ test = false
 [features]
 default = ["v2"]
 v2 = []
+extension-only = ["v2"]
 
 [dependencies]
 wit-bindgen = "0.41"

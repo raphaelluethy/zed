@@ -62,9 +62,18 @@ mod wit {
 
 #[cfg(feature = "v2")]
 mod wit {
+    #[cfg(not(feature = "extension-only"))]
     wit_bindgen::generate!({
         path: "../../crates/lathe_extension_host/wit",
         world: "guest",
+        generate_all,
+        stubs,
+    });
+
+    #[cfg(feature = "extension-only")]
+    wit_bindgen::generate!({
+        path: "../../crates/lathe_extension_host/wit",
+        world: "extension",
         generate_all,
         stubs,
     });
