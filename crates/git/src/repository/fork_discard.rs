@@ -14,6 +14,10 @@ pub struct DiscardPaths {
 }
 
 impl DiscardPaths {
+    pub fn needs_checkout(&self) -> bool {
+        !self.all.is_empty() || !self.unstaged.is_empty()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &RepoPath> {
         self.all.iter().chain(&self.unstaged).chain(self.trash())
     }
@@ -72,11 +76,10 @@ impl DiscardBackup {
             !selected.is_empty() && selected.len() == paths.iter().count(),
             "Expected distinct files to discard"
         );
-        let has_tracked = selected.len() != paths.untracked.len();
-        // stash create can run the repository's clean filters.
+        // Checkout can run the repository's smudge filters.
         ensure!(
-            !has_tracked || git.is_trusted,
-            "Trust this project before backing up tracked changes"
+            !paths.needs_checkout() || git.is_trusted,
+            "Trust this project before checking out files"
         );
         let before = git.working_files(&paths, true).await?;
         let initial_index = git.discard_entries(&paths, None).await?;
@@ -91,13 +94,23 @@ impl DiscardBackup {
             ensure!(index.contains_key(path), "Missing staged file: {path:?}");
         }
 
-        let mut head = None;
-        let mut parent = None;
-        if has_tracked {
-            let tip = git
-                .undo_head()
-                .await
-                .context("Cannot back up tracked changes without an existing HEAD")?;
+        let head = if !paths.all.is_empty() {
+            Some(
+                git.undo_head()
+                    .await
+                    .context("Cannot check out files without an existing HEAD")?,
+            )
+        } else if !paths.added.is_empty()
+            && git
+                .discard_input(&["cat-file", "--batch-check=%(objectname)"], b"HEAD\n")
+                .await?
+                != "HEAD missing"
+        {
+            Some(git.undo_head().await?)
+        } else {
+            None
+        };
+        if head.is_some() {
             let original = git.discard_entries(&paths, Some("HEAD")).await?;
             for path in &paths.all {
                 index.insert(
@@ -112,40 +125,33 @@ impl DiscardBackup {
                     !original.contains_key(path),
                     "File is no longer new: {path:?}"
                 );
-                index.remove(path);
             }
-            let stash = git.run(&["stash", "create"]).await?;
-            ensure!(!stash.is_empty(), "No tracked changes to back up");
-            ensure_revision_is_not_an_option(&stash)?;
-            parent = Some(stash);
-            head = Some(tip);
+        }
+        for path in &paths.added {
+            index.remove(path);
         }
 
-        // stash omits untracked files and runs clean filters. Keep the exact
-        // bytes of the selection in a separate tree, even for tracked files.
-        let tree = git
+        // Writing the real index fails if an unrelated file has conflicts.
+        // Stash creation also runs filters on unrelated working files.
+        let commit = git
             .with_temp_index(async |git| {
-                git.run(&["read-tree", "--empty"]).await?;
-                let mut input = String::new();
-                for (path, blob) in &before {
-                    input.push_str(&format!(
-                        "{:o} {}\t{}\0",
-                        blob.mode,
-                        blob.oid,
-                        path.as_unix_str()
-                    ));
-                }
-                git.discard_input(&["update-index", "-z", "--index-info"], input.as_bytes())
+                let staged = git.discard_tree(&initial_index).await?;
+                let parent = git
+                    .run(&["commit-tree", &staged, "-m", "Zed discard index"])
                     .await?;
-                git.run(&["write-tree"]).await
+                ensure_revision_is_not_an_option(&parent)?;
+                let tree = git.discard_tree(&before).await?;
+                git.run(&[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &parent,
+                    "-m",
+                    "Zed discard backup",
+                ])
+                .await
             })
             .await?;
-        ensure_revision_is_not_an_option(&tree)?;
-        let mut args = vec!["commit-tree", &tree, "-m", "Zed discard backup"];
-        if let Some(parent) = &parent {
-            args.extend(["-p", parent]);
-        }
-        let commit = git.run(&args).await?;
         let oid = commit.parse()?;
         ensure!(
             git.discard_entries(&paths, None).await? == initial_index
@@ -200,9 +206,10 @@ impl DiscardBackup {
                         && after.len() == self.index.len(),
                     "Files changed while discarding"
                 );
-                if !self.index.is_empty() {
+                let paths: Vec<_> = self.index.keys().map(|path| path.as_unix_str()).collect();
+                for chunk in paths.chunks(128) {
                     let mut args = vec!["diff-files", "--quiet", "--"];
-                    args.extend(self.index.keys().map(|path| path.as_unix_str()));
+                    args.extend_from_slice(chunk);
                     self.git
                         .run(&args)
                         .await
@@ -220,10 +227,6 @@ impl DiscardBackup {
                 && git.working_directory == self.git.working_directory,
             "Cannot undo discard in a different worktree"
         );
-        ensure!(
-            git.is_trusted || self.head.is_none(),
-            "Trust this project before restoring tracked changes"
-        );
         git.envs.insert("GIT_LITERAL_PATHSPECS".into(), "1".into());
         let after = self.after.as_ref().context("Discard did not finish")?;
         let check = async || {
@@ -239,32 +242,13 @@ impl DiscardBackup {
         };
         check().await?;
         let mut prepared = git.prepare_restore(&self.before, after).await?;
-        let mut args = vec!["update-index".to_owned(), "--add".to_owned()];
-        let mut remove = Vec::new();
-        if !self.paths.all.is_empty() || !self.paths.added.is_empty() {
-            // The parent is the stash, whose second parent is the original
-            // index. Unlike restore --staged, --cacheinfo rejects a staged
-            // file that now occupies an ancestor of a path we're adding.
-            let original = git
-                .discard_entries(&self.paths, Some(&format!("{}^^2", self.commit)))
-                .await?;
-            for path in self.paths.all.iter().chain(&self.paths.added) {
-                if let Some(blob) = original.get(path) {
-                    args.extend([
-                        "--cacheinfo".to_owned(),
-                        format!("{:o}", blob.mode),
-                        blob.oid.to_string(),
-                        path.as_unix_str().to_owned(),
-                    ]);
-                } else {
-                    remove.push(path.as_unix_str().to_owned());
-                }
-            }
-        }
-        if !remove.is_empty() {
-            args.extend(["--force-remove".to_owned(), "--".to_owned()]);
-            args.extend(remove);
-        }
+        let staged: Vec<_> = self.paths.all.iter().chain(&self.paths.added).collect();
+        let original = if staged.is_empty() {
+            Files::default()
+        } else {
+            git.discard_entries(&self.paths, Some(&format!("{}^", self.commit)))
+                .await?
+        };
 
         // Preparing large blobs can take time. Recheck the entire selection
         // before publishing even the first change.
@@ -275,7 +259,27 @@ impl DiscardBackup {
         check().await?;
         self.keep_for_recovery();
         let result: Result<()> = async {
-            if args.len() > 2 {
+            for chunk in staged.chunks(128) {
+                // Unlike --index-info, --cacheinfo rejects a staged file that
+                // now occupies an ancestor of a path we're adding.
+                let mut args = vec!["update-index".to_owned(), "--add".to_owned()];
+                let mut remove = Vec::new();
+                for &path in chunk {
+                    if let Some(blob) = original.get(path) {
+                        args.extend([
+                            "--cacheinfo".to_owned(),
+                            format!("{:o}", blob.mode),
+                            blob.oid.to_string(),
+                            path.as_unix_str().to_owned(),
+                        ]);
+                    } else {
+                        remove.push(path.as_unix_str().to_owned());
+                    }
+                }
+                if !remove.is_empty() {
+                    args.extend(["--force-remove".to_owned(), "--".to_owned()]);
+                    args.extend(remove);
+                }
                 git.run(&args).await?;
             }
             for path in self.paths.iter() {
@@ -353,6 +357,24 @@ impl Drop for DiscardBackup {
 }
 
 impl GitBinary {
+    async fn discard_tree(&self, files: &Files) -> Result<String> {
+        self.run(&["read-tree", "--empty"]).await?;
+        let mut input = String::new();
+        for (path, blob) in files {
+            input.push_str(&format!(
+                "{:o} {}\t{}\0",
+                blob.mode,
+                blob.oid,
+                path.as_unix_str()
+            ));
+        }
+        self.discard_input(&["update-index", "-z", "--index-info"], input.as_bytes())
+            .await?;
+        let tree = self.run(&["write-tree"]).await?;
+        ensure_revision_is_not_an_option(&tree)?;
+        Ok(tree)
+    }
+
     async fn prepare_restore(
         &self,
         before: &Files,
@@ -453,29 +475,32 @@ impl GitBinary {
     }
 
     async fn discard_entries(&self, paths: &DiscardPaths, tree: Option<&str>) -> Result<Files> {
-        let mut args = if let Some(tree) = tree {
+        let command = if let Some(tree) = tree {
             ensure_revision_is_not_an_option(tree)?;
-            vec!["ls-tree", "-rz", tree, "--"]
+            vec!["ls-tree", "-z", tree, "--"]
         } else {
             vec!["ls-files", "--stage", "-z", "--"]
         };
-        args.extend(paths.iter().map(|path| path.as_unix_str()));
-        let selected: HashSet<_> = paths.iter().collect();
+        let selected: Vec<_> = paths.iter().map(|path| path.as_unix_str()).collect();
         let mut files = Files::default();
-        for record in self.run(&args).await?.split_terminator('\0') {
-            let (header, name) = record.split_once('\t').context("Invalid Git file entry")?;
-            let path = RepoPath::new(name)?;
-            let mut fields = header.split(' ');
-            let mode = u32::from_str_radix(fields.next().context("Missing mode")?, 8)?;
-            let oid = match (fields.next(), fields.next()) {
-                (Some("blob"), Some(oid)) | (Some(oid), Some("0")) => oid.parse()?,
-                _ => bail!("Cannot back up conflicted file or submodule {path:?}"),
-            };
-            ensure!(
-                selected.contains(&path) && mode != 0o160000,
-                "Expected an individual file: {path:?}"
-            );
-            files.insert(path, Blob { mode, oid });
+        for chunk in selected.chunks(128) {
+            let mut args = command.clone();
+            args.extend_from_slice(chunk);
+            for record in self.run(&args).await?.split_terminator('\0') {
+                let (header, name) = record.split_once('\t').context("Invalid Git file entry")?;
+                let path = RepoPath::new(name)?;
+                let mut fields = header.split(' ');
+                let mode = u32::from_str_radix(fields.next().context("Missing mode")?, 8)?;
+                let oid = match (fields.next(), fields.next()) {
+                    (Some("blob"), Some(oid)) | (Some(oid), Some("0")) => oid.parse()?,
+                    _ => bail!("Cannot back up conflicted file or submodule {path:?}"),
+                };
+                ensure!(
+                    chunk.contains(&name) && mode != 0o160000,
+                    "Expected an individual file: {path:?}"
+                );
+                files.insert(path, Blob { mode, oid });
+            }
         }
         Ok(files)
     }

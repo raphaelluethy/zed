@@ -218,6 +218,28 @@ async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+async fn discard_bulk_trash_round_trip(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let mut paths = DiscardPaths::default();
+    for index in 0..1000 {
+        let name = format!("untracked-{index}");
+        std::fs::write(path.join(&name), &name).expect("write");
+        paths.untracked.push(repo_path(&name));
+    }
+    record(&repository, RecordedOperation::Discard(paths), cx).await;
+    assert!(git(path, &["ls-files", "--others"]).await.is_empty());
+    undo(&repository, cx).await.expect("undo");
+    for index in 0..1000 {
+        let name = format!("untracked-{index}");
+        assert_eq!(
+            std::fs::read_to_string(path.join(&name)).expect("read"),
+            name
+        );
+    }
+}
+
+#[gpui::test]
 async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
     cx: &mut TestAppContext,
 ) {

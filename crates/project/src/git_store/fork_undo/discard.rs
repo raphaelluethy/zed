@@ -89,19 +89,19 @@ pub(super) async fn run(
             environment.insert("GIT_LITERAL_PATHSPECS".into(), "1".into());
             let environment = Arc::new(environment);
             for (commit, entries) in [(Some("HEAD"), &paths.all), (None, &paths.unstaged)] {
-                if !entries.is_empty() {
+                for chunk in entries.chunks(128) {
                     backend
                         .checkout_files(
                             commit.map(str::to_owned),
-                            entries.clone(),
+                            chunk.to_vec(),
                             environment.clone(),
                         )
                         .await?;
                 }
             }
-            if !paths.added.is_empty() {
+            for chunk in paths.added.chunks(128) {
                 backend
-                    .unstage_paths(paths.added.clone(), environment)
+                    .unstage_paths(chunk.to_vec(), environment.clone())
                     .await?;
             }
             for path in paths.trash() {

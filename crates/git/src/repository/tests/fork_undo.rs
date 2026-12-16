@@ -66,6 +66,8 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
     git_command(path, ["commit", "-m", "base"]);
     fs::write(path.join("tracked"), "staged").expect("staged");
     git_command(path, ["add", "tracked"]);
+    fs::write(path.join("other"), "unrelated").expect("other");
+    git_command(path, ["add", "other"]);
     fs::write(path.join("tracked"), "unstaged").expect("worktree");
     fs::write(path.join(".gitattributes"), "raw text eol=lf\n").expect("attributes");
     fs::write(path.join("raw"), "one\r\ntwo\r\n").expect("raw");
@@ -90,8 +92,12 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
         "one\r\ntwo"
     );
     assert_eq!(
-        git_command_output(path, ["show", &format!("{reference}^^2:tracked")]),
+        git_command_output(path, ["show", &format!("{reference}^:tracked")]),
         "staged"
+    );
+    assert_eq!(
+        git_command_output(path, ["ls-tree", "--name-only", &format!("{reference}^")]),
+        "tracked"
     );
     assert_eq!(git_command_output(path, ["show", ":tracked"]), "staged");
     assert_eq!(
@@ -99,6 +105,37 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
         "unstaged"
     );
     assert!(git_command_output(path, ["stash", "list"]).is_empty());
+}
+
+#[gpui::test]
+async fn discard_added_before_initial_commit(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git_init_repo(path);
+    fs::write(path.join("added"), "staged").expect("added");
+    git_command(path, ["add", "added"]);
+    fs::write(path.join("added"), "working").expect("edit");
+    let repository =
+        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+            .expect("open repository");
+    repository.set_trusted(false);
+    let backup = repository
+        .backup_discard(DiscardPaths {
+            added: vec![repo_path("added")],
+            ..Default::default()
+        })
+        .await
+        .expect("backup");
+    git_command(path, ["reset", "--quiet", "--", "added"]);
+    fs::remove_file(path.join("added")).expect("trash");
+    let backup = backup.finish().await.expect("record");
+    repository
+        .restore_discard(Arc::new(backup))
+        .await
+        .expect("undo");
+    assert_eq!(git_command_output(path, ["show", ":added"]), "staged");
+    assert_eq!(fs::read(path.join("added")).expect("read"), b"working");
 }
 
 #[gpui::test]
