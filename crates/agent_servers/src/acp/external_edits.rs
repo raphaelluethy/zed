@@ -44,8 +44,8 @@ struct Review {
     _session_release: Subscription,
 }
 
+#[derive(Default)]
 struct Announcement {
-    id: acp_v2::ToolCallId,
     missing: HashMap<PathBuf, Task<bool>>,
 }
 
@@ -112,8 +112,8 @@ impl ExternalEdits {
                 {
                     review.first_live_entry = review.first_live_entry.min(range.start);
                     review.handled.retain(|&index| index < range.start);
-                    // One pending file can combine reports from several removed calls.
-                    review.calls.clear();
+                    review.calls.retain(|&index, _| index < range.start);
+                    // One file can combine reports from both retained and removed calls.
                     review.files.clear();
                 }
             }),
@@ -247,14 +247,7 @@ impl Review {
         if index < self.first_live_entry || self.handled.contains(&index) {
             return;
         }
-        let mut announcement = self
-            .calls
-            .remove(&index)
-            .filter(|announcement| &announcement.id == id)
-            .unwrap_or_else(|| Announcement {
-                id: id.clone(),
-                missing: HashMap::default(),
-            });
+        let mut announcement = self.calls.remove(&index).unwrap_or_default();
         match call.status() {
             ToolCallStatus::Pending
             | ToolCallStatus::InProgress

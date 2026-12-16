@@ -310,6 +310,63 @@ async fn refusal_allows_review_at_a_reused_entry(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn refusal_discards_a_creation_waiting_for_reload(cx: &mut TestAppContext) {
+    let session = Session::new(true, vec![], cx).await;
+    session.thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(None, "create".into(), cx);
+    });
+    session.announce("create", "/a/new", cx);
+    session.fs.insert_file("/a/new", Vec::new()).await;
+    let buffer = session
+        .project
+        .update(cx, |project, cx| project.open_local_buffer("/a/new", cx))
+        .await
+        .expect("open before the write finishes");
+    cx.run_until_parked();
+    session.fs.pause_events();
+    session.fs.insert_file("/a/new", b"created".to_vec()).await;
+    session.send(edit("create", "/a/new", None, "created"), cx);
+    assert!(buffer.read_with(cx, |buffer, _| buffer.is_empty()));
+    session.assert_changes(0, cx);
+
+    session.thread.update(cx, |thread, cx| {
+        thread.finish_local_turn(acp_v2::StopReason::Refusal, cx);
+        assert!(thread.entries().is_empty());
+        thread.push_user_content_block(None, "modify".into(), cx);
+    });
+    session.fs.insert_file("/a/new", b"modified".to_vec()).await;
+    session.send(edit("modify", "/a/new", Some("created"), "modified"), cx);
+    session.fs.unpause_events_and_flush();
+    cx.run_until_parked();
+    session.assert_changes(1, cx);
+    session.reject(cx).await;
+    assert_eq!(
+        session
+            .fs
+            .load(Path::new("/a/new"))
+            .await
+            .expect("existing file"),
+        "created"
+    );
+}
+
+#[gpui::test]
+async fn refusal_preserves_an_earlier_creation_announcement(cx: &mut TestAppContext) {
+    let session = Session::new(true, vec![], cx).await;
+    session.announce("earlier", "/a/new", cx);
+    session.thread.update(cx, |thread, cx| {
+        thread.push_user_content_block(None, "later".into(), cx);
+        thread.finish_local_turn(acp_v2::StopReason::Refusal, cx);
+        assert_eq!(thread.entries().len(), 1);
+    });
+    session.fs.insert_file("/a/new", b"created".to_vec()).await;
+    session.send(edit("earlier", "/a/new", None, "created"), cx);
+    session.assert_changes(1, cx);
+    session.reject(cx).await;
+    assert!(!session.fs.is_file(Path::new("/a/new")).await);
+}
+
 #[gpui::test(iterations = 5)]
 async fn one_reload_for_two_writes(cx: &mut TestAppContext) {
     let session = Session::new(true, vec![], cx).await;

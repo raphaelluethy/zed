@@ -59,8 +59,11 @@ agent. With review off the adapter keeps only the settings observer. Disabling
 the setting or releasing the thread or session cancels pending work. Remote
 projects never install the observer. History and calls that began before
 recording started stay out of review, including replayed v2 content chunks.
-Rewind and refusal cancel pending reviews and discard absence checks before
-new calls can reuse the removed entries' indices.
+
+When a rewind or refusal removes entries, the adapter discards absence checks
+only for the removed calls. A pending file review can combine reports from
+both sides of the cutoff, so the adapter cancels all pending file reviews,
+including those for earlier entries. Those edits stay on disk unreviewed.
 
 An edit announcement starts tracking an already open file without changing the
 agent's last read time. For other paths the adapter checks for absence in the
