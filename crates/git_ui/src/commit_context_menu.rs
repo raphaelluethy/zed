@@ -33,7 +33,7 @@ pub(crate) struct CommitContextMenuData {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitContextMenuSource {
-    GitGraph,
+    GitGraph(Option<[Oid; 2]>),
     GitPanel,
 }
 
@@ -60,7 +60,7 @@ pub(crate) fn commit_context_menu(
         None => format!("Commit {sha_short}"),
     };
 
-    ContextMenu::build(window, cx, move |context_menu, _, _| {
+    ContextMenu::build(window, cx, move |context_menu, _, cx| {
         context_menu
             .when_some(key_context.clone(), |menu, key_context| {
                 menu.parent_key_context(key_context)
@@ -84,6 +84,7 @@ pub(crate) fn commit_context_menu(
                     );
                 }
             })
+            .map(|menu| source.add_compare_entry(menu, repository.as_ref(), &workspace, cx))
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
