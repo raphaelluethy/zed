@@ -175,6 +175,10 @@ impl GitHostingProvider for Github {
         self.base_url.clone()
     }
 
+    fn pull_requests(&self) -> Option<&dyn git::pull_requests::PullRequestHost> {
+        Some(self)
+    }
+
     fn supports_avatars(&self) -> bool {
         // Avatars are not supported for self-hosted GitHub instances
         // See tracking issue: https://github.com/zed-industries/zed/issues/11043

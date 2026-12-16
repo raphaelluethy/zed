@@ -6,6 +6,7 @@ mod gerrit;
 mod gitea;
 mod gitee;
 mod github;
+mod github_pull_requests;
 mod gitiles;
 mod gitlab;
 mod sourcehut;
