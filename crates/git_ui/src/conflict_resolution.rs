@@ -423,9 +423,12 @@ impl ConflictResolutionView {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.mutation = None;
-                if file.is_none() || file == this.selected {
-                    this.error = result.err().map(|error| format!("{error:#}").into());
-                }
+                this.error = result.err().map(|error| match file {
+                    Some(path) if this.selected.as_ref() != Some(&path) => {
+                        format!("{}: {error:#}", path.as_unix_str()).into()
+                    }
+                    _ => format!("{error:#}").into(),
+                });
                 cx.notify();
             })
             .log_err();
@@ -464,12 +467,14 @@ impl ConflictResolutionView {
             // ConflictSet drives the inline controls, but only recognizes complete blocks.
             // A lone separator can be a Markdown heading underline.
             let mut lines = snapshot.text_for_range(0..snapshot.len()).lines();
+            let mut line_number = 0usize;
             while let Some(line) = lines.next() {
+                line_number += 1;
                 ensure!(
                     !line.starts_with("<<<<<<<")
                         && !line.starts_with(">>>>>>>")
                         && !line.starts_with("|||||||"),
-                    "Remove the remaining conflict markers and save the file before staging."
+                    "Remove the conflict marker on line {line_number} and save the file, or stage the file from the Git panel if the line is intentional."
                 );
             }
             let metadata = fs

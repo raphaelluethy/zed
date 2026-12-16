@@ -30,6 +30,8 @@ requires a saved buffer. It checks a text snapshot off the UI thread for
 opening, closing and diff3 base markers of seven or more characters, even
 without labels. This catches incomplete blocks that `ConflictSet` cannot
 display. A line of equals signs alone can underline a Markdown heading.
+The warning identifies the first matching line and directs users to stage
+the file from the Git panel if that line is intentional.
 
 The tab checks the file's modification time, path and buffer version before
 calling `stage_entries`, which would otherwise save dirty buffers. The check

@@ -327,28 +327,38 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
     });
 }
 
-#[gpui::test]
-async fn unsaved_resolution_in_ordinary_editor_blocks_abort(cx: &mut TestAppContext) {
-    let (fs, project) = project(cx).await;
-    let (workspace, mut cx) = window(project.clone(), cx);
-    conflict(&fs, GitOperation::Merge);
-    cx.run_until_parked();
-    let path = project.read_with(&cx, |project, cx| {
-        project
+async fn open_editor(
+    workspace: &Entity<Workspace>,
+    name: &str,
+    cx: &mut VisualTestContext,
+) -> Entity<Editor> {
+    let path = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .project()
+            .read(cx)
             .active_repository(cx)
             .expect("repository")
             .read(cx)
-            .repo_path_to_project_path(&repo_path("a.md"), cx)
+            .repo_path_to_project_path(&repo_path(name), cx)
             .expect("project path")
     });
-    let editor = workspace
-        .update_in(&mut cx, |workspace, window, cx| {
+    workspace
+        .update_in(cx, |workspace, window, cx| {
             workspace.open_path(path, None, true, window, cx)
         })
         .await
         .expect("open file")
         .downcast::<Editor>()
-        .expect("editor");
+        .expect("editor")
+}
+
+#[gpui::test]
+async fn unsaved_resolution_in_ordinary_editor_blocks_abort(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let (workspace, mut cx) = window(project, cx);
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let editor = open_editor(&workspace, "a.md", &mut cx).await;
     let view = tab(&workspace, &mut cx);
     view.update_in(&mut cx, |view, window, cx| {
         assert!(view.editors.is_empty());
@@ -378,7 +388,63 @@ async fn unsaved_resolution_in_ordinary_editor_blocks_abort(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-async fn switching_files_during_validation_does_not_show_stale_errors(cx: &mut TestAppContext) {
+async fn dirty_ordinary_editor_blocks_continue_after_external_staging(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let (workspace, mut cx) = window(project, cx);
+    fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+        state.refs.insert("MERGE_HEAD".into(), "merge-sha".into());
+    })
+    .expect("set merge head");
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let view = tab(&workspace, &mut cx);
+    fs.insert_tree(
+        path!("/project"),
+        json!({"a.md": "resolved", "b.txt": "resolved"}),
+    )
+    .await;
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        for name in ["a.md", "b.txt"] {
+            state.unmerged_paths.remove(&repo_path(name));
+            state
+                .index_contents
+                .insert(repo_path(name), b"resolved".to_vec());
+        }
+    })
+    .expect("stage text files externally");
+    cx.run_until_parked();
+    select(&view, "c.bin", &mut cx);
+    view.update_in(&mut cx, |view, window, cx| {
+        view.resolve(ConflictResolution::Ours, window, cx);
+    });
+    cx.simulate_prompt_answer("Use Ours");
+    cx.run_until_parked();
+    let editor = open_editor(&workspace, "a.md", &mut cx).await;
+    editor.update_in(&mut cx, |editor, window, cx| {
+        editor.set_text("unsaved edit after staging", window, cx);
+    });
+    assert_eq!(view, tab(&workspace, &mut cx));
+    view.update_in(&mut cx, |view, window, cx| {
+        assert!(view.can_run(OperationAction::Continue, cx));
+        assert!(view.editors.is_empty());
+        view.run_operation(OperationAction::Continue, window, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        assert_eq!(
+            view.repository.read(cx).merge.operation,
+            Some(GitOperation::Merge)
+        );
+        assert!(
+            view.error
+                .as_ref()
+                .is_some_and(|error| error.contains("a.md"))
+        );
+    });
+}
+
+#[gpui::test]
+async fn switching_files_during_validation_identifies_the_failing_file(cx: &mut TestAppContext) {
     let (fs, project) = project(cx).await;
     let (workspace, mut cx) = window(project, cx);
     conflict(&fs, GitOperation::Merge);
@@ -392,7 +458,11 @@ async fn switching_files_during_validation_does_not_show_stale_errors(cx: &mut T
     cx.run_until_parked();
     view.read_with(&cx, |view, _| {
         assert_eq!(view.selected, Some(repo_path("b.txt")));
-        assert!(view.error.is_none(), "{:?}", view.error);
+        let error = view.error.as_ref().expect("validation failure");
+        assert!(
+            error.starts_with("a.md: Remove the conflict marker on line 1 "),
+            "{error}"
+        );
     });
 }
 
@@ -416,15 +486,15 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
         })
         .expect("read index")
     };
-    for text in [
-        MARKERS,
-        "before\n>>>>>>> branch\n",
-        "||||||| base\n",
-        "<<<<<<< HEAD\n",
-        "<<<<<<<<<< HEAD\n",
-        "|||||||\n",
-        "x\n>>>>>>>",
-        "Heading\n=======\n",
+    for (text, marker_line) in [
+        (MARKERS, Some(1)),
+        ("before\n>>>>>>> branch\n", Some(2)),
+        ("||||||| base\n", Some(1)),
+        ("<<<<<<< HEAD\n", Some(1)),
+        ("<<<<<<<<<< HEAD\n", Some(1)),
+        ("|||||||\n", Some(1)),
+        ("x\n>>>>>>>", Some(2)),
+        ("Heading\n=======\n", None),
     ] {
         editor.update_in(&mut cx, |editor, window, cx| {
             editor.set_text(text, window, cx)
@@ -449,19 +519,15 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
         assert_eq!(editor.read_with(&cx, |editor, cx| editor.text(cx)), text);
         view.update(&mut cx, ConflictResolutionView::mark_resolved);
         cx.run_until_parked();
-        if text.starts_with("Heading") {
-            assert_eq!(staged().as_deref(), Some(text.as_bytes()));
-        } else {
+        if let Some(line) = marker_line {
             assert!(staged().is_none(), "staged {text:?}");
             view.read_with(&cx, |view, _| {
-                assert!(
-                    view.error
-                        .as_ref()
-                        .is_some_and(|error| error.contains("markers")),
-                    "{:?}",
-                    view.error
-                )
+                let error = view.error.as_ref().expect("marker warning");
+                assert!(error.contains(&format!("on line {line} ")), "{error}");
+                assert!(error.contains("stage the file from the Git panel"));
             });
+        } else {
+            assert_eq!(staged().as_deref(), Some(text.as_bytes()));
         }
     }
 }
@@ -537,6 +603,11 @@ async fn operation_bar_shows_skip_for_sequenced_operations(cx: &mut TestAppConte
         assert!(tree.contains("\"Continue\""), "{operation:?}: {tree}");
         assert_eq!(
             tree.contains("\"Skip\""),
+            operation != GitOperation::Merge,
+            "{operation:?}"
+        );
+        assert_eq!(
+            view.read_with(&cx, |view, cx| view.can_run(OperationAction::Skip, cx)),
             operation != GitOperation::Merge,
             "{operation:?}"
         );
