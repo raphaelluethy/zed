@@ -1,5 +1,4 @@
 mod branch_mode;
-mod stash_selected;
 
 use git_ui_core::askpass_modal::AskPassModal;
 pub(crate) use git_ui_core::notifications::{open_output, show_error_toast};
@@ -219,7 +218,6 @@ enum StashKind {
     All,
     Tracked,
     Staged,
-    Selected,
 }
 
 impl StashKind {
@@ -228,7 +226,6 @@ impl StashKind {
             StashKind::All => "Stash All",
             StashKind::Tracked => "Stash Tracked",
             StashKind::Staged => "Stash Staged",
-            StashKind::Selected => "Stash Selected Files",
         }
     }
 
@@ -237,7 +234,6 @@ impl StashKind {
             StashKind::All => "stash",
             StashKind::Tracked => "stash tracked",
             StashKind::Staged => "stash staged",
-            StashKind::Selected => "stash selected files",
         }
     }
 }
@@ -1342,7 +1338,6 @@ pub struct GitPanel {
     selected_entry: Option<usize>,
     marked_entries: HashSet<TreeKey>,
     marked_directories: HashSet<TreeKey>,
-    pending_stash_selection: Option<stash_selected::Selection>,
     mark_range_gesture: Option<MarkRangeGesture>,
     tracked_count: usize,
     tracked_staged_count: usize,
@@ -1794,7 +1789,6 @@ impl GitPanel {
                 selected_entry: None,
                 marked_entries: HashSet::default(),
                 marked_directories: HashSet::default(),
-                pending_stash_selection: None,
                 mark_range_gesture: None,
                 tracked_count: 0,
                 tracked_staged_count: 0,
@@ -4118,7 +4112,6 @@ impl GitPanel {
     }
 
     fn perform_stash(&mut self, kind: StashKind, message: Option<String>, cx: &mut Context<Self>) {
-        let selection = self.pending_stash_selection.take();
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
@@ -4130,10 +4123,6 @@ impl GitPanel {
                         StashKind::All => repo.stash_all(message, cx),
                         StashKind::Tracked => repo.stash_tracked(message, cx),
                         StashKind::Staged => repo.stash_staged(message, cx),
-                        StashKind::Selected => match selection {
-                            Some(selection) => selection.stash(repo, message, cx),
-                            None => Task::ready(Err(anyhow::anyhow!("Select the files again."))),
-                        },
                     })
                     .await;
                 this.update(cx, |this, cx| {
@@ -9198,12 +9187,6 @@ impl GitPanel {
                 .context(self.list_focus_handle.clone())
                 .action(stage_title, ToggleStaged.boxed_clone())
                 .action(restore_title, RestoreFile::default().boxed_clone())
-                .when(self.can_stash_selected(cx), |menu| {
-                    menu.action(
-                        StashKind::Selected.title(),
-                        stash_selected::StashSelected.boxed_clone(),
-                    )
-                })
                 .separator()
                 .action("Unstaged Changes", ViewUnstagedChanges.boxed_clone())
                 .action("Staged Changes", ViewStagedChanges.boxed_clone())
@@ -10262,9 +10245,6 @@ impl Render for GitPanel {
                     .on_action(cx.listener(Self::stage_range))
                     .on_action(cx.listener(Self::stage_selected))
                     .on_action(cx.listener(Self::unstage_selected))
-                    .when(self.can_stash_selected(cx), |this| {
-                        this.on_action(cx.listener(Self::stash_selected))
-                    })
                     .on_action(cx.listener(Self::stage_section))
                     .on_action(cx.listener(Self::unstage_section))
                     .on_action(cx.listener(Self::revert_selected))
@@ -11005,8 +10985,6 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
-    mod stash_selected_tests;
-
     use editor::SplittableEditor;
     use git::{
         repository::repo_path,
