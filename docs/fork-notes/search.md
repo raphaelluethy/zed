@@ -2,13 +2,15 @@
 
 ## SE1: Host search delegates outside their modals {#se1}
 
-The host owns dismissal. The file finder and command palette keep an optional
-weak handle so only their own modals receive dismissal events.
+The host owns dismissal. Detached delegates use invalid weak handles so they
+cannot dismiss a modal or report an action as a command palette invocation.
 
-When Search Everywhere opens, build the hidden actions picker before the
-host takes focus. The picker's initial empty query captures actions for the
-currently focused element. Build the symbols picker only when needed because
-its initial query contacts language servers.
+For SE2, construct the command delegate before Search Everywhere takes focus.
+It captures the actions available to the focused element immediately. Build the
+symbols picker only when needed because its initial query contacts language
+servers. The file finder replays the latest query when navigation history
+loads, but it does not replay confirmations. Wait for a match before forwarding
+confirmation.
 
 Check these upstream files when syncing:
 
