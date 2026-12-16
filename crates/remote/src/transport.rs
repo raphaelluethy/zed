@@ -24,7 +24,7 @@ pub mod wsl;
 
 // Keep this aligned with the upstream revision merged into the fork. A floating
 // Nightly can introduce incompatible RPCs even when the package version is unchanged.
-const UPSTREAM_NIGHTLY: &str = "1.34.0+nightly.3581.7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586";
+const UPSTREAM_NIGHTLY: &str = "1.34.0+nightly.3590.94963a084a8d8af389f44932d9ae0f967212548b";
 
 struct ServerRelease {
     channel: ReleaseChannel,
