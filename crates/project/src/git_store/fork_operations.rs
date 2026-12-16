@@ -75,16 +75,17 @@ impl Repository {
     ) -> Task<Result<CommitDiff>> {
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
-        cx.spawn(async move |cx| {
+        cx.background_spawn(async move {
             let local = repository_state
                 .await
                 .map_err(|error| anyhow!(error))?
                 .into_local()?;
             let _permit = object_read_limiter.acquire_arc().await;
-            let diff = local.backend.load_range_diff(base, head).await?;
-            Ok(cx
-                .background_spawn(async move { decode_commit_diff(diff) })
-                .await)
+            local
+                .backend
+                .load_range_diff(base, head)
+                .await
+                .map(decode_commit_diff)
         })
     }
 
