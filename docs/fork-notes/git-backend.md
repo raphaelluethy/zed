@@ -61,14 +61,17 @@ operation. Git's error on a subsequent sequence may be the only indication
 that commits remain. Run `git cherry-pick --continue` or `git revert --continue`
 in a terminal to finish.
 
-`load_conflict_stages` reads literal index paths and skips submodule stages.
+Callers such as MC2 must load stages on demand when the user selects a file.
+Never preload stages for every conflicted file. `load_conflict_stages` reads
+literal index paths and skips submodule stages.
 Only trusted repositories run Git's checkout filters. In untrusted repositories
 the reader returns raw blobs without line ending or encoding conversion. LFS
 pointers stay as pointers because Git skips smudge filters.
 
 The reader shares the object read limiter with range diffs. It checks the
 stored size before starting a filter and caps the combined output at 32 MiB
-per path. `ConflictStagesTooLarge` identifies the path and limit.
+per path. `ConflictStagesTooLarge` identifies the path and limit. The reader
+retains only the first 64 KiB of each filter's diagnostic output.
 
 Whole-file resolution needs only index metadata, so it also works for
 oversized and binary files. Ours means index stage 2 and

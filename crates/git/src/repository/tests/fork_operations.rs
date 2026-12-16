@@ -576,20 +576,24 @@ async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestA
         assert_eq!(error.path, tracked);
         assert_eq!(error.limit_bytes, limit_bytes);
     }
+    fs::write(path.join("diagnostic"), vec![b'x'; 1024 * 1024]).expect("large diagnostic");
     git_command(path, ["config", "filter.marker.required", "true"]);
     git_command(
         path,
         [
             "config",
             "filter.marker.smudge",
-            "echo filter-rejected >&2; exit 1",
+            "echo filter-rejected >&2; cat diagnostic >&2 && echo done > drained; exit 1",
         ],
     );
     let error = repository
         .load_conflict_stages(tracked)
         .await
-        .expect_err("filter failed");
-    assert!(error.to_string().contains("filter-rejected"), "{error}");
+        .expect_err("filter failed")
+        .to_string();
+    assert!(path.join("drained").is_file());
+    let start = error.find("filter-rejected").expect("filter diagnostic");
+    assert_eq!(error.len() - start, 64 * 1024);
 }
 
 #[gpui::test]

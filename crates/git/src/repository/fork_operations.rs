@@ -2,6 +2,7 @@ use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILTER_STDERR_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictResolution {
@@ -408,7 +409,19 @@ impl RealGitRepository {
                 ensure_revision_is_not_an_option(&oid)?;
                 // Git may materialize the entire input before running a smudge
                 // filter, and the filter can expand it beyond the stored size.
-                let size = git.run(&["cat-file", "-s", &oid]).await?.parse::<u64>()?;
+                let output = git
+                    .build_command(&["cat-file", "-s", &oid])
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "git cat-file -s failed for {path:?} ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let size = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
                 let remaining = limit_bytes - budget.total_bytes;
                 anyhow::ensure!(
                     size <= remaining,
@@ -426,6 +439,7 @@ impl RealGitRepository {
                     .kill_on_drop(true)
                     .spawn()?;
                 let stdout = child.stdout.take().context("git cat-file has no stdout")?;
+                let mut stderr = child.stderr.take().context("git cat-file has no stderr")?;
                 let mut bytes = Vec::new();
                 let read_stage = async {
                     stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
@@ -438,14 +452,23 @@ impl RealGitRepository {
                     );
                     anyhow::Ok(())
                 };
-                let (_, output) = futures::try_join!(read_stage, async {
-                    child.output().await.context("waiting for git cat-file")
+                let read_stderr = async {
+                    let mut diagnostic = Vec::new();
+                    (&mut stderr)
+                        .take(MAX_FILTER_STDERR_BYTES)
+                        .read_to_end(&mut diagnostic)
+                        .await?;
+                    // A filter may block on a full pipe before it finishes writing stdout.
+                    futures::io::copy(stderr, &mut futures::io::sink()).await?;
+                    anyhow::Ok(diagnostic)
+                };
+                let (_, diagnostic, status) = futures::try_join!(read_stage, read_stderr, async {
+                    child.status().await.context("waiting for git cat-file")
                 })?;
                 anyhow::ensure!(
-                    output.status.success(),
-                    "git cat-file failed for {path:?} ({}): {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
+                    status.success(),
+                    "git cat-file failed for {path:?} ({status}): {}",
+                    String::from_utf8_lossy(&diagnostic)
                 );
                 let (bom, content) = decode_byte_header(&bytes);
                 stages.is_binary |= content == ByteContent::Binary
