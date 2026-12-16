@@ -21,7 +21,14 @@ Upstream files to check during a sync:
 The existing `Repository::stash_entries` uses the same `Stash` RPC on remote
 projects. Git includes selected untracked files and both staged and unstaged
 changes to a selected file. Git leaves unrelated staged changes in place but also
-copies them into the stash snapshot.
+copies them into the stash snapshot. If you edit or discard those changes or
+switch branches, applying or popping the stash can restore them or cause conflicts
+in files outside the selection.
+
+Like **Stash All**, `stash_paths` passes paths as command-line arguments, so a
+large selection can exceed the operating system's command-line length limit.
+We leave that limit to upstream so both actions use the same Git backend locally
+and remotely.
 
 Git refuses to stash while any file has unresolved merge conflicts, even outside
 the selection. The action checks the cached conflict count before prompting and
