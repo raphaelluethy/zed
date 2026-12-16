@@ -8,6 +8,18 @@ fn diverge_without_conflicts(path: &Path) {
     git_command(path, ["commit", "--allow-empty", "-m", "main change"]);
 }
 
+#[cfg(unix)]
+fn install_hook(repository: &RealGitRepository, name: &str, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    repository.set_trusted(true);
+    let hooks = repository.git_dir.join("hooks");
+    fs::create_dir_all(&hooks).expect("hooks");
+    let hook = hooks.join(name);
+    fs::write(&hook, format!("#!/bin/sh\nset -e\n{script}\n")).expect("write hook");
+    fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).expect("enable hook");
+}
+
 #[gpui::test]
 async fn rebase_replays_the_current_branch(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
@@ -90,8 +102,13 @@ async fn rebase_branch_passes_both_revisions_to_one_command(cx: &mut TestAppCont
         OperationOutcome::Completed
     );
     let trace = fs::read_to_string(trace).expect("trace");
-    assert!(trace.contains("git rebase main topic"), "{trace}");
-    assert!(!trace.contains("git checkout"), "{trace}");
+    // Older Git versions run checkout themselves after starting the rebase.
+    let first_command = trace.lines().find_map(|line| line.split_once("built-in: "));
+    assert_eq!(
+        first_command.map(|(_, command)| command),
+        Some("git rebase main topic"),
+        "{trace}"
+    );
     assert_eq!(
         git_command_output(path, ["branch", "--show-current"]),
         "topic"
@@ -626,20 +643,30 @@ async fn empty_reword_does_not_amend_the_upstream_cherry_pick(cx: &mut TestAppCo
     );
 }
 
-#[gpui::test]
-async fn rejected_todo_restores_the_branch_before_continue_can_drop_a_commit(
-    cx: &mut TestAppContext,
-) {
-    let (directory, repository) = setup_repository(cx);
-    let path = directory.path();
+async fn plan_missing_tip(
+    path: &Path,
+    repository: &RealGitRepository,
+) -> (RebasePlan, Vec<(Oid, RebaseAction)>) {
     diverge_without_conflicts(path);
     let mut plan = repository.rebase_plan("topic".into()).await.expect("plan");
     let actions = vec![(plan.head, RebaseAction::Pick)];
     // Model a commit arriving between the tips check and Git reading the todo.
     fs::write(path.join("tracked"), "keep").expect("write");
     git_command(path, ["commit", "-am", "omitted"]);
-    let head = git_command_output(path, ["rev-parse", "HEAD"]);
-    plan.head = head.parse().expect("head");
+    plan.head = git_command_output(path, ["rev-parse", "HEAD"])
+        .parse()
+        .expect("head");
+    (plan, actions)
+}
+
+#[gpui::test]
+async fn rejected_todo_restores_the_branch_before_continue_can_drop_a_commit(
+    cx: &mut TestAppContext,
+) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let (plan, actions) = plan_missing_tip(path, &repository).await;
+    let head = plan.head.to_string();
     let error = repository
         .rebase_interactive(plan, actions, operation_environment())
         .await
@@ -659,6 +686,107 @@ async fn rejected_todo_restores_the_branch_before_continue_can_drop_a_commit(
     );
     assert!(!repository.git_dir.join("zed-rebase").exists());
     assert!(error.to_string().contains("stale"), "{error}");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn failed_abort_preserves_the_rejection_and_warns_against_continue(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let (plan, actions) = plan_missing_tip(path, &repository).await;
+    let head = plan.head.to_string();
+    install_hook(&repository, "post-checkout", ": > .git/index.lock");
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("abort blocked by index lock");
+    assert!(repository.git_dir.join("rebase-merge/dropped").exists());
+    assert!(error.to_string().contains("Abort the rebase"), "{error:#}");
+    assert!(error.to_string().contains("Continue"), "{error:#}");
+    assert!(format!("{error:#}").contains("index.lock"), "{error:#}");
+    let rejection = error
+        .downcast_ref::<GitBinaryCommandError>()
+        .expect("start error");
+    assert!(rejection.stderr.contains("omitted"), "{rejection}");
+    fs::remove_file(repository.git_dir.join("index.lock")).expect("release index");
+    repository
+        .abort_operation(operation_environment())
+        .await
+        .expect("retry abort");
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), head);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn rejected_todo_does_not_abort_a_different_onto(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let (plan, actions) = plan_missing_tip(directory.path(), &repository).await;
+    let head = plan.head.to_string();
+    install_hook(
+        &repository,
+        "post-checkout",
+        r#"echo "$1" > .git/rebase-merge/onto"#,
+    );
+    repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("rejected todo");
+    assert_eq!(
+        fs::read_to_string(repository.git_dir.join("rebase-merge/onto"))
+            .expect("preserved")
+            .trim(),
+        head
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn pre_rebase_failure_does_not_abort_without_the_editor_sentinel(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    diverge_without_conflicts(directory.path());
+    let plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::Pick)];
+    install_hook(
+        &repository,
+        "pre-rebase",
+        r#"mkdir -p .git/rebase-merge
+echo "$1" > .git/rebase-merge/onto
+: > .git/rebase-merge/marker
+exit 1"#,
+    );
+    let trace = repository.git_dir.join("trace");
+    let mut environment = operation_environment();
+    Arc::make_mut(&mut environment)
+        .insert("GIT_TRACE".into(), trace.to_string_lossy().into_owned());
+    repository
+        .rebase_interactive(plan, actions, environment)
+        .await
+        .expect_err("pre-rebase failed");
+    assert!(repository.git_dir.join("rebase-merge/marker").exists());
+    assert!(
+        !fs::read_to_string(trace)
+            .expect("trace")
+            .contains("rebase --abort")
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn failed_first_pick_keeps_the_rebase_in_progress(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    diverge_without_conflicts(directory.path());
+    let plan = repository.rebase_plan("topic".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::Pick)];
+    install_hook(&repository, "prepare-commit-msg", "exit 1");
+    repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("first pick failed");
+    assert!(repository.git_dir.join("rebase-merge/done").exists());
+    assert_eq!(
+        repository.operation_in_progress().await.expect("operation"),
+        Some(GitOperation::Rebase)
+    );
 }
 
 #[gpui::test]
