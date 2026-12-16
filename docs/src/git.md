@@ -108,6 +108,12 @@ See [Configuring Zed](./configuring-zed.md) for more about the Settings Editor.
 
 You can switch between modes at any time. Your preference applies to [Project Diff](#project-diff), [File History](#file-history), and [Stash Diff View](#stash-diff-view). These diff views function as [multibuffers](./multibuffers.md), allowing you to edit multiple excerpts simultaneously.
 
+## Compare commits {#compare-commits}
+
+In a local repository, open the Git Graph with {#action git_graph::Open}. `Cmd`-click two commits on macOS or `Ctrl`-click them on Linux and Windows. Right-click a commit and choose **Compare Commits**.
+
+The diff uses the older commit as the base. Choose **Swap** to reverse the comparison in the same tab. To unmark a commit, use the same modifier and click it again. A plain click clears all marks and selects one commit.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.
