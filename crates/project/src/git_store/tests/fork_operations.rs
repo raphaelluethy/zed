@@ -421,6 +421,7 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         assert_eq!(repository.merge.operation, None);
         for receiver in [
             repository.rebase("topic".into(), cx),
+            repository.rebase_branch("main".into(), "topic".into(), cx),
             repository.merge("topic".into(), cx),
             repository.cherry_pick(vec!["topic".into()], cx),
             repository.revert(vec!["topic".into()], cx),

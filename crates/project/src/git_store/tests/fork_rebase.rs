@@ -35,10 +35,21 @@ async fn rebase_jobs_share_the_operation_queue(cx: &mut TestAppContext) {
     repository.read_with(cx, |repository, _| {
         assert_eq!(repository.merge.operation, None)
     });
+    let outcome = repository
+        .update(cx, |repository, cx| {
+            repository.rebase_branch("main".into(), "topic".into(), cx)
+        })
+        .await
+        .expect("branch rebase job")
+        .expect("branch rebase");
+    assert_eq!(outcome, OperationOutcome::Completed);
     fs.with_git_state(dot_git, false, |state| {
         assert_eq!(
             state.fork_operations.started,
-            [(GitOperation::Rebase, vec!["topic".into()])]
+            [
+                (GitOperation::Rebase, vec!["topic".into()]),
+                (GitOperation::Rebase, vec!["main".into(), "topic".into()]),
+            ]
         );
     })
     .expect("recorded rebase");
