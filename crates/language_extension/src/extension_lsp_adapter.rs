@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use extension::{Extension, ExtensionLanguageServerProxy, WorktreeDelegate};
 use futures::{FutureExt, future::join_all, lock::OwnedMutexGuard};
 use gpui::{App, AppContext, AsyncApp, Task};
@@ -13,8 +13,7 @@ use language::{
     LanguageServerBinaryLocations, LspAdapter, LspAdapterDelegate, Toolchain,
 };
 use lsp::{
-    CodeActionKind, LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName,
-    LanguageServerSelector, Uri,
+    CodeActionKind, LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName, Uri,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -51,6 +50,48 @@ impl WorktreeDelegate for WorktreeDelegateAdapter {
     }
 }
 
+impl LanguageServerRegistryProxy {
+    fn unload_language_server(
+        &self,
+        language: &LanguageName,
+        language_server_name: &LanguageServerName,
+        forward_remote_stop: bool,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        self.language_registry
+            .remove_lsp_adapter(language, language_server_name);
+
+        let shutdown = |store: &mut project::LspStore,
+                        cx: &mut gpui::Context<project::LspStore>| {
+            store.shutdown_extension_language_server(language_server_name, forward_remote_stop, cx)
+        };
+        let mut tasks = Vec::new();
+        match &self.lsp_access {
+            LspAccess::ViaLspStore(lsp_store) => {
+                if let Ok(stop_task) = lsp_store.update(cx, shutdown) {
+                    tasks.push(stop_task);
+                }
+            }
+            LspAccess::ViaWorkspaces(lsp_store_provider) => {
+                if let Ok(lsp_stores) = lsp_store_provider(cx) {
+                    for lsp_store in lsp_stores {
+                        tasks.push(lsp_store.update(cx, shutdown));
+                    }
+                }
+            }
+            LspAccess::Noop => {}
+        }
+
+        cx.background_spawn(async move {
+            let results = join_all(tasks).await;
+            for result in results {
+                result?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
     fn register_language_server(
         &self,
@@ -74,50 +115,16 @@ impl ExtensionLanguageServerProxy for LanguageServerRegistryProxy {
         language_server_name: &LanguageServerName,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        self.language_registry
-            .remove_lsp_adapter(language, language_server_name);
+        self.unload_language_server(language, language_server_name, true, cx)
+    }
 
-        let mut tasks = Vec::new();
-        match &self.lsp_access {
-            LspAccess::ViaLspStore(lsp_store) => {
-                if let Ok(stop_task) = lsp_store.update(cx, |lsp_store, cx| {
-                    lsp_store.shutdown_local_language_servers_for_buffers(
-                        Vec::new(),
-                        HashSet::from_iter([LanguageServerSelector::Name(
-                            language_server_name.clone(),
-                        )]),
-                        cx,
-                    )
-                }) {
-                    tasks.push(stop_task);
-                }
-            }
-            LspAccess::ViaWorkspaces(lsp_store_provider) => {
-                if let Ok(lsp_stores) = lsp_store_provider(cx) {
-                    for lsp_store in lsp_stores {
-                        lsp_store.update(cx, |lsp_store, cx| {
-                            let stop_task = lsp_store.shutdown_local_language_servers_for_buffers(
-                                Vec::new(),
-                                HashSet::from_iter([LanguageServerSelector::Name(
-                                    language_server_name.clone(),
-                                )]),
-                                cx,
-                            );
-                            tasks.push(stop_task);
-                        });
-                    }
-                }
-            }
-            LspAccess::Noop => {}
-        }
-
-        cx.background_spawn(async move {
-            let results = join_all(tasks).await;
-            for result in results {
-                result?;
-            }
-            Ok(())
-        })
+    fn remove_disabled_language_server(
+        &self,
+        language: &LanguageName,
+        language_server_name: &LanguageServerName,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        self.unload_language_server(language, language_server_name, false, cx)
     }
 
     fn update_language_server_status(

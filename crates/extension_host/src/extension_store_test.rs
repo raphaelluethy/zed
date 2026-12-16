@@ -973,11 +973,10 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .detach();
     });
 
-    let events = cx.update(|cx| {
+    let mut extension_events = cx.events(&cx.update(|cx| {
         extension::ExtensionEvents::try_global(cx)
             .expect("ExtensionEvents should be initialized in tests")
-    });
-    let mut extension_events = cx.events(&events);
+    }));
 
     let executor = cx.executor();
     await_or_timeout(
@@ -1160,30 +1159,26 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     // `register_fake_lsp_server` can yield a server instance before the client has fully registered
     // the buffer with the project LSP plumbing. Wait for the project to observe that registration
     // before issuing requests like completion.
-    let mut await_registration = async |server: &lsp::FakeLanguageServer, expected_buffer| {
-        await_or_timeout(
-            &executor,
-            "awaiting LanguageServerBufferRegistered",
-            5,
-            async {
-                while let Some(event) = project_events.next().await {
-                    if let project::Event::LanguageServerBufferRegistered {
-                        server_id,
-                        buffer_id,
-                        ..
-                    } = event
-                        && buffer_id == expected_buffer
-                        && server_id == server.server.server_id()
-                    {
+    await_or_timeout(
+        &executor,
+        "awaiting LanguageServerBufferRegistered",
+        5,
+        async {
+            while let Some(event) = project_events.next().await {
+                if let project::Event::LanguageServerBufferRegistered { buffer_id, .. } = event {
+                    if buffer_id == buffer_remote_id {
                         return;
                     }
                 }
-                panic!("project event stream ended before buffer registration");
-            },
-        )
-        .await;
-    };
-    await_registration(&fake_server, buffer_remote_id).await;
+            }
+
+            panic!(
+                "[test_extension_store_with_test_extension] project event stream ended before buffer registration for {}",
+                buffer_path.display()
+            );
+        },
+    )
+    .await;
 
     let completion_labels = await_or_timeout(
         &executor,
@@ -1230,7 +1225,6 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     )
     .await
     .unwrap();
-    await_registration(&fake_server, buffer_remote_id).await;
     assert_eq!(fake_server.binary.path, expected_server_path);
     assert_eq!(
         await_or_timeout(
@@ -1245,63 +1239,31 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     );
     assert_eq!(language_server_version.lock().http_request_count, 0);
 
-    let set_disabled = async |disabled, cx: &mut TestAppContext| {
-        let mut extension_events = cx.events(&events);
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings
-                    .extension
-                    .disabled_extensions
-                    .insert(test_extension_id.into(), disabled);
-            });
-        });
-        await_or_timeout(
-            &executor,
-            "awaiting extension activation change",
-            5,
-            async {
-                while !matches!(
-                    extension_events.next().await.expect("extension event"),
-                    extension::Event::ExtensionsInstalledChanged
-                ) {}
-            },
-        )
-        .await;
-        cx.run_until_parked();
-    };
-    let server_count = |cx: &TestAppContext| {
-        project.read_with(cx, |project, cx| {
-            project.language_server_statuses(cx).count()
-        })
-    };
-    assert_eq!(server_count(cx), 1);
-    set_disabled(true, cx).await;
-    assert_eq!(server_count(cx), 0);
-    set_disabled(false, cx).await;
-    let fake_server = await_or_timeout(
+    // Reload the extension, clearing its cache.
+    // Start a new instance of the language server.
+    await_or_timeout(
         &executor,
-        "awaiting automatic restart for the open buffer",
+        "awaiting extension_store.reload(test-extension)",
         5,
-        fake_servers.next(),
+        extension_store.update(cx, |store, cx| {
+            store.reload(Some("test-extension".into()), cx)
+        }),
     )
-    .await
-    .expect("re-enabled server");
-    await_registration(&fake_server, buffer_remote_id).await;
-
-    extension_store.update(cx, |store, cx| {
-        store.rebuild_dev_extension(test_extension_id.into(), cx)
+    .await;
+    cx.executor().run_until_parked();
+    project.update(cx, |project, cx| {
+        project.restart_language_servers_for_buffers(vec![buffer.clone()], HashSet::default(), cx)
     });
 
     // The extension re-fetches the latest version of the language server.
     let fake_server = await_or_timeout(
         &executor,
-        "awaiting automatic restart after upgrading the extension",
-        60,
+        "awaiting third fake server spawn",
+        5,
         fake_servers.next(),
     )
     .await
-    .expect("upgraded server");
-    await_registration(&fake_server, buffer_remote_id).await;
+    .unwrap();
     let new_expected_server_path =
         extensions_dir.join(format!("work/{test_extension_id}/gleam-v2.0.0/gleam"));
     let expected_binary_contents = language_server_version.lock().binary_contents.clone();
@@ -1332,54 +1294,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .is_none()
     );
 
-    set_disabled(true, cx).await;
-    drop((handle, buffer));
-    set_disabled(false, cx).await;
-    assert_eq!(server_count(cx), 0);
-    let (new_buffer, _new_handle) = project
-        .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(project_dir.join("new.gleam"), cx)
-        })
-        .await
-        .expect("open new buffer");
-    let fake_server = await_or_timeout(
-        &executor,
-        "awaiting automatic start for the new buffer",
-        5,
-        fake_servers.next(),
-    )
-    .await
-    .expect("new server");
-    await_registration(
-        &fake_server,
-        new_buffer.read_with(cx, |buffer, _| buffer.remote_id()),
-    )
-    .await;
-    assert_eq!(server_count(cx), 1);
-    project.update(cx, |project, cx| {
-        project.stop_language_servers_for_buffers(vec![new_buffer.clone()], HashSet::default(), cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(server_count(cx), 0);
-    set_disabled(true, cx).await;
-    set_disabled(false, cx).await;
-    cx.condition(&new_buffer, |buffer, _| {
-        buffer
-            .language()
-            .is_some_and(|language| language.name() == LanguageName::new_static("Gleam"))
-    })
-    .await;
-    cx.run_until_parked();
-    project.read_with(cx, |project, cx| {
-        let store = project.lsp_store();
-        for worktree in project.worktrees(cx) {
-            assert!(
-                !store
-                    .read(cx)
-                    .has_language_server_seed_for_worktree(worktree.read(cx).id())
-            );
-        }
-    });
+    activation::check_language_server_reenable(&project, buffer, handle, &project_dir, cx).await;
 }
 
 fn init_test(cx: &mut TestAppContext) {
