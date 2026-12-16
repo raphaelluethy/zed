@@ -36,14 +36,13 @@ pub(super) async fn run(
             anyhow::Ok(repository.work_directory_abs_path.clone())
         })??;
         cx.background_spawn(async move {
-            let LocalRepositoryState {
-                backend,
-                fs,
-                mut environment,
-            } = local;
+            let LocalRepositoryState { backend, fs, .. } = local;
             let paths = backup.paths();
-            // Git treats even paths following `--` as patterns by default.
-            Arc::make_mut(&mut environment).insert("GIT_LITERAL_PATHSPECS".into(), "1".into());
+            // Use the same environment as the backup. Project overrides like
+            // GIT_INDEX_FILE could otherwise redirect just the checkout.
+            let mut environment = HashMap::default();
+            environment.insert("GIT_LITERAL_PATHSPECS".into(), "1".into());
+            let environment = Arc::new(environment);
             for (commit, entries) in [(Some("HEAD"), &paths.all), (None, &paths.unstaged)] {
                 if !entries.is_empty() {
                     backend

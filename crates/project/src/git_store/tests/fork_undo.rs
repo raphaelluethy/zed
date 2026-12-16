@@ -174,11 +174,13 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
     git(path, &["add", "."]).await;
     git(path, &["commit", "-m", "files"]).await;
     git(path, &["rm", "deleted"]).await;
-    for file in ["tracked", "full", "new,file"] {
+    // The added file's literal path would match an unrelated file as a pathspec.
+    let partial = ["tracked", "full", "new,file", "[u]nrelated"];
+    for file in partial {
         write(file, "staged");
     }
     git(path, &["add", "."]).await;
-    for file in ["tracked", "full", "new,file"] {
+    for file in partial {
         write(file, "unstaged");
     }
     write("-untracked", "raw");
@@ -187,7 +189,7 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
         &repository,
         RecordedOperation::Discard(DiscardPaths {
             all: vec![repo_path("full"), repo_path("deleted")],
-            unstaged: vec![repo_path("tracked")],
+            unstaged: vec![repo_path("tracked"), repo_path("[u]nrelated")],
             added: vec![repo_path("new,file")],
             untracked: vec![repo_path("-untracked")],
         }),
@@ -198,6 +200,7 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
     assert_eq!(read("full"), "original");
     assert_eq!(read("deleted"), "original");
     assert_eq!(read("tracked"), "staged");
+    assert_eq!(read("[u]nrelated"), "staged");
     assert_eq!(git(path, &["show", ":tracked"]).await, "staged");
     assert!(!path.join("new,file").exists());
     assert!(!path.join("-untracked").exists());
@@ -229,7 +232,7 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
         .await
         .expect("undo job")
         .expect("retry");
-    for file in ["tracked", "full", "new,file"] {
+    for file in partial {
         assert_eq!(read(file), "unstaged");
         assert_eq!(git(path, &["show", &format!(":{file}")]).await, "staged");
     }

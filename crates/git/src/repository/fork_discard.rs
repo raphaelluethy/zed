@@ -62,8 +62,15 @@ impl DiscardBackup {
             !selected.is_empty() && selected.len() == paths.iter().count(),
             "Expected distinct files to discard"
         );
+        let has_tracked = selected.len() != paths.untracked.len();
+        // stash create can run the repository's clean filters.
+        ensure!(
+            !has_tracked || git.is_trusted,
+            "Trust this project before backing up tracked changes"
+        );
         let before = git.working_files(&paths, true).await?;
-        let mut index = git.discard_entries(&paths, None).await?;
+        let initial_index = git.discard_entries(&paths, None).await?;
+        let mut index = initial_index.clone();
         for path in &paths.untracked {
             ensure!(
                 !index.contains_key(path) && before.contains_key(path),
@@ -76,12 +83,7 @@ impl DiscardBackup {
 
         let mut head = None;
         let mut parent = None;
-        if selected.len() != paths.untracked.len() {
-            // stash create can run the repository's clean filters.
-            ensure!(
-                git.is_trusted,
-                "Trust this project before backing up tracked changes"
-            );
+        if has_tracked {
             let tip = git
                 .undo_head()
                 .await
@@ -135,6 +137,14 @@ impl DiscardBackup {
         }
         let commit = git.run(&args).await?;
         let oid = commit.parse()?;
+        ensure!(
+            git.discard_entries(&paths, None).await? == initial_index
+                && git.working_files(&paths, false).await? == before,
+            "Files or staging changed during backup. Try discarding again."
+        );
+        if let Some(tip) = &head {
+            ensure!(git.undo_head().await? == *tip, "HEAD changed during backup");
+        }
         let reference = format!("refs/zed/discard/{}", Uuid::new_v4());
         ensure_revision_is_not_an_option(&commit)?;
         git.run(&["update-ref", "--no-deref", &reference, &commit, ""])
@@ -247,12 +257,34 @@ impl DiscardBackup {
 
         // Preparing large blobs can take time. Recheck the entire selection
         // before publishing even the first change.
+        let mut metadata = HashMap::default();
+        for path in after.keys() {
+            metadata.insert(path, fs::symlink_metadata(git.checked_file(path)?)?);
+        }
         check().await?;
         if args.len() > 2 {
             git.run(&args).await?;
         }
         for path in self.paths.iter() {
             let destination = git.checked_file(path)?;
+            if let Some(expected) = metadata.get(path) {
+                let current = fs::symlink_metadata(&destination)?;
+                let unchanged = current.file_type() == expected.file_type()
+                    && current.len() == expected.len()
+                    && current.modified()? == expected.modified()?;
+                #[cfg(unix)]
+                let unchanged = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    unchanged
+                        && current.dev() == expected.dev()
+                        && current.ino() == expected.ino()
+                        && current.mode() == expected.mode()
+                };
+                ensure!(
+                    unchanged,
+                    "Cannot undo discard: {path:?} changed during undo"
+                );
+            }
             if let Some(file) = prepared.remove(path) {
                 if after.contains_key(path) {
                     file.persist(destination)?;
