@@ -49,6 +49,7 @@ pub struct ProjectSymbolsDelegate {
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
     skip_empty_queries: bool,
+    pending_query: std::rc::Weak<()>,
 }
 
 impl ProjectSymbolsDelegate {
@@ -63,6 +64,7 @@ impl ProjectSymbolsDelegate {
             matches: Default::default(),
             show_worktree_root_name: false,
             skip_empty_queries: false,
+            pending_query: Default::default(),
         }
     }
 
@@ -232,7 +234,9 @@ impl PickerDelegate for ProjectSymbolsDelegate {
         let symbols = self
             .project
             .update(cx, |project, cx| project.symbols(&query, cx));
+        let pending_query = self.track_query();
         cx.spawn_in(window, async move |this, cx| {
+            let _pending_query = pending_query;
             let symbols = symbols.await.log_err();
             if let Some(symbols) = symbols {
                 this.update_in(cx, |this, window, cx| {
@@ -475,13 +479,23 @@ mod tests {
         cx.run_until_parked();
         assert!(requests.try_recv().is_ok());
 
-        let _detached = cx.new_window_entity(|window, cx| {
+        let detached = cx.new_window_entity(|window, cx| {
             let delegate =
                 ProjectSymbolsDelegate::new(workspace.downgrade(), project).skip_empty_queries();
             Picker::uniform_list(delegate, window, cx)
         });
         cx.run_until_parked();
         assert!(requests.try_recv().is_err());
+        detached.update_in(cx, |picker, window, cx| {
+            picker.update_matches("one".into(), window, cx);
+            picker.update_matches("missing".into(), window, cx);
+            assert!(picker.delegate.is_updating_matches());
+        });
+        cx.run_until_parked();
+        detached.read_with(cx, |picker, _| {
+            assert!(!picker.delegate.is_updating_matches());
+            assert_eq!(picker.delegate.match_count(), 0);
+        });
 
         // Spawn multiples updates before the first update completes,
         // such that in the end, there are no matches. Testing for regression:
@@ -531,6 +545,13 @@ mod tests {
         symbols.read_with(cx, |symbols, _| {
             assert_eq!(symbols.delegate.matches.len(), 1);
         });
+
+        fake_server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+            anyhow::bail!("server unavailable")
+        });
+        detached.update_in(cx, |picker, window, cx| picker.set_query("one", window, cx));
+        cx.run_until_parked();
+        assert!(!detached.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     }
 
     #[gpui::test]
