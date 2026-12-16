@@ -5,7 +5,7 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 ## Core behavior
 
 - Initialization offers UTF-16 positions. A different encoding from the server fails initialization to prevent edits at incorrect offsets.
-- Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references, linked editing, selection ranges and monikers. Local and remote type hierarchy lookups keep each server's opaque items on the host through follow-up requests.
+- Navigation supports location links and dynamic registration for declaration, definition, implementation, type definition, references, linked editing, selection ranges and monikers. Type hierarchy lookups pass each server's opaque items back to it unchanged.
 - Workspace symbol, reference, declaration, definition, implementation and type definition requests collect partial results in arrival order. Each request accepts up to 100,000 items and 16 MiB of progress messages. Exceeding either limit fails the streamed result. A nonempty final result takes precedence to avoid duplicates.
 - Save participants run on the host before persistence, including direct buffer saves and Save As. Save As uses the open document URI for save participants and the destination URI for creation hooks. The client discards stale edits and limits each save or file operation to 1.5 seconds of server request time.
 - Create, copy, restore, rename, trash and delete operations match file or folder filters on the host. Renames match either path. Independent dynamic registrations can share an ID across methods. External filesystem events follow the watched-files path and respect each watcher’s event mask.
@@ -17,7 +17,7 @@ The client targets the [LSP 3.18 specification](https://microsoft.github.io/lang
 
 ## Coverage boundaries
 
-The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Raw filesystem writes and server-initiated resource operations bypass user file operation hooks. Partial result support depends on the request. Notebook synchronization, inline completions and debugger inline values currently require local language servers.
+The project associates buffers with servers by language and worktree. Document synchronization selectors apply within those associations. Raw filesystem writes and server-initiated resource operations bypass user file operation hooks. Partial result support depends on the request. Notebook synchronization, inline completions, debugger inline values, selection ranges, monikers and type hierarchy currently require local language servers.
 
 ## Regression checks
 

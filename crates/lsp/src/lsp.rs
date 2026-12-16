@@ -131,11 +131,9 @@ pub struct LanguageServer {
     process_name: Arc<str>,
     binary: LanguageServerBinary,
     capabilities: RwLock<ServerCapabilities>,
-    supports_type_hierarchy: bool,
-    text_document_content: Option<TextDocumentContentOptions>,
+    /// The pinned lsp-types lacks several LSP 3.18 capabilities, which are read from this instead.
+    raw_capabilities: Value,
     notebook_sync_enabled: bool,
-    notebook_document_sync: Option<Value>,
-    supports_ranges_formatting: bool,
     /// Configuration sent to the server, stored for display in the language server logs
     /// buffer. This is represented as the message sent to the LSP in order to avoid cloning it (can
     /// be large in cases like sending schemas to the json server).
@@ -155,18 +153,17 @@ pub struct LanguageServer {
     root_uri: Uri,
 }
 
-enum InitializeWithTypeHierarchy {}
+enum RawInitialize {}
 
-impl request::Request for InitializeWithTypeHierarchy {
+impl request::Request for RawInitialize {
     type Params = Value;
-    type Result = InitializeWithTypeHierarchyResult;
+    type Result = RawInitializeResult;
     const METHOD: &'static str = <request::Initialize as request::Request>::METHOD;
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InitializeWithTypeHierarchyResult {
-    #[serde(deserialize_with = "deserialize_initialize_capabilities")]
+struct RawInitializeResult {
     capabilities: Value,
     server_info: Option<ServerInfo>,
 }
@@ -205,16 +202,6 @@ impl request::Request for TextDocumentContentRefresh {
     const METHOD: &'static str = "workspace/textDocumentContent/refresh";
 }
 
-fn deserialize_initialize_capabilities<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Value, D::Error> {
-    let mut capabilities = Value::deserialize(deserializer)?;
-    if let Some(options) = capabilities.get_mut("semanticTokensProvider") {
-        normalize_semantic_tokens_options(options);
-    }
-    Ok(capabilities)
-}
-
 // LSP allows an options object as well as a boolean, but the pinned lsp-types
 // represents range support as Option<bool>.
 pub fn normalize_semantic_tokens_options(options: &mut Value) {
@@ -223,24 +210,6 @@ pub fn normalize_semantic_tokens_options(options: &mut Value) {
     {
         *range = Value::Bool(true);
     }
-}
-
-// The pinned lsp-types does not yet model these LSP 3.18 capabilities.
-fn initialize_params_with_extensions(params: InitializeParams) -> Result<Value> {
-    let mut params = serde_json::to_value(params)?;
-    if let Some(workspace) = params
-        .pointer_mut("/capabilities/workspace")
-        .and_then(Value::as_object_mut)
-    {
-        workspace.insert("foldingRange".into(), json!({"refreshSupport": true}));
-    }
-    if let Some(formatting) = params
-        .pointer_mut("/capabilities/textDocument/rangeFormatting")
-        .and_then(Value::as_object_mut)
-    {
-        formatting.insert("rangesSupport".into(), Value::Bool(true));
-    }
-    Ok(params)
 }
 
 pub enum FoldingRangeRefresh {}
@@ -886,11 +855,8 @@ impl LanguageServer {
                 .unwrap_or_default(),
             binary,
             capabilities: Default::default(),
-            supports_type_hierarchy: false,
-            text_document_content: None,
+            raw_capabilities: Value::Null,
             notebook_sync_enabled: false,
-            notebook_document_sync: None,
-            supports_ranges_formatting: false,
             configuration,
             code_action_kinds,
             next_id: Default::default(),
@@ -1409,41 +1375,46 @@ impl LanguageServer {
         }
     }
 
-    fn extend_document_capabilities(&self, params: &mut Value) {
+    /// Adds the LSP 3.18 client capabilities that the pinned lsp-types does not model.
+    fn extended_initialize_params(&self, params: InitializeParams) -> Result<Value> {
         use request::Request as _;
 
-        let handlers = self.notification_handlers.lock();
-        let dynamic = handlers.contains_key(RegisterCapability::METHOD)
-            && handlers.contains_key(UnregisterCapability::METHOD);
-        if handlers.contains_key(TextDocumentContentRefresh::METHOD)
-            && let Some(workspace) = params
-                .pointer_mut("/capabilities/workspace")
-                .and_then(Value::as_object_mut)
+        let mut params = serde_json::to_value(params)?;
+        if let Some(workspace) = params
+            .pointer_mut("/capabilities/workspace")
+            .and_then(Value::as_object_mut)
         {
-            workspace.insert(
-                "textDocumentContent".into(),
-                json!({"dynamicRegistration": dynamic}),
-            );
+            workspace.insert("foldingRange".into(), json!({"refreshSupport": true}));
+            if self
+                .notification_handlers
+                .lock()
+                .contains_key(TextDocumentContentRefresh::METHOD)
+            {
+                workspace.insert(
+                    "textDocumentContent".into(),
+                    json!({"dynamicRegistration": true}),
+                );
+            }
+        }
+        // Adapters may remove range formatting, so don't recreate it.
+        if let Some(formatting) = params
+            .pointer_mut("/capabilities/textDocument/rangeFormatting")
+            .and_then(Value::as_object_mut)
+        {
+            formatting.insert("rangesSupport".into(), Value::Bool(true));
         }
         if self.notebook_sync_enabled {
             params["capabilities"]["notebookDocument"] = json!({
-                "synchronization": {"dynamicRegistration": dynamic, "executionSummarySupport": true}
+                "synchronization": {"dynamicRegistration": true, "executionSummarySupport": true}
             });
         }
-    }
-
-    fn read_document_capabilities(&mut self, capabilities: &Value) {
-        self.text_document_content = capabilities
-            .pointer("/workspace/textDocumentContent")
-            .and_then(|options| serde_json::from_value(options.clone()).ok());
-        if self.notebook_sync_enabled {
-            self.notebook_document_sync = capabilities.get("notebookDocumentSync").cloned();
-        }
+        Ok(params)
     }
 
     pub fn provides_text_document_content(&self, uri: &Uri) -> bool {
-        self.text_document_content
-            .as_ref()
+        self.raw_capabilities
+            .pointer("/workspace/textDocumentContent")
+            .and_then(|options| TextDocumentContentOptions::deserialize(options).ok())
             .is_some_and(|options| options.matches(uri))
     }
 
@@ -1459,10 +1430,9 @@ impl LanguageServer {
         cx: &App,
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
-            let mut params = initialize_params_with_extensions(params)?;
-            self.extend_document_capabilities(&mut params);
-            let response = self
-                .request::<InitializeWithTypeHierarchy>(params, timeout)
+            let params = self.extended_initialize_params(params)?;
+            let mut response = self
+                .request::<RawInitialize>(params, timeout)
                 .await
                 .into_response()
                 .with_context(|| {
@@ -1476,16 +1446,11 @@ impl LanguageServer {
                 self.version = info.version.map(SharedString::from);
                 self.process_name = info.name.into();
             }
-            self.supports_type_hierarchy = matches!(
-                response.capabilities.get("typeHierarchyProvider"),
-                Some(Value::Bool(true) | Value::Object(_)),
-            );
-            self.read_document_capabilities(&response.capabilities);
-            self.supports_ranges_formatting = response
-                .capabilities
-                .pointer("/documentRangeFormattingProvider/rangesSupport")
-                == Some(&Value::Bool(true));
-            let capabilities: ServerCapabilities = serde_json::from_value(response.capabilities)?;
+            if let Some(options) = response.capabilities.get_mut("semanticTokensProvider") {
+                normalize_semantic_tokens_options(options);
+            }
+            let capabilities = ServerCapabilities::deserialize(&response.capabilities)?;
+            self.raw_capabilities = response.capabilities;
             if let Some(encoding) = &capabilities.position_encoding
                 && !encoding
                     .as_str()
@@ -1813,15 +1778,22 @@ impl LanguageServer {
     }
 
     pub fn notebook_document_sync(&self) -> Option<&Value> {
-        self.notebook_document_sync.as_ref()
+        self.notebook_sync_enabled
+            .then(|| self.raw_capabilities.get("notebookDocumentSync"))
+            .flatten()
     }
 
     pub fn supports_ranges_formatting(&self) -> bool {
-        self.supports_ranges_formatting
+        self.raw_capabilities
+            .pointer("/documentRangeFormattingProvider/rangesSupport")
+            == Some(&Value::Bool(true))
     }
 
     pub fn supports_type_hierarchy(&self) -> bool {
-        self.supports_type_hierarchy
+        matches!(
+            self.raw_capabilities.get("typeHierarchyProvider"),
+            Some(Value::Bool(true) | Value::Object(_))
+        )
     }
 
     pub async fn type_hierarchy_locations(
@@ -3288,17 +3260,16 @@ mod tests {
             (json!(false), false),
             (json!({}), true),
         ] {
-            let reply: InitializeWithTypeHierarchyResult = serde_json::from_value(json!({
-                "capabilities": {
-                    "semanticTokensProvider": {
-                        "legend": { "tokenTypes": ["function"], "tokenModifiers": [] },
-                        "range": range
-                    }
-                }
-            }))?;
+            let mut options = json!({
+                "legend": { "tokenTypes": ["function"], "tokenModifiers": [] },
+                "range": range
+            });
+            normalize_semantic_tokens_options(&mut options);
             let Some(SemanticTokensServerCapabilities::SemanticTokensOptions(options)) =
-                serde_json::from_value::<ServerCapabilities>(reply.capabilities)?
-                    .semantic_tokens_provider
+                serde_json::from_value::<ServerCapabilities>(
+                    json!({ "semanticTokensProvider": options }),
+                )?
+                .semantic_tokens_provider
             else {
                 anyhow::bail!("missing semantic tokens options");
             };
@@ -3373,7 +3344,9 @@ mod tests {
         assert_eq!(semantic_tokens.overlapping_token_support, Some(false));
         assert_eq!(semantic_tokens.server_cancel_support, Some(false));
 
-        let wire = initialize_params_with_extensions(params.clone()).expect("initialize params");
+        let wire = server
+            .extended_initialize_params(params.clone())
+            .expect("initialize params");
         for capability in [
             "/workspace/foldingRange/refreshSupport",
             "/workspace/fileOperations/willCreate",
