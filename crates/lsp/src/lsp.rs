@@ -907,16 +907,10 @@ impl LanguageServer {
         while let Some(message) = input_handler.incoming_messages.next().await {
             match message {
                 Err((id, error)) => Self::respond_with_error(&outbound_tx, id, error),
-                Ok(message) if message.id.is_some() && message.method.starts_with("$/") => {
-                    Self::respond_with_error(
-                        &outbound_tx,
-                        message.id,
-                        ResponseError::method_not_found(&message.method),
-                    );
-                }
                 Ok(message)
-                    if message.method
-                        == <notification::Cancel as notification::Notification>::METHOD =>
+                    if message.id.is_none()
+                        && message.method
+                            == <notification::Cancel as notification::Notification>::METHOD =>
                 {
                     if let Some(params) = message.params
                         && let Some(cancel) =
