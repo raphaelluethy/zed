@@ -279,6 +279,13 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
     });
     let error = repository
         .read_with(cx, |repository, cx| {
+            repository.load_conflict_stages(repo_path("tracked"), cx)
+        })
+        .await
+        .expect_err("remote conflict read");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
+    let error = repository
+        .read_with(cx, |repository, cx| {
             repository.load_range_diff("base".into(), "head".into(), cx)
         })
         .await

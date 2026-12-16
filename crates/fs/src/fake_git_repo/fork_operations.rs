@@ -1,12 +1,14 @@
 use super::*;
 use git::repository::{
-    CommitDiff, CommitFile, ForkGitOperations, GitOperation, OperationOutcome, is_binary_content,
+    CommitDiff, CommitFile, ConflictStages, ForkGitOperations, GitOperation, OperationOutcome,
+    is_binary_content,
 };
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default)]
 pub struct FakeGitOperationsState {
     pub operation_in_progress: Option<GitOperation>,
+    pub conflict_stages: HashMap<RepoPath, ConflictStages>,
     pub started: Vec<(GitOperation, Vec<String>)>,
 }
 
@@ -86,6 +88,17 @@ impl ForkGitOperations for FakeGitRepository {
                 .context("No Git operation in progress")?;
             state.unmerged_paths.clear();
             Ok(OperationOutcome::Completed)
+        })
+    }
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        self.with_state_async(false, move |state| {
+            Ok(state
+                .fork_operations
+                .conflict_stages
+                .get(&path)
+                .cloned()
+                .unwrap_or_default())
         })
     }
 

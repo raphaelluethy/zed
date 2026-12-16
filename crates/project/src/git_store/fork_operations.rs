@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::{GitOperation, OperationOutcome};
+use git::repository::{ConflictStages, GitOperation, OperationOutcome};
 
 const REMOTE_UNSUPPORTED: &str = "Not supported in remote projects";
 
@@ -170,6 +170,19 @@ impl Repository {
                     .await
             },
         )
+    }
+
+    pub fn load_conflict_stages(&self, path: RepoPath, cx: &App) -> Task<Result<ConflictStages>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let local = repository_state
+                .await
+                .map_err(|error| anyhow!(error))?
+                .into_local()?;
+            let _permit = object_read_limiter.acquire_arc().await;
+            local.backend.load_conflict_stages(path).await
+        })
     }
 
     pub fn load_range_diff(

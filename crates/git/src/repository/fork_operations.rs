@@ -1,6 +1,24 @@
 use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictStages {
+    pub base: Option<Vec<u8>>,
+    /// Index stage 2 (the onto side during a rebase).
+    pub ours: Option<Vec<u8>>,
+    /// Index stage 3 (the replayed commit during a rebase).
+    pub theirs: Option<Vec<u8>>,
+    pub is_binary: bool,
+}
+
+#[derive(Debug, Error)]
+#[error("Conflict stages for {path:?} exceed the {limit_bytes} byte limit")]
+pub struct ConflictStagesTooLarge {
+    pub path: RepoPath,
+    pub limit_bytes: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GitOperation {
@@ -64,22 +82,15 @@ pub struct RangeDiffTooLarge {
     pub limit_bytes: u64,
 }
 
-struct RangeDiffBudget {
+struct BlobBudget {
     total_bytes: u64,
     limit_bytes: u64,
 }
 
-impl RangeDiffBudget {
-    fn charge(&mut self, bytes: usize) -> Result<()> {
+impl BlobBudget {
+    fn charge(&mut self, bytes: usize) -> bool {
         self.total_bytes = self.total_bytes.saturating_add(bytes as u64);
-        if self.total_bytes > self.limit_bytes {
-            return Err(RangeDiffTooLarge {
-                total_bytes: self.total_bytes,
-                limit_bytes: self.limit_bytes,
-            }
-            .into());
-        }
-        Ok(())
+        self.total_bytes <= self.limit_bytes
     }
 }
 
@@ -118,6 +129,8 @@ pub trait ForkGitOperations {
         &self,
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>>;
 
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
@@ -188,6 +201,11 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.resume_operation("--abort", environment)
+    }
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+            .boxed()
     }
 
     fn hard_reset(
@@ -303,6 +321,66 @@ impl RealGitRepository {
             .boxed()
     }
 
+    pub(super) fn load_conflict_stages_with_limit(
+        &self,
+        path: RepoPath,
+        limit_bytes: u64,
+    ) -> Task<Result<ConflictStages>> {
+        let git = self.git_binary_in_worktree();
+        self.executor.spawn(async move {
+            let git = git?;
+            let mut stages = ConflictStages::default();
+            let mut budget = BlobBudget {
+                total_bytes: 0,
+                limit_bytes,
+            };
+            let path_argument = format!("--path={}", path.as_unix_str());
+            for (stage, object) in git.unmerged_objects(&path).await? {
+                let Some(object) = object else { continue };
+                let slot = match stage {
+                    1 => &mut stages.base,
+                    2 => &mut stages.ours,
+                    3 => &mut stages.theirs,
+                    _ => bail!("Unexpected index stage {stage}"),
+                };
+                let oid = object.to_string();
+                ensure_revision_is_not_an_option(&oid)?;
+                // Git may materialize the entire input before running a smudge
+                // filter, and the filter can expand it beyond the stored size.
+                let size = git.run(&["cat-file", "-s", &oid]).await?.parse::<u64>()?;
+                let remaining = limit_bytes - budget.total_bytes;
+                anyhow::ensure!(
+                    size <= remaining,
+                    ConflictStagesTooLarge { path, limit_bytes }
+                );
+                let mut child = git
+                    .build_command(&["cat-file", "--filters", &path_argument, &oid])
+                    .stdout(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()?;
+                let stdout = child.stdout.take().context("git cat-file has no stdout")?;
+                let mut bytes = Vec::new();
+                stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
+                anyhow::ensure!(
+                    budget.charge(bytes.len()),
+                    ConflictStagesTooLarge { path, limit_bytes }
+                );
+                let status = child.status().await?;
+                anyhow::ensure!(
+                    status.success(),
+                    "git cat-file --filters failed for {path:?}: {status}"
+                );
+                let (bom, content) = decode_byte_header(&bytes);
+                stages.is_binary |= content == ByteContent::Binary
+                    || (bom.is_none()
+                        && content == ByteContent::Unknown
+                        && is_binary_content(&bytes));
+                *slot = Some(bytes);
+            }
+            Ok(stages)
+        })
+    }
+
     pub(super) fn load_range_diff_with_limit(
         &self,
         base: String,
@@ -334,7 +412,7 @@ impl RealGitRepository {
                 "git diff-tree failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            let budget = RangeDiffBudget {
+            let budget = BlobBudget {
                 total_bytes: 0,
                 limit_bytes,
             };
@@ -344,6 +422,47 @@ impl RealGitRepository {
 }
 
 impl GitBinary {
+    // A gitlink occupies a stage but has no blob to load.
+    async fn unmerged_objects(&self, path: &RepoPath) -> Result<SmallVec<[(u8, Option<Oid>); 3]>> {
+        anyhow::ensure!(!path.is_empty(), "Expected a file path");
+        let output = self
+            .build_command(&[
+                "--literal-pathspecs",
+                "ls-files",
+                "--unmerged",
+                "-z",
+                "--",
+                path.as_unix_str(),
+            ])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git ls-files failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut objects = SmallVec::new();
+        for record in std::str::from_utf8(&output.stdout)?.split_terminator('\0') {
+            let (header, name) = record.split_once('\t').context("missing unmerged path")?;
+            if name != path.as_unix_str() {
+                continue;
+            }
+            let mut fields = header.split_ascii_whitespace();
+            let mode = fields.next().context("missing index mode")?;
+            let oid = fields.next().context("missing object ID")?;
+            let stage = fields
+                .next()
+                .context("missing index stage")?
+                .parse::<u8>()?;
+            let object = (mode != crate::commit::GITLINK_MODE)
+                .then(|| Oid::from_str(oid))
+                .transpose()?;
+            objects.push((stage, object));
+        }
+        Ok(objects)
+    }
+
     async fn run_operation(
         &self,
         mut command: util::command::Command,
@@ -396,7 +515,7 @@ impl GitBinary {
 async fn load_range_files(
     git: &GitBinary,
     output: &[u8],
-    mut budget: RangeDiffBudget,
+    mut budget: BlobBudget,
 ) -> Result<CommitDiff> {
     let mut files = Vec::new();
     let mut batch = None;
@@ -462,7 +581,13 @@ async fn load_range_files(
                 .trim_end()
                 .parse()
                 .with_context(|| format!("invalid object size output from cat-file {info_line}"))?;
-            budget.charge(len)?;
+            anyhow::ensure!(
+                budget.charge(len),
+                RangeDiffTooLarge {
+                    total_bytes: budget.total_bytes,
+                    limit_bytes: budget.limit_bytes,
+                }
+            );
             let mut bytes = vec![0; len];
             stdout.read_exact(&mut bytes).await?;
             stdout.read_exact(&mut [0]).await?;

@@ -387,6 +387,74 @@ fn set_gitlink(path: &Path, commit: &str) {
 }
 
 #[gpui::test]
+async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("conflict");
+    fs::write(path.join(".gitattributes"), "tracked text eol=crlf\n").expect("set filter");
+    let tracked = repo_path("tracked");
+    let stages = repository
+        .load_conflict_stages_with_limit(tracked.clone(), 22)
+        .await
+        .expect("exact budget");
+    assert_eq!(stages.base.as_deref(), Some(b"initial\r\n".as_slice()));
+    assert_eq!(stages.ours.as_deref(), Some(b"main\r\n".as_slice()));
+    assert_eq!(stages.theirs.as_deref(), Some(b"topic\r\n".as_slice()));
+    assert!(!stages.is_binary);
+    for limit_bytes in [7, 21] {
+        let error = repository
+            .load_conflict_stages_with_limit(tracked.clone(), limit_bytes)
+            .await
+            .expect_err("oversized raw or filtered stage");
+        let error = error
+            .downcast_ref::<ConflictStagesTooLarge>()
+            .expect("size error");
+        assert_eq!(error.path, tracked);
+        assert_eq!(error.limit_bytes, limit_bytes);
+    }
+}
+
+#[gpui::test]
+async fn conflict_stages_flag_binary_files_and_skip_gitlinks(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    set_gitlink(path, "1111111111111111111111111111111111111111");
+    git_command(path, ["commit", "-m", "base"]);
+    git_command(path, ["checkout", "-b", "topic"]);
+    set_gitlink(path, "2222222222222222222222222222222222222222");
+    fs::write(path.join("tracked"), b"\0\0binary\xff").expect("binary change");
+    git_command(path, ["add", "tracked"]);
+    git_command(path, ["commit", "-m", "topic change"]);
+    git_command(path, ["checkout", "main"]);
+    set_gitlink(path, "3333333333333333333333333333333333333333");
+    fs::write(path.join("tracked"), b"text\n").expect("text change");
+    git_command(path, ["add", "tracked"]);
+    git_command(path, ["commit", "-m", "main change"]);
+    git_command(path, ["read-tree", "-m", "HEAD^", "HEAD", "topic"]);
+    assert_eq!(
+        git_command_output(path, ["ls-files", "-u", "--", "modules/example"])
+            .lines()
+            .count(),
+        3
+    );
+    let link = repository
+        .load_conflict_stages(repo_path("modules/example"))
+        .await
+        .expect("skip gitlinks");
+    assert_eq!(link, ConflictStages::default());
+    let stages = repository
+        .load_conflict_stages(repo_path("tracked"))
+        .await
+        .expect("load binary");
+    assert!(stages.is_binary);
+    assert_eq!(stages.theirs.as_deref(), Some(b"\0\0binary\xff".as_slice()));
+}
+
+#[gpui::test]
 async fn hard_reset_moves_branch_and_discards_staged_and_unstaged_changes(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
