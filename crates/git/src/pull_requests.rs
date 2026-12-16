@@ -69,11 +69,13 @@ pub struct PullRequestDetail {
     pub source_branch: SharedString,
     pub target_branch: SharedString,
     pub head_sha: Oid,
-    pub base_sha: Oid,
+    /// The base commit the host reports. On GitHub this is the target branch
+    /// tip, which can differ from the merge base.
+    pub base_sha: Option<Oid>,
     pub mergeable: Option<bool>,
-    pub commits: u32,
-    pub changed_files: u32,
-    pub diff_stat: DiffStat,
+    pub commits: Option<u32>,
+    pub changed_files: Option<u32>,
+    pub diff_stat: Option<DiffStat>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +97,8 @@ pub enum DiffSide {
 #[derive(Clone, Debug)]
 pub struct ReviewComment {
     pub id: u64,
-    pub parent_id: Option<u64>,
+    /// Group comments by this opaque ID and pass it back to the host for replies.
+    pub thread_id: SharedString,
     pub author: Option<SharedString>,
     pub body: SharedString,
     pub created_at: SharedString,

@@ -306,7 +306,7 @@ struct User {
 #[derive(Deserialize)]
 struct Branch {
     r#ref: SharedString,
-    sha: Oid,
+    sha: Option<Oid>,
 }
 
 #[derive(Deserialize)]
@@ -350,7 +350,7 @@ impl Pull {
             state,
             draft: self.draft,
             updated_at: self.updated_at,
-            head_sha: self.head.map(|head| head.sha),
+            head_sha: self.head.and_then(|head| head.sha),
         })
     }
 }
@@ -435,10 +435,10 @@ impl PullRequestHost for Github {
             body: Option<SharedString>,
             created_at: SharedString,
             mergeable: Option<bool>,
-            commits: u32,
-            changed_files: u32,
-            additions: u32,
-            deletions: u32,
+            commits: Option<u32>,
+            changed_files: Option<u32>,
+            additions: Option<u32>,
+            deletions: Option<u32>,
         }
 
         let api = GithubApi::new(self, token, client)?;
@@ -452,7 +452,7 @@ impl PullRequestHost for Github {
         Ok(PullRequestDetail {
             source_branch: head.r#ref.clone(),
             target_branch: detail.base.r#ref,
-            head_sha: head.sha,
+            head_sha: head.sha.context("Missing pull request head SHA")?,
             base_sha: detail.base.sha,
             summary: detail.pull.summary()?,
             body: detail.body.unwrap_or_default(),
@@ -460,10 +460,10 @@ impl PullRequestHost for Github {
             mergeable: detail.mergeable,
             commits: detail.commits,
             changed_files: detail.changed_files,
-            diff_stat: DiffStat {
-                added: detail.additions,
-                deleted: detail.deletions,
-            },
+            diff_stat: detail
+                .additions
+                .zip(detail.deletions)
+                .map(|(added, deleted)| DiffStat { added, deleted }),
         })
     }
 
@@ -548,7 +548,11 @@ impl PullRequestHost for Github {
         for comment in comments {
             items.push(ReviewComment {
                 id: comment.id,
-                parent_id: comment.in_reply_to_id,
+                thread_id: comment
+                    .in_reply_to_id
+                    .unwrap_or(comment.id)
+                    .to_string()
+                    .into(),
                 author: comment.user.map(|user| user.login),
                 body: comment.body,
                 created_at: comment.created_at,

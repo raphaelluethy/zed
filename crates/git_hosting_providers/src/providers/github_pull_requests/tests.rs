@@ -651,6 +651,40 @@ fn distinguishes_inaccessible_search_from_incomplete_and_out_of_range_results() 
 }
 
 #[test]
+fn requires_only_the_head_sha_for_sparse_pull_request_details() -> Result<()> {
+    let provider = Github::public_instance();
+    let host = provider.pull_requests().context("GitHub API")?;
+    for sha in [Some(HEAD), None] {
+        let client = FakeHttpClient::create(move |_| async move {
+            let detail = json!({
+                "number": 42, "html_url": "https://github.com/octo/tools/pull/42",
+                "title": "Fix the build", "state": "open", "body": null,
+                "updated_at": "2026-11-12T15:23:00Z", "created_at": "2026-10-20T00:00:00Z",
+                "head": {"ref": "fix", "sha": sha}, "base": {"ref": "main"}, "additions": 4
+            });
+            Ok(Response::new(AsyncBody::from(detail.to_string())))
+        });
+        let result = block_on(host.get_pull_request(&remote(), 42, Some("test"), client.as_ref()));
+        if sha.is_some() {
+            let detail = result?;
+            assert!(detail.body.is_empty());
+            assert_eq!(detail.head_sha, HEAD.parse()?);
+            assert_eq!(detail.summary.head_sha, Some(detail.head_sha));
+            assert_eq!(detail.base_sha, None);
+            assert_eq!(detail.commits, None);
+            assert_eq!(detail.changed_files, None);
+            assert_eq!(detail.diff_stat, None);
+        } else {
+            assert_eq!(
+                result.expect_err("missing head SHA").to_string(),
+                "Missing pull request head SHA"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn loads_metadata_and_review_data_independently() -> Result<()> {
     let provider = Github::public_instance();
     let host = provider.pull_requests().context("GitHub API")?;
@@ -661,19 +695,24 @@ fn loads_metadata_and_review_data_independently() -> Result<()> {
                 util::merge_json_value_into(
                     json!({
                         "created_at": "2026-10-20T00:00:00Z", "state": "closed", "merged_at": "2026-11-12T15:23:00Z",
-                        "body": null, "commits": 5, "changed_files": 8, "additions": 7, "deletions": 2
+                        "body": "Build fix", "mergeable": false, "commits": 5, "changed_files": 8, "additions": 7, "deletions": 2
                     }),
                     &mut detail,
                 );
                 detail
             }
             "/repos/octo/tools/pulls/42/comments" => json!([{
+                "id": 10, "path": "src/foo.rs", "body": "Please change this",
+                "line": 15, "original_line": 18, "side": "LEFT", "user": {"login": "bob"},
+                "created_at": "2026-10-21T00:00:00Z", "html_url": "https://github.com/octo/tools/pull/42#discussion_r10"
+            }, {
                 "id": 22, "in_reply_to_id": 10, "path": "src/foo.rs", "body": "Agreed",
                 "line": null, "original_line": 18, "side": "LEFT", "user": null,
                 "created_at": "2026-10-22T00:00:00Z", "html_url": "https://github.com/octo/tools/pull/42#discussion_r22"
             }]),
             "/repos/octo/tools/pulls/42/reviews" => {
-                json!([{"id": 5, "state": "CHANGES_REQUESTED", "user": {"login":"bob"}}])
+                json!([{"id": 5, "state": "CHANGES_REQUESTED", "user": {"login":"bob"},
+                    "body":"Needs work", "submitted_at":"2026-10-21T01:00:00Z"}])
             }
             "/repos/octo/tools/pulls/42/requested_reviewers" => {
                 json!({"users": [{"login":"alice"}], "teams": [{"slug":"core"}]})
@@ -686,21 +725,57 @@ fn loads_metadata_and_review_data_independently() -> Result<()> {
     let client = client.as_ref();
     let token = Some("test");
     let detail = block_on(host.get_pull_request(&remote, 42, token, client))?;
+    assert_eq!(detail.summary.pull_request.number, 42);
+    assert_eq!(
+        detail.summary.pull_request.url.as_str(),
+        "https://github.com/octo/tools/pull/42"
+    );
+    assert_eq!(detail.summary.title, "Fix the build");
+    assert_eq!(detail.summary.author.as_deref(), Some("Alice"));
+    assert_eq!(detail.summary.updated_at, "2026-11-12T15:23:00Z");
+    assert!(detail.summary.draft);
     assert_eq!(detail.summary.state, PullRequestState::Merged);
-    assert_eq!(detail.base_sha, BASE.parse()?);
-    assert_eq!(detail.diff_stat.added, 7);
-    assert!(detail.body.is_empty());
+    assert_eq!(detail.summary.head_sha, Some(detail.head_sha));
+    assert_eq!(detail.head_sha, HEAD.parse()?);
+    assert_eq!(detail.base_sha, Some(BASE.parse()?));
+    assert_eq!(detail.created_at, "2026-10-20T00:00:00Z");
+    assert_eq!(detail.source_branch, "fix");
+    assert_eq!(detail.target_branch, "main");
+    assert_eq!(detail.body, "Build fix");
+    assert_eq!(detail.mergeable, Some(false));
+    assert_eq!(detail.commits, Some(5));
+    assert_eq!(detail.changed_files, Some(8));
+    let stats = detail.diff_stat.context("diff stats")?;
+    assert_eq!(stats.added, 7);
+    assert_eq!(stats.deleted, 2);
     let comments = block_on(host.review_comments(&remote, 42, None, token, client))?;
-    let comment = comments.items.first().context("comment")?;
-    assert_eq!(comment.parent_id, Some(10));
-    assert_eq!(comment.line, None);
+    let [comment, reply] = comments.items.as_slice() else {
+        anyhow::bail!("expected a comment and a reply");
+    };
+    assert_eq!(comment.id, 10);
+    assert_eq!(comment.thread_id, "10");
+    assert_eq!(comment.author.as_deref(), Some("bob"));
+    assert_eq!(comment.body, "Please change this");
+    assert_eq!(comment.created_at, "2026-10-21T00:00:00Z");
+    assert_eq!(
+        comment.url.as_str(),
+        "https://github.com/octo/tools/pull/42#discussion_r10"
+    );
+    assert_eq!(comment.path, RepoPath::new("src/foo.rs")?);
+    assert_eq!(comment.line, Some(15));
     assert_eq!(comment.original_line, Some(18));
     assert_eq!(comment.side, Some(DiffSide::Left));
+    assert_eq!(reply.id, 22);
+    assert_eq!(reply.thread_id, comment.thread_id);
+    assert_eq!(reply.author, None);
+    assert_eq!(reply.line, None);
     let reviews = block_on(host.reviews(&remote, 42, None, token, client))?;
-    assert_eq!(
-        reviews.items.first().context("review")?.state,
-        ReviewState::ChangesRequested
-    );
+    let review = reviews.items.first().context("review")?;
+    assert_eq!(review.id, 5);
+    assert_eq!(review.author.as_deref(), Some("bob"));
+    assert_eq!(review.state, ReviewState::ChangesRequested);
+    assert_eq!(review.body, "Needs work");
+    assert_eq!(review.submitted_at.as_deref(), Some("2026-10-21T01:00:00Z"));
     let reviewers = block_on(host.requested_reviewers(&remote, 42, None, token, client))?;
     assert_eq!(
         reviewers.items,
