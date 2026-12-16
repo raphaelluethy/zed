@@ -128,6 +128,13 @@ impl CommandPalette {
                     usage: None,
                 })
             })
+            .chain(
+                command_palette_hooks::provided_commands(cx).map(|command| Command {
+                    name: command.name.clone(),
+                    action: command.action.boxed_clone(),
+                    usage: None,
+                }),
+            )
             .collect()
     }
 

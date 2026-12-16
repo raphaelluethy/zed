@@ -2,6 +2,9 @@
 
 #![deny(missing_docs)]
 
+mod providers;
+pub use providers::{ProvidedCommand, provided_commands, register_provider};
+
 use std::{any::TypeId, rc::Rc};
 
 use collections::{HashSet, TypeIdHashSet};
