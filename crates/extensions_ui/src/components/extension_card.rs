@@ -613,6 +613,17 @@ impl RenderOnce for ExtensionCard {
         let download_count = source.download_count();
         let is_dev = source.is_dev();
         let is_overridden = source.is_overridden();
+        let enable = match source {
+            ExtensionCardSource::Remote {
+                state:
+                    PublishedExtensionState::OverriddenByDevExtension
+                    | PublishedExtensionState::Store(
+                        ExtensionStatus::NotInstalled | ExtensionStatus::Installing,
+                    ),
+                ..
+            } => None,
+            _ => crate::extension_management::enable_button(&id, cx),
+        };
         let repository_button_id = SharedString::from(format!("repository-{id}"));
         let context_menu_button_id = SharedString::from(format!("more-{id}"));
         let context_menu_extension_id = id;
@@ -641,6 +652,7 @@ impl RenderOnce for ExtensionCard {
                                 .whitespace_nowrap()
                                 .gap_2()
                                 .child(Headline::new(name).size(HeadlineSize::Small))
+                                .when(enable.is_some(), |row| row.child(Chip::new("Disabled")))
                                 .child(
                                     Headline::new(if is_dev {
                                         format!("v{version} (dev)")
@@ -666,6 +678,7 @@ impl RenderOnce for ExtensionCard {
                             h_flex()
                                 .flex_shrink_0()
                                 .gap_1()
+                                .children(enable)
                                 .children(actions.into_iter().flatten()),
                         ),
                 )
