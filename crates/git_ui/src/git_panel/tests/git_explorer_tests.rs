@@ -104,9 +104,10 @@ async fn rebuilding_preserves_branch_selection(cx: &mut TestAppContext) {
     let mut branches = (0..100)
         .map(|index| branch(&format!("refs/heads/feature-{index}")))
         .collect::<Vec<_>>();
+    branches.push(branch("refs/heads/trunk"));
     branches.push(topic);
     repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(branches, cx)
+        repository.set_branch_list_for_test(branches.clone(), cx)
     });
     draw_panel_frames(cx);
     assert_eq!(
@@ -114,6 +115,15 @@ async fn rebuilding_preserves_branch_selection(cx: &mut TestAppContext) {
         Some((101, "topic".into()))
     );
     assert!(cx.debug_bounds("git-explorer-row-101").is_some());
+    branches.pop();
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(branches, cx)
+    });
+    draw_panel_frames(cx);
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
+        Some((101, "trunk".into()))
+    );
 }
 
 #[gpui::test]
@@ -130,6 +140,29 @@ async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppConte
         message: message.into(),
         timestamp: 1,
     };
+    let confirmed = Rc::new(Cell::new(false));
+    let _subscription = panel.update_in(cx, |panel, window, cx| {
+        let confirmed = confirmed.clone();
+        let explorer = explorer.clone();
+        let store = panel.project.read(cx).git_store().clone();
+        cx.subscribe_in(&store, window, move |_, store, event, window, cx| {
+            if matches!(
+                event,
+                GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StashEntriesChanged, true)
+            ) && store
+                .read(cx)
+                .active_repository()
+                .is_some_and(|repository| repository.read(cx).stash_entries.entries.len() == 2)
+            {
+                assert_eq!(
+                    explorer.read(cx).selection_for_test().expect("old row").1,
+                    "stash@{0} · draft"
+                );
+                window.dispatch_action(Box::new(menu::Confirm), cx);
+                confirmed.set(true);
+            }
+        })
+    });
     for (index, entries) in [
         vec![stash(1, 0, "draft")],
         vec![stash(2, 0, "new"), stash(1, 1, "draft")],
@@ -153,6 +186,10 @@ async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppConte
             .expect("selected stash");
         assert_eq!(label.as_ref(), format!("stash@{{{index}}} · draft"));
     }
+    assert!(confirmed.get());
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.item_of_type::<CommitView>(cx).is_none()
+    }));
 }
 
 #[gpui::test]
@@ -187,6 +224,14 @@ async fn rebuilding_preserves_filtered_selection(cx: &mut TestAppContext) {
     };
     let (index, label) = selection(cx);
     assert_eq!(index, 2);
+    let _subscription = cx.update(|_, cx| {
+        cx.observe(&explorer, |explorer, cx| {
+            assert!(
+                explorer.read(cx).selection_for_test().is_some(),
+                "filtered results disappeared during refresh"
+            );
+        })
+    });
     branches.push(branch("refs/heads/topic"));
     repository.update(cx, |repository, cx| {
         repository.set_branch_list_for_test(branches, cx)
@@ -237,12 +282,20 @@ async fn pending_filter_is_cancelled_on_edit_refresh_and_hide(cx: &mut TestAppCo
     let stale = start_filter("main", cx);
     assert_eq!(selection(cx), Some((0, "topic".into())));
     repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(vec![branch("refs/heads/main-new")], cx)
+        repository.set_branch_list_for_test(
+            vec![branch("refs/heads/main"), branch("refs/heads/new")],
+            cx,
+        )
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(stale.load(Ordering::Acquire));
+    let rebuilding = explorer
+        .read_with(cx, |explorer, _| explorer.cancellation_for_test())
+        .expect("refresh in flight");
+    start_filter("new", cx);
+    assert!(rebuilding.load(Ordering::Acquire));
     draw_panel_frames(cx);
-    assert_eq!(selection(cx), Some((0, "main-new".into())));
+    assert_eq!(selection(cx), Some((0, "new".into())));
 
     let pending = start_filter("missing", cx);
     workspace.update_in(cx, |workspace, window, cx| {
@@ -250,7 +303,7 @@ async fn pending_filter_is_cancelled_on_edit_refresh_and_hide(cx: &mut TestAppCo
     });
     assert!(pending.load(Ordering::Acquire));
     draw_panel_frames(cx);
-    assert_eq!(selection(cx), Some((0, "main-new".into())));
+    assert_eq!(selection(cx), Some((0, "new".into())));
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.open_panel::<GitPanel>(window, cx)
     });
@@ -400,11 +453,21 @@ async fn explorer_refreshes_only_for_visible_input_changes(cx: &mut TestAppConte
     });
     draw_panel_frames(cx);
     assert!(Arc::ptr_eq(&one, &candidates(cx)));
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(vec![branch("refs/heads/two")], cx)
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let rebuilding = explorer
+        .read_with(cx, |explorer, _| explorer.cancellation_for_test())
+        .expect("rebuild in flight");
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.close_panel::<GitPanel>(window, cx)
     });
+    assert!(rebuilding.load(Ordering::Acquire));
+    draw_panel_frames(cx);
+    assert!(Arc::ptr_eq(&one, &candidates(cx)));
     repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(vec![branch("refs/heads/two")], cx)
+        repository.set_branch_list_for_test(vec![branch("refs/heads/three")], cx)
     });
     draw_panel_frames(cx);
     assert!(Arc::ptr_eq(&one, &candidates(cx)));
@@ -412,7 +475,7 @@ async fn explorer_refreshes_only_for_visible_input_changes(cx: &mut TestAppConte
         workspace.open_panel::<GitPanel>(window, cx)
     });
     draw_panel_frames(cx);
-    assert_eq!(candidates(cx).first().expect("branch").string, "two");
+    assert_eq!(candidates(cx).first().expect("branch").string, "three");
     repository.update(cx, |repository, cx| {
         repository.set_branch_list_for_test(Vec::new(), cx)
     });

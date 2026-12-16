@@ -150,16 +150,14 @@ pub(super) struct GitExplorer {
     scroll: UniformListScrollHandle,
     visible: bool,
     dirty: bool,
-    rebuild: Option<Task<()>>,
+    filter_dirty: bool,
+    pending: Option<(Arc<AtomicBool>, Task<()>)>,
     rows: Vec<Row>,
     candidates: Arc<Vec<StringMatchCandidate>>,
     collapsed: HashSet<SharedString>,
     indices: Vec<usize>,
     selected: usize,
-    pending_selection: Option<Target>,
     filtered: bool,
-    filter_dirty: bool,
-    filtering: Option<(Arc<AtomicBool>, Task<()>)>,
 }
 
 impl GitExplorer {
@@ -176,8 +174,7 @@ impl GitExplorer {
         });
         cx.subscribe(&filter, |this, _, event, cx| {
             if matches!(event, editor::EditorEvent::BufferEdited) {
-                this.cancel_filter();
-                this.pending_selection = None;
+                this.cancel_refresh();
                 this.filter_dirty = true;
                 if this.visible {
                     cx.notify();
@@ -198,6 +195,7 @@ impl GitExplorer {
                         true
                     )
             ) {
+                this.cancel_refresh();
                 this.dirty = true;
                 if this.visible {
                     cx.notify();
@@ -217,30 +215,33 @@ impl GitExplorer {
             scroll: UniformListScrollHandle::new(),
             visible: false,
             dirty: true,
-            rebuild: None,
+            filter_dirty: false,
+            pending: None,
             rows: Vec::new(),
             candidates: Arc::default(),
             collapsed: HashSet::default(),
             indices: Vec::new(),
             selected: 0,
-            pending_selection: None,
             filtered: false,
-            filter_dirty: false,
-            filtering: None,
         }
     }
 
     fn hide(&mut self) {
         self.visible = false;
-        self.dirty |= self.rebuild.take().is_some();
-        self.cancel_filter();
+        self.cancel_refresh();
+    }
+
+    fn cancel_refresh(&mut self) {
+        // Leave the inputs dirty until their results have been published.
+        if let Some((cancel, _task)) = self.pending.take() {
+            cancel.store(true, Ordering::Release);
+        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let repository = self.project.read(cx).active_repository(cx);
         let repository = repository.as_ref().map(|repository| repository.read(cx));
         let id = repository.map(|repository| repository.id);
-        self.rebuild = None;
         if self.repository != id {
             self.repository = id;
             self.rows = Vec::new();
@@ -248,33 +249,47 @@ impl GitExplorer {
             self.indices = Vec::new();
             self.collapsed = HashSet::default();
             self.selected = 0;
-            self.pending_selection = None;
             self.scroll = UniformListScrollHandle::new();
-        } else if !self.rows.is_empty()
-            && let Some(repository) = repository
-            && Arc::ptr_eq(&self.branches, &repository.branch_list)
-            && Arc::ptr_eq(&self.worktrees, &repository.linked_worktrees)
-            && Arc::ptr_eq(&self.stashes, &repository.stash_entries.entries)
-        {
-            return;
         }
-        self.cancel_filter();
         let Some(repository) = repository else {
             self.branches = Arc::default();
             self.worktrees = Arc::default();
             self.stashes = Arc::default();
+            self.dirty = false;
+            self.filter_dirty = false;
             return;
         };
+        self.dirty = self.rows.is_empty()
+            || !Arc::ptr_eq(&self.branches, &repository.branch_list)
+            || !Arc::ptr_eq(&self.worktrees, &repository.linked_worktrees)
+            || !Arc::ptr_eq(&self.stashes, &repository.stash_entries.entries);
+        if !self.dirty && !self.filter_dirty {
+            return;
+        }
+        let query = self.filter.read(cx).text(cx);
+        if !self.dirty && query.trim().is_empty() {
+            self.filter_dirty = false;
+            self.filtered = false;
+            self.show_expanded();
+            self.select(0, cx);
+            return;
+        }
         let branches = repository.branch_list.clone();
         let worktrees = repository.linked_worktrees.clone();
         let stashes = repository.stash_entries.entries.clone();
-        let previous = (!self.rows.is_empty()).then(|| {
+        let previous = (self.dirty && !self.rows.is_empty()).then(|| {
             (
                 self.branches.clone(),
                 self.worktrees.clone(),
                 self.stashes.clone(),
             )
         });
+        let mut rebuild = self.dirty;
+        let filter_dirty = self.filter_dirty;
+        let mut candidates = self.candidates.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_match = cancel.clone();
+        let executor = cx.background_executor().clone();
         let build = cx.background_spawn(async move {
             // Replication can replace the slices without changing their contents.
             if let Some((old_branches, old_worktrees, old_stashes)) = previous
@@ -282,110 +297,80 @@ impl GitExplorer {
                 && worktrees == old_worktrees
                 && branches == old_branches
             {
-                return (branches, worktrees, stashes, None);
+                rebuild = false;
             }
-            let rows = Row::build(&branches, &worktrees, &stashes);
-            let candidates = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, row)| row.candidate(index))
-                .collect();
-            (
-                branches,
-                worktrees,
-                stashes,
-                Some((rows, Arc::new(candidates))),
-            )
+            let rows = rebuild.then(|| {
+                let rows = Row::build(&branches, &worktrees, &stashes);
+                candidates = Arc::new(
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(|(index, row)| row.candidate(index))
+                        .collect(),
+                );
+                rows
+            });
+            let indices = if (rebuild || filter_dirty) && !query.trim().is_empty() {
+                let matches = fuzzy::match_strings(
+                    candidates.clone(),
+                    query.trim(),
+                    false,
+                    true,
+                    candidates.len(),
+                    cancel_match,
+                    executor,
+                )
+                .await;
+                Some(matches.into_iter().map(|item| item.candidate_id).collect())
+            } else {
+                None
+            };
+            (branches, worktrees, stashes, rows, candidates, indices)
         });
-        self.rebuild = Some(cx.spawn(async move |this, cx| {
-            let (branches, worktrees, stashes, result) = build.await;
+        let task = cx.spawn(async move |this, cx| {
+            let (branches, worktrees, stashes, rows, candidates, indices) = build.await;
             this.update(cx, |this, cx| {
-                this.rebuild = None;
-                cx.notify();
+                this.pending = None;
+                this.dirty = false;
+                this.filter_dirty = false;
                 this.branches = branches;
                 this.worktrees = worktrees;
                 this.stashes = stashes;
-                let Some((rows, candidates)) = result else {
+                if rows.is_none() && !filter_dirty {
+                    cx.notify();
                     return;
-                };
-                let keep = if this.filter_dirty {
-                    this.pending_selection.take()
+                }
+                let keep = if filter_dirty {
+                    None
                 } else {
                     this.row(this.selected).map(|row| row.target.clone())
                 };
-                this.indices.clear();
-                this.rows = rows;
-                this.candidates = candidates;
-                if !this.collapsed.is_empty() {
-                    this.collapsed = this
-                        .rows
-                        .iter()
-                        .filter_map(|row| match &row.target {
-                            Target::Folder(path) if this.collapsed.contains(path) => {
-                                Some(path.clone())
-                            }
-                            _ => None,
-                        })
-                        .collect();
+                if let Some(rows) = rows {
+                    this.rows = rows;
+                    this.candidates = candidates;
+                    if !this.collapsed.is_empty() {
+                        this.collapsed = this
+                            .rows
+                            .iter()
+                            .filter_map(|row| match &row.target {
+                                Target::Folder(path) if this.collapsed.contains(path) => {
+                                    Some(path.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                    }
                 }
-                this.filter_rows(keep, cx);
+                this.filtered = indices.is_some();
+                if let Some(indices) = indices {
+                    this.indices = indices;
+                } else {
+                    this.show_expanded();
+                }
+                this.restore_selection(keep, cx);
             })
             .ok();
-        }));
-    }
-
-    fn cancel_filter(&mut self) {
-        if let Some((cancel, _task)) = self.filtering.take() {
-            cancel.store(true, Ordering::Release);
-            self.filter_dirty = true;
-        }
-    }
-
-    fn filter_rows(&mut self, keep: Option<Target>, cx: &mut Context<Self>) {
-        self.cancel_filter();
-        self.pending_selection = keep;
-        self.filter_dirty = false;
-        let query = self.filter.read(cx).text(cx);
-        if query.trim().is_empty() {
-            self.filtered = false;
-            self.show_expanded();
-            self.restore_selection(cx);
-        } else {
-            let candidates = self.candidates.clone();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let executor = cx.background_executor().clone();
-            let task = cx.spawn({
-                let cancel = cancel.clone();
-                async move |this, cx| {
-                    let indices = cx
-                        .background_spawn(async move {
-                            let count = candidates.len();
-                            fuzzy::match_strings(
-                                candidates,
-                                query.trim(),
-                                false,
-                                true,
-                                count,
-                                cancel,
-                                executor,
-                            )
-                            .await
-                            .into_iter()
-                            .map(|item| item.candidate_id)
-                            .collect()
-                        })
-                        .await;
-                    this.update(cx, |this, cx| {
-                        this.indices = indices;
-                        this.filtered = true;
-                        this.filtering = None;
-                        this.restore_selection(cx);
-                    })
-                    .ok();
-                }
-            });
-            self.filtering = Some((cancel, task));
-        }
+        });
+        self.pending = Some((cancel, task));
     }
 
     fn show_expanded(&mut self) {
@@ -434,7 +419,7 @@ impl GitExplorer {
 
     #[cfg(test)]
     pub(super) fn cancellation_for_test(&self) -> Option<Arc<AtomicBool>> {
-        self.filtering.as_ref().map(|(cancel, _)| cancel.clone())
+        self.pending.as_ref().map(|(cancel, _)| cancel.clone())
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -444,15 +429,18 @@ impl GitExplorer {
         cx.notify();
     }
 
-    fn restore_selection(&mut self, cx: &mut Context<Self>) {
-        let index = self.pending_selection.take().and_then(|target| {
-            self.indices.iter().position(|index| {
-                self.rows
-                    .get(*index)
-                    .is_some_and(|row| row.target == target)
-            })
+    fn restore_selection(&mut self, keep: Option<Target>, cx: &mut Context<Self>) {
+        let index = keep.map_or(0, |target| {
+            self.indices
+                .iter()
+                .position(|index| {
+                    self.rows
+                        .get(*index)
+                        .is_some_and(|row| row.target == target)
+                })
+                .unwrap_or(self.selected)
         });
-        self.select(index.unwrap_or_default(), cx);
+        self.select(index, cx);
     }
 
     fn toggle(&mut self, path: SharedString, cx: &mut Context<Self>) {
@@ -489,7 +477,7 @@ impl GitExplorer {
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dirty || self.rebuild.is_some() || self.filter_dirty || self.filtering.is_some() {
+        if self.dirty || self.filter_dirty {
             return;
         }
         let project = self.project.read(cx);
@@ -644,16 +632,12 @@ impl Render for GitExplorer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A closed dock also calls set_active(true) when its selected panel changes.
         self.visible = true;
-        if std::mem::take(&mut self.dirty) {
+        if (self.dirty || self.filter_dirty) && self.pending.is_none() {
             self.refresh(cx);
-        }
-        if self.filter_dirty && self.rebuild.is_none() {
-            let keep = self.pending_selection.take();
-            self.filter_rows(keep, cx);
         }
         let empty = if self.repository.is_none() {
             "No active repository"
-        } else if self.rebuild.is_some() || self.filtering.is_some() {
+        } else if self.rows.is_empty() || self.filter_dirty {
             "Loading…"
         } else {
             "No matches"
