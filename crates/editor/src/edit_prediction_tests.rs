@@ -2021,21 +2021,12 @@ async fn test_lsp_inline_completion_requires_matching_provider(cx: &mut gpui::Te
     });
     for scheme in ["untitled", "file"] {
         cx.lsp
-            .request::<lsp::request::RegisterCapability>(
-                lsp::RegistrationParams {
-                    registrations: vec![lsp::Registration {
-                        method: "textDocument/inlineCompletion".into(),
-                        id: scheme.into(),
-                        register_options: Some(
-                            serde_json::json!({"documentSelector": [{"scheme": scheme}]}),
-                        ),
-                    }],
-                },
-                lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+            .register_capability(
+                scheme,
+                "textDocument/inlineCompletion",
+                Some(serde_json::json!({"documentSelector": [{"scheme": scheme}]})),
             )
-            .await
-            .into_response()
-            .expect("register inline completions");
+            .await;
         cx.update_editor(|editor, window, cx| {
             assert_eq!(
                 editor.edit_predictions_enabled_at_cursor(cx),

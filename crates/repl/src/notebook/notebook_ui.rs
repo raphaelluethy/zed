@@ -2741,41 +2741,7 @@ mod tests {
     #[gpui::test]
     async fn test_dynamic_notebook_document_sync(cx: &mut TestAppContext) {
         use crate::notebook::sync::{DidChange, DidClose, DidOpen, DidSave};
-        use lsp::request::{RegisterCapability, UnregisterCapability};
-
-        async fn register(server: &lsp::FakeLanguageServer, id: &str, options: serde_json::Value) {
-            server
-                .request::<RegisterCapability>(
-                    lsp::RegistrationParams {
-                        registrations: vec![lsp::Registration {
-                            id: id.to_owned(),
-                            method: "notebookDocument/sync".into(),
-                            register_options: Some(options),
-                        }],
-                    },
-                    lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
-                )
-                .await
-                .into_response()
-                .expect("server capability request")
-        }
-
-        async fn unregister(server: &lsp::FakeLanguageServer, id: &str) {
-            server
-                .request::<UnregisterCapability>(
-                    lsp::UnregistrationParams {
-                        unregisterations: vec![lsp::Unregistration {
-                            id: id.to_owned(),
-                            method: "notebookDocument/sync".into(),
-                        }],
-                    },
-                    lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
-                )
-                .await
-                .into_response()
-                .expect("server capability request")
-        }
-
+        const SYNC: &str = "notebookDocument/sync";
         let (cx, project, editor, mut server) = open_notebook_for_sync(cx, json!({})).await;
         server
             .receive_notification::<lsp::notification::Initialized>()
@@ -2794,7 +2760,9 @@ mod tests {
             editor.add_markdown_block(window, cx)
         });
         let python = json!({"notebookSelector": [{"cells": [{"language": "python"}]}]});
-        register(&server, "python", python.clone()).await;
+        server
+            .register_capability("python", SYNC, Some(python.clone()))
+            .await;
         let open = server.receive_notification::<DidOpen>().await;
         let python_uri = &open["cellTextDocuments"][0]["uri"];
         assert_eq!(open["cellTextDocuments"].as_array().map(Vec::len), Some(1));
@@ -2803,14 +2771,13 @@ mod tests {
         assert_eq!(open["cellTextDocuments"][0]["text"], "unsaved");
         let mut extra_opens = server.handle_notification::<DidOpen, _>(|_, _| {});
         let mut saves = server.handle_notification::<DidSave, _>(|_, _| {});
-        register(&server, "overlap", python).await;
-        unregister(&server, "python").await;
-        register(
-            &server,
-            "all",
-            json!({"notebookSelector": [{"notebook": {"pattern": "**/*.ipynb"}}], "save": true}),
-        )
-        .await;
+        server
+            .register_capability("overlap", SYNC, Some(python))
+            .await;
+        server.unregister_capability("python", SYNC).await;
+        server
+            .register_capability("all", SYNC, Some(json!({"notebookSelector": [{"notebook": {"pattern": "**/*.ipynb"}}], "save": true})))
+            .await;
         let added = server.receive_notification::<DidChange>().await;
         assert_eq!(added["notebookDocument"]["version"], 1);
         let structure = &added["change"]["cells"]["structure"];
@@ -2819,13 +2786,16 @@ mod tests {
         assert_eq!(structure["didClose"], json!([]));
         let markdown_uri = &structure["didOpen"][0]["uri"];
 
-        register(
-            &server,
-            "overlap",
-            json!({"notebookSelector": [{"cells": [{"language":"python"}]}], "save": true}),
-        )
-        .await;
-        unregister(&server, "all").await;
+        server
+            .register_capability(
+                "overlap",
+                SYNC,
+                Some(
+                    json!({"notebookSelector": [{"cells": [{"language":"python"}]}], "save": true}),
+                ),
+            )
+            .await;
+        server.unregister_capability("all", SYNC).await;
         let removed = server.receive_notification::<DidChange>().await;
         assert_eq!(removed["notebookDocument"]["version"], 2);
         assert_eq!(
@@ -2841,19 +2811,20 @@ mod tests {
         cx.run_until_parked();
         assert!(saves.try_recv().is_ok());
 
-        register(
-            &server,
-            "overlap",
-            json!({"notebookSelector": [{"cells": [{"language":"python"}]}]}),
-        )
-        .await;
+        server
+            .register_capability(
+                "overlap",
+                SYNC,
+                Some(json!({"notebookSelector": [{"cells": [{"language":"python"}]}]})),
+            )
+            .await;
         editor
             .update_in(cx, |editor, window, cx| {
                 editor.save(SaveOptions::default(), project.clone(), window, cx)
             })
             .await
             .expect("save notebook");
-        unregister(&server, "overlap").await;
+        server.unregister_capability("overlap", SYNC).await;
         let closed = server.receive_notification::<DidClose>().await;
         assert_eq!(closed["cellTextDocuments"], json!([{"uri": python_uri}]));
         let mut late_changes = server.handle_notification::<DidChange, _>(|_, _| {});

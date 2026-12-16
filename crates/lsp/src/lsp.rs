@@ -2376,6 +2376,39 @@ impl FakeLanguageServer {
         self.server.request::<T>(params, timeout).await
     }
 
+    /// Asks the client to register `method` under `id`, panicking if it refuses.
+    pub async fn register_capability(&self, id: &str, method: &str, options: Option<Value>) {
+        self.request::<RegisterCapability>(
+            RegistrationParams {
+                registrations: vec![Registration {
+                    id: id.to_owned(),
+                    method: method.to_owned(),
+                    register_options: options,
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("register capability");
+    }
+
+    /// Asks the client to unregister `method` under `id`, panicking if it refuses.
+    pub async fn unregister_capability(&self, id: &str, method: &str) {
+        self.request::<UnregisterCapability>(
+            UnregistrationParams {
+                unregisterations: vec![Unregistration {
+                    id: id.to_owned(),
+                    method: method.to_owned(),
+                }],
+            },
+            DEFAULT_LSP_REQUEST_TIMEOUT,
+        )
+        .await
+        .into_response()
+        .expect("unregister capability");
+    }
+
     /// Attempts [`Self::try_receive_notification`], unwrapping if it has not received the specified type yet.
     pub async fn receive_notification<T: notification::Notification>(&mut self) -> T::Params {
         self.try_receive_notification::<T>().await.unwrap()

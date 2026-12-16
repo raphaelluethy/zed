@@ -16484,39 +16484,14 @@ async fn test_dynamic_selection_ranges_refresh_without_cursor_motion(cx: &mut Te
         Ok(Some(vec![lsp_selection_range(0, 4..7, None)]))
     });
     let method = "textDocument/selectionRange";
-    cx.lsp
-        .request::<lsp::RegisterCapability>(
-            lsp::RegistrationParams {
-                registrations: vec![lsp::Registration {
-                    id: "ranges".into(),
-                    method: method.into(),
-                    register_options: None,
-                }],
-            },
-            DEFAULT_LSP_REQUEST_TIMEOUT,
-        )
-        .await
-        .into_response()
-        .expect("register selection ranges");
+    cx.lsp.register_capability("ranges", method, None).await;
     cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
     cx.run_until_parked();
     cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state("fn a«ˇlph»a() {}");
     cx.dispatch_action(SelectSmallerSyntaxNode);
 
-    cx.lsp
-        .request::<lsp::UnregisterCapability>(
-            lsp::UnregistrationParams {
-                unregisterations: vec![lsp::Unregistration {
-                    id: "ranges".into(),
-                    method: method.into(),
-                }],
-            },
-            DEFAULT_LSP_REQUEST_TIMEOUT,
-        )
-        .await
-        .into_response()
-        .expect("unregister selection ranges");
+    cx.lsp.unregister_capability("ranges", method).await;
     cx.run_until_parked();
     cx.dispatch_action(SelectLargerSyntaxNode);
     cx.assert_editor_state("fn «ˇalpha»() {}");
