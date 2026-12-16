@@ -13107,99 +13107,37 @@ impl LspStore {
         is_dir: bool,
         cx: &App,
     ) -> Option<FileOperationTask> {
-        let local = self.as_local()?;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for server in local
-            .language_servers_for_worktree(worktree_id)
-            .unique_by(|server| server.server_id())
-        {
-            let Some(filters) = local.file_operation_filters.get(&server.server_id()) else {
-                continue;
-            };
-            let (will, did) = match operation {
-                FileOperation::Create => (&filters.will_create, &filters.did_create),
-                FileOperation::Delete => (&filters.will_delete, &filters.did_delete),
-            };
-            if will.iter().any(|predicate| predicate.eval(path, is_dir)) {
-                before.push(server.clone());
-            }
-            if did.iter().any(|predicate| predicate.eval(path, is_dir)) {
-                after.push(server.clone());
-            }
-        }
-        if before.is_empty() && after.is_empty() {
-            return None;
-        }
         let uri = file_path_to_lsp_url(path).log_err()?.to_string();
-        let timeout = Self::file_operation_timeout(cx);
-        let store = local.weak.clone();
-        let mut cx = cx.to_async();
+        let matches = |predicate: &FileOperationPredicate| predicate.eval(path, is_dir);
+        let task = match operation {
+            FileOperation::Create => self
+                .file_operation_hooks::<lsp::WillCreateFiles, lsp::notification::DidCreateFiles>(
+                    &[worktree_id],
+                    |filters| [&filters.will_create, &filters.did_create],
+                    matches,
+                    lsp::CreateFilesParams {
+                        files: vec![lsp::FileCreate { uri }],
+                    },
+                    true,
+                    cx,
+                ),
+            FileOperation::Delete => self
+                .file_operation_hooks::<lsp::WillDeleteFiles, lsp::notification::DidDeleteFiles>(
+                    &[worktree_id],
+                    |filters| [&filters.will_delete, &filters.did_delete],
+                    matches,
+                    lsp::DeleteFilesParams {
+                        files: vec![lsp::FileDelete { uri }],
+                    },
+                    true,
+                    cx,
+                ),
+        }?;
         Some(
             async move {
-                let create_params = {
-                    let uri = uri.clone();
-                    move || lsp::CreateFilesParams {
-                        files: vec![lsp::FileCreate { uri: uri.clone() }],
-                    }
-                };
-                let delete_params = move || lsp::DeleteFilesParams {
-                    files: vec![lsp::FileDelete { uri: uri.clone() }],
-                };
-                let start = Instant::now();
-                for server in before {
-                    let remaining = timeout.saturating_sub(start.elapsed());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let edit = match operation {
-                        FileOperation::Create => {
-                            server
-                                .request::<lsp::WillCreateFiles>(create_params(), remaining)
-                                .await
-                        }
-                        FileOperation::Delete => {
-                            server
-                                .request::<lsp::WillDeleteFiles>(delete_params(), remaining)
-                                .await
-                        }
-                    };
-                    if let Some(edit) = edit
-                        .into_response()
-                        .context("requesting workspace edits before a file operation")
-                        .log_err()
-                        .flatten()
-                    {
-                        let Some(store) = store.upgrade() else { break };
-                        let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
-                            store.clone(),
-                            edit,
-                            true,
-                            server,
-                            &mut cx,
-                        )
-                        .await
-                        .context("applying edits before a file operation")
-                        .log_err() else {
-                            continue;
-                        };
-                        store.update(&mut cx, |_, cx| {
-                            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction))
-                        });
-                    }
-                }
+                let notify = task.await?;
                 Ok(Box::new(move || {
-                    for server in after {
-                        match operation {
-                            FileOperation::Create => {
-                                server.notify::<lsp::notification::DidCreateFiles>(create_params())
-                            }
-                            FileOperation::Delete => {
-                                server.notify::<lsp::notification::DidDeleteFiles>(delete_params())
-                            }
-                        }
-                        .log_err();
-                    }
+                    notify();
                 }) as Box<dyn FnOnce()>)
             }
             .boxed_local(),
@@ -13215,36 +13153,61 @@ impl LspStore {
         is_dir: bool,
         cx: &App,
     ) -> Option<FileOperationTask<ProjectTransaction>> {
-        let local = self.as_local()?;
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        let matches = |predicate: &FileOperationPredicate| {
-            predicate.eval(old_path, is_dir) || predicate.eval(new_path, is_dir)
-        };
-        for server in local
-            .language_servers_for_worktree(old_worktree_id)
-            .chain(local.language_servers_for_worktree(new_worktree_id))
-            .unique_by(|server| server.server_id())
-        {
-            let Some(filters) = local.file_operation_filters.get(&server.server_id()) else {
-                continue;
-            };
-            if filters.will_rename.iter().any(matches) {
-                before.push(server.clone());
-            }
-            if filters.did_rename.iter().any(matches) {
-                after.push(server.clone());
-            }
-        }
-        if before.is_empty() && after.is_empty() {
-            return None;
-        }
         let params = RenameFilesParams {
             files: vec![FileRename {
                 old_uri: file_path_to_lsp_url(old_path).log_err()?.to_string(),
                 new_uri: file_path_to_lsp_url(new_path).log_err()?.to_string(),
             }],
         };
+        self.file_operation_hooks::<WillRenameFiles, DidRenameFiles>(
+            &[old_worktree_id, new_worktree_id],
+            |filters| [&filters.will_rename, &filters.did_rename],
+            |predicate| predicate.eval(old_path, is_dir) || predicate.eval(new_path, is_dir),
+            params,
+            false,
+            cx,
+        )
+    }
+
+    /// Requests edits from the servers whose `will*` filters match, within one time budget,
+    /// and returns a completion that notifies the servers whose `did*` filters match and
+    /// returns the merged edits. Edits pushed to history are also reported as they apply.
+    fn file_operation_hooks<Will, Did>(
+        &self,
+        worktree_ids: &[WorktreeId],
+        filters: impl Fn(&FileOperationFilters) -> [&Vec<FileOperationPredicate>; 2],
+        matches: impl Fn(&FileOperationPredicate) -> bool,
+        params: Will::Params,
+        push_to_history: bool,
+        cx: &App,
+    ) -> Option<FileOperationTask<ProjectTransaction>>
+    where
+        Will: lsp::request::Request<Result = Option<lsp::WorkspaceEdit>>,
+        Will::Params: Clone,
+        Did: lsp::notification::Notification<Params = Will::Params>,
+    {
+        let local = self.as_local()?;
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for server in worktree_ids
+            .iter()
+            .flat_map(|worktree_id| local.language_servers_for_worktree(*worktree_id))
+            .unique_by(|server| server.server_id())
+        {
+            let Some(server_filters) = local.file_operation_filters.get(&server.server_id()) else {
+                continue;
+            };
+            let [will, did] = filters(server_filters);
+            if will.iter().any(&matches) {
+                before.push(server.clone());
+            }
+            if did.iter().any(&matches) {
+                after.push(server.clone());
+            }
+        }
+        if before.is_empty() && after.is_empty() {
+            return None;
+        }
         let store = local.weak.clone();
         let timeout = Self::file_operation_timeout(cx);
         let mut cx = cx.to_async();
@@ -13258,29 +13221,38 @@ impl LspStore {
                         break;
                     }
                     let Some(edit) = server
-                        .request::<WillRenameFiles>(params.clone(), remaining)
+                        .request::<Will>(params.clone(), remaining)
                         .await
                         .into_response()
-                        .context("requesting edits before rename")
+                        .context("requesting edits before a file operation")
                         .log_err()
                         .flatten()
                     else {
                         continue;
                     };
                     let Some(store) = store.upgrade() else { break };
-                    if let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
-                        store, edit, false, server, &mut cx,
+                    let Some(transaction) = LocalLspStore::deserialize_workspace_edit(
+                        store.clone(),
+                        edit,
+                        push_to_history,
+                        server,
+                        &mut cx,
                     )
                     .await
-                    .context("applying edits before rename")
-                    .log_err()
-                    {
-                        merged.0.extend(transaction.0);
+                    .context("applying edits before a file operation")
+                    .log_err() else {
+                        continue;
+                    };
+                    if push_to_history {
+                        store.update(&mut cx, |_, cx| {
+                            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()))
+                        });
                     }
+                    merged.0.extend(transaction.0);
                 }
                 Ok(Box::new(move || {
                     for server in after {
-                        server.notify::<DidRenameFiles>(params.clone()).log_err();
+                        server.notify::<Did>(params.clone()).log_err();
                     }
                     merged
                 })
