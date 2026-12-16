@@ -114,22 +114,22 @@ impl Surface {
             (1..=MAX_COMPONENTS).contains(&components.len()),
             "Invalid component count"
         );
+        // Validate a copy so a rejected update leaves the surface unchanged.
+        let mut updated = self.components.as_ref().clone();
         for component in components {
             let fields = component.as_object().context("Invalid component")?;
             let id = identifier(fields, "id")?;
             identifier(fields, "component")?;
             check_catalog(fields.get("@catalogId"), self.version)?;
             check_value(&component, 0)?;
-            Arc::make_mut(&mut self.components).insert(id.to_owned(), component);
+            updated.insert(id.to_owned(), component);
         }
+        ensure!(updated.len() <= MAX_COMPONENTS, "Too many components");
         ensure!(
-            self.components.len() <= MAX_COMPONENTS,
-            "Too many components"
-        );
-        ensure!(
-            serde_json::to_vec(self.components.as_ref())?.len() <= MAX_DOCUMENT_BYTES,
+            serde_json::to_vec(&updated)?.len() <= MAX_DOCUMENT_BYTES,
             "Component list too large"
         );
+        self.components = Arc::new(updated);
         Ok(())
     }
 
