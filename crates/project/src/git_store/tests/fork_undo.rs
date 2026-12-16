@@ -322,6 +322,121 @@ async fn undo_cherry_pick_and_revert_skips_no_op_merge(cx: &mut TestAppContext) 
     assert_eq!(git(path, &["status", "--porcelain"]).await, "");
 }
 
+async fn partial_multi_pick(
+    path: &Path,
+    repository: &Entity<Repository>,
+    conflict: bool,
+    cx: &mut TestAppContext,
+) -> String {
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["switch", "-c", "topic", "HEAD^"]).await;
+    let first = if conflict { "tracked" } else { "first" };
+    for file in [first, "second", "third"] {
+        std::fs::write(path.join(file), "topic").expect("write change");
+        git(path, &["add", file]).await;
+        git(path, &["commit", "-m", file]).await;
+    }
+    git(path, &["switch", "main"]).await;
+    std::fs::write(path.join("second"), "local").expect("create collision");
+    let picks =
+        RecordedOperation::CherryPick(vec!["topic^^".into(), "topic^".into(), "topic".into()]);
+    let result = repository
+        .update(cx, |repository, cx| repository.run_recorded(picks, cx))
+        .await
+        .expect("pick job");
+    if conflict {
+        let stopped = result.expect("conflict");
+        assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+        std::fs::write(path.join(first), "resolved").expect("resolve");
+        git(path, &["add", first]).await;
+        repository
+            .update(cx, |repository, cx| repository.continue_operation(cx))
+            .await
+            .expect("continue job")
+            .expect_err("second pick failed");
+        stopped.undo.await.expect_err("no success toast on error");
+    } else {
+        result.expect_err("second pick failed");
+    }
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert!(
+        undo(repository, cx)
+            .await
+            .expect_err("active sequencer")
+            .to_string()
+            .contains("Continue or abort")
+    );
+    original
+}
+
+#[gpui::test]
+async fn undo_partial_multi_pick_after_start_or_continue_fails(cx: &mut TestAppContext) {
+    for conflict in [false, true] {
+        let (directory, _project, repository) = real_repository(cx).await;
+        let path = directory.path();
+        let original = partial_multi_pick(path, &repository, conflict, cx).await;
+        git(path, &["cherry-pick", "--quit"]).await;
+        undo(&repository, cx).await.expect("undo partial pick");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+        assert_eq!(
+            std::fs::read_to_string(path.join("second")).expect("local file"),
+            "local"
+        );
+    }
+}
+
+#[gpui::test]
+async fn partial_multi_pick_abort_preserves_the_original_tip(cx: &mut TestAppContext) {
+    for external in [false, true] {
+        let (directory, _project, repository) = real_repository(cx).await;
+        let path = directory.path();
+        let original = partial_multi_pick(path, &repository, false, cx).await;
+        let expected = if external {
+            git(path, &["cherry-pick", "--abort"]).await;
+            "HEAD moved"
+        } else {
+            repository
+                .update(cx, |repository, cx| repository.abort_operation(cx))
+                .await
+                .expect("abort job")
+                .expect("abort");
+            "Nothing to undo"
+        };
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        let error = undo(&repository, cx).await.expect_err("aborted");
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+    }
+}
+
+#[gpui::test]
+async fn continue_partial_multi_pick_updates_the_same_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = partial_multi_pick(path, &repository, false, cx).await;
+    let partial = git(path, &["rev-parse", "HEAD"]).await;
+    let outcome = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("continue to third pick");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, partial);
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo entire sequence");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("only one entry")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+}
+
 #[gpui::test]
 async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
@@ -362,6 +477,19 @@ async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) 
         .undo
         .await
         .expect_err("external finish invalidates entry");
+
+    let stopped = record(&repository, merge(), cx).await;
+    git(path, &["merge", "--abort"]).await;
+    let error = repository
+        .update(cx, |repository, cx| {
+            repository.run_recorded(reset("HEAD^", RestoreMode::Hard), cx)
+        })
+        .await
+        .expect("reset job")
+        .expect_err("report external abort before starting reset");
+    assert!(error.to_string().contains("outside Zed"));
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    stopped.undo.await.expect_err("no stale toast");
 
     let stopped = record(&repository, merge(), cx).await;
     repository

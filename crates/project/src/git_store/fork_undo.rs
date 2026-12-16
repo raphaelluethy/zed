@@ -60,7 +60,9 @@ pub(super) type UndoLog = Rc<RefCell<VecDeque<UndoEntry>>>;
 pub(super) struct UndoEntry {
     id: UndoId,
     tip: RestoreTip,
-    pending: Option<(Stop, oneshot::Sender<UndoId>)>,
+    // A failed sequence can leave both completed commits and a resumable stop.
+    stop: Option<Stop>,
+    pending: Option<oneshot::Sender<UndoId>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -182,34 +184,54 @@ impl RestoreTip {
 }
 
 impl UndoEntry {
+    fn discard_external_stop(log: &UndoLog) -> Result<()> {
+        // An external continue or abort has no trustworthy post-operation SHA.
+        let mut log = log.borrow_mut();
+        if log.pop_back_if(|entry| entry.pending.is_some()).is_some() {
+            bail!("Cannot undo: the operation finished outside Zed");
+        }
+        if let Some(entry) = log.back_mut() {
+            entry.stop = None;
+        }
+        Ok(())
+    }
+
     async fn record(
         log: &UndoLog,
         id: UndoId,
         tip: RestoreTip,
         backend: &dyn GitRepository,
-        outcome: OperationOutcome,
-        ready: oneshot::Sender<UndoId>,
+        outcome: &Result<OperationOutcome>,
+        ready: Option<oneshot::Sender<UndoId>>,
     ) -> Result<()> {
-        let pending = match outcome {
-            OperationOutcome::Stopped => Some((
-                Stop::read(backend)
+        let (stop, pending) = match outcome {
+            Ok(OperationOutcome::Stopped) => {
+                let stop = Stop::read(backend)
                     .await?
-                    .context("Git operation is no longer stopped")?,
-                ready,
-            )),
-            OperationOutcome::Completed if tip.before == tip.after => return Ok(()),
-            OperationOutcome::Completed => {
-                if ready.send(id).is_err() {
+                    .context("Git operation is no longer stopped")?;
+                (Some(stop), ready)
+            }
+            _ if tip.before == tip.after => return Ok(()),
+            Err(_) => (Stop::read(backend).await.log_err().flatten(), None),
+            Ok(OperationOutcome::Completed) => {
+                if let Some(ready) = ready
+                    && ready.send(id).is_err()
+                {
                     log::debug!("The caller is no longer waiting for undo {id:?}");
                 }
-                None
+                (None, None)
             }
         };
         let mut log = log.borrow_mut();
         if log.len() == MAX_ENTRIES {
             log.pop_front();
         }
-        log.push_back(Self { id, tip, pending });
+        log.push_back(Self {
+            id,
+            tip,
+            stop,
+            pending,
+        });
         Ok(())
     }
 }
@@ -232,9 +254,7 @@ impl Repository {
                     backend.operation_in_progress().await?.is_none(),
                     "Continue or abort the current Git operation first"
                 );
-                // An external continue or abort has no trustworthy post-operation SHA.
-                log.borrow_mut()
-                    .pop_back_if(|entry| entry.pending.is_some());
+                UndoEntry::discard_external_stop(&log)?;
                 let before = backend
                     .undo_head()
                     .await
@@ -244,12 +264,16 @@ impl Repository {
                     _ => RestoreMode::Hard,
                 };
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
-                let outcome = operation.run(local).await?;
+                let outcome = operation.run(local).await;
                 let after = backend
                     .undo_head()
                     .await
                     .context("Operation ran but Git could not read the resulting HEAD for undo")?;
-                let expected_ref = if detach { "HEAD" } else { &before.reference };
+                let expected_ref = if detach && outcome.is_ok() {
+                    "HEAD"
+                } else {
+                    &before.reference
+                };
                 anyhow::ensure!(
                     after.reference == expected_ref,
                     "Cannot record undo: the checked-out branch changed during the operation"
@@ -260,8 +284,11 @@ impl Repository {
                     after,
                     mode,
                 };
-                UndoEntry::record(&log, id, tip, &*backend, outcome, ready).await?;
-                Ok(RecordedOutcome { outcome, undo })
+                UndoEntry::record(&log, id, tip, &*backend, &outcome, Some(ready)).await?;
+                Ok(RecordedOutcome {
+                    outcome: outcome?,
+                    undo,
+                })
             },
         )
     }
@@ -279,11 +306,11 @@ impl Repository {
             let Some(log) = log else {
                 return job(local).await;
             };
-            let pending = log.borrow().back().and_then(|entry| {
-                let (stop, _) = entry.pending.as_ref()?;
-                Some((stop.clone(), entry.tip.after.clone()))
-            });
-            let Some((stop, head)) = pending else {
+            let stopped = log
+                .borrow()
+                .back()
+                .and_then(|entry| Some((entry.stop.clone()?, entry.tip.after.clone())));
+            let Some((stop, head)) = stopped else {
                 return job(local).await;
             };
             let backend = local.backend.clone();
@@ -291,21 +318,24 @@ impl Repository {
                 log.borrow_mut().pop_back();
                 return job(local).await;
             }
-            let outcome = job(local).await?;
+            let outcome = job(local).await;
+            let after = backend.undo_head().await?;
+            if outcome.is_err() && after == head {
+                return outcome;
+            }
             let entry = log
                 .borrow_mut()
                 .pop_back()
-                .context("Missing pending undo")?;
-            if !abort && let Some((_, ready)) = entry.pending {
-                let after = backend.undo_head().await?;
+                .context("Missing undo for stopped operation")?;
+            if !abort || outcome.is_err() {
                 anyhow::ensure!(
                     after.reference == head.reference,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
                 let tip = RestoreTip { after, ..entry.tip };
-                UndoEntry::record(&log, entry.id, tip, &*backend, outcome, ready).await?;
+                UndoEntry::record(&log, entry.id, tip, &*backend, &outcome, entry.pending).await?;
             }
-            Ok(outcome)
+            outcome
         })
     }
 
@@ -323,18 +353,11 @@ impl Repository {
             async move |local| {
                 let log = log.context("Nothing to undo in this repository")?;
                 let operation = local.backend.operation_in_progress().await?;
-                if operation.is_none()
-                    && log
-                        .borrow_mut()
-                        .pop_back_if(|entry| entry.pending.is_some())
-                        .is_some()
-                {
-                    bail!("Cannot undo: the operation finished outside Zed");
-                }
                 anyhow::ensure!(
                     operation.is_none(),
                     "Continue or abort the current Git operation before undoing"
                 );
+                UndoEntry::discard_external_stop(&log)?;
                 let tip = {
                     let log = log.borrow();
                     let entry = log.back().context("Nothing to undo in this repository")?;
