@@ -2,14 +2,24 @@ use crate::{
     Event, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexIconThemeEntry,
     ExtensionIndexLanguageEntry, ExtensionIndexThemeEntry, ExtensionSettings, ExtensionStore,
 };
-use collections::{BTreeMap, HashSet};
+use collections::{BTreeMap, BTreeSet, HashSet};
 use gpui::Context;
 use language::LanguageName;
+use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore};
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
 };
+
+fn disabled_ids(cx: &gpui::App) -> BTreeSet<Arc<str>> {
+    ExtensionSettings::get_global(cx)
+        .disabled_extensions
+        .iter()
+        .filter(|(_, disabled)| **disabled)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
 
 impl ExtensionIndexEntry {
     pub(super) fn snippet_paths(&self, installed_dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -29,45 +39,64 @@ impl ExtensionStore {
         crate::SUPPRESSED_EXTENSIONS.contains(id)
     }
 
-    pub(super) fn observe_disabled_extensions(cx: &mut Context<Self>) {
-        let mut previous = ExtensionSettings::get_global(cx)
-            .disabled_extensions
-            .clone();
+    pub(super) fn observe_disabled_extensions(
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&str, &Path) -> bool + use<> {
+        let disabled = Arc::new(RwLock::new(
+            ExtensionSettings::get_global(cx)
+                .disabled_extensions
+                .clone(),
+        ));
+        let previous = disabled.clone();
         cx.observe_global::<SettingsStore>(move |store, cx| {
             let current = &ExtensionSettings::get_global(cx).disabled_extensions;
-            if current != &previous {
-                previous.clone_from(current);
+            if current != &*previous.read().unwrap_or_else(PoisonError::into_inner) {
+                previous
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone_from(current);
                 drop(store.reload(None, cx));
             }
         })
         .detach();
+
+        // Directory events include installs and removals, even for disabled extensions.
+        move |id, path| {
+            path.components().nth(1).is_none()
+                || disabled
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(id)
+                    != Some(&true)
+        }
     }
 
     pub(super) fn prepare_activation(
         &mut self,
         index: &mut ExtensionIndex,
-        displaced: Option<DisplacedResources>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let disabled = &ExtensionSettings::get_global(cx).disabled_extensions;
+        let mut displaced = index.displaced.take().unwrap_or_default();
+        let mut disabled = disabled_ids(cx);
+        if displaced.disabled_ids != disabled {
+            // The watcher skipped edits to these extensions. Don't load stale names
+            // if settings changed while Zed was closed or the index was rebuilding.
+            disabled.append(&mut displaced.disabled_ids);
+            drop(self.reload(None, cx));
+        }
         let old = &self.extension_index.extensions;
         let mut disabled_changed = old.len() != index.extensions.len();
         if disabled.is_empty() {
             return disabled_changed;
         }
-        for (id, &disabled) in disabled {
-            if disabled && let Some(entry) = index.extensions.get_mut(id) {
+        for id in &disabled {
+            if let Some(entry) = index.extensions.get_mut(id) {
                 entry.disabled = true;
                 disabled_changed = disabled_changed || old.get(id) != Some(entry);
             }
         }
 
-        if let Some(displaced) = displaced {
-            displaced.restore(self, index);
-        } else {
-            // The reload loop coalesces this with any pending stale-index rebuild.
-            self.queue_shadow_rebuild_if_needed(index, cx);
-        }
+        displaced.restore(self, index);
         let active = |id: &Arc<str>| {
             index
                 .extensions
@@ -80,31 +109,6 @@ impl ExtensionStore {
             .icon_themes
             .retain(|_, entry| active(&entry.extension));
         disabled_changed
-    }
-
-    fn queue_shadow_rebuild_if_needed(&mut self, index: &ExtensionIndex, cx: &mut Context<Self>) {
-        // The cache records names only for winning providers. For the others
-        // we can tell which categories they provide, but not the exact names.
-        let inactive = |id: &Arc<str>| index.extensions.get(id).is_some_and(|entry| entry.disabled);
-        let languages = index
-            .languages
-            .values()
-            .any(|entry| inactive(&entry.extension));
-        let themes = index
-            .themes
-            .values()
-            .any(|entry| inactive(&entry.extension));
-        let icons = index
-            .icon_themes
-            .values()
-            .any(|entry| inactive(&entry.extension));
-        if index.active_extensions().any(|(_, entry)| {
-            (languages && !entry.manifest.languages.is_empty())
-                || (themes && !entry.manifest.themes.is_empty())
-                || (icons && !entry.manifest.icon_themes.is_empty())
-        }) {
-            drop(self.reload(None, cx));
-        }
     }
 
     pub(super) fn apply_inactive_index_update(
@@ -172,16 +176,33 @@ impl ExtensionIndex {
     }
 }
 
-// The on-disk index only records the last provider of each name. Keep earlier
-// providers until the rebuild finishes, in case the winner is disabled.
-#[derive(Default)]
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct DisplacedResources {
+    #[serde(default)]
+    disabled_ids: BTreeSet<Arc<str>>,
+    #[serde(default)]
     languages: Vec<(LanguageName, ExtensionIndexLanguageEntry)>,
+    #[serde(default)]
     themes: Vec<(Arc<str>, ExtensionIndexThemeEntry)>,
+    #[serde(default)]
     icon_themes: Vec<(Arc<str>, ExtensionIndexIconThemeEntry)>,
 }
 
 impl DisplacedResources {
+    pub(super) fn new(cx: &gpui::App) -> Self {
+        Self {
+            disabled_ids: disabled_ids(cx),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.disabled_ids.is_empty()
+            && self.languages.is_empty()
+            && self.themes.is_empty()
+            && self.icon_themes.is_empty()
+    }
+
     pub(super) fn insert_language(
         &mut self,
         index: &mut ExtensionIndex,

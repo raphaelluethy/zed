@@ -156,18 +156,38 @@ async fn disabled_extension_stays_installed_across_updates_and_restart(cx: &mut 
     };
     let store = create_extension_store_with(fs.clone(), proxy.clone(), cx);
     let index_path = Path::new("/extensions/index.json");
-    let original = fs.load(index_path).await.expect("original index");
+    let read_cache = async |disabled_ids: &[&str]| {
+        let contents = fs.load(index_path).await.expect("saved extension index");
+        assert!(!contents.contains("\"disabled\""));
+        let mut cache: serde_json::Value = serde_json::from_str(&contents).expect("cached index");
+        if disabled_ids.is_empty() {
+            assert!(cache.get("displaced").is_none());
+        } else {
+            let displaced = cache
+                .as_object_mut()
+                .expect("index object")
+                .remove("displaced");
+            assert_eq!(
+                displaced.expect("disabled snapshot")["disabled_ids"],
+                json!(disabled_ids)
+            );
+        }
+        cache
+    };
+    let original = read_cache(&[]).await;
     check_loaded(&store, true, cx);
     set_disabled("example", true, cx);
     check_loaded(&store, false, cx);
-    assert_eq!(fs.load(index_path).await.expect("disabled index"), original);
+    assert_eq!(read_cache(&["example"]).await, original);
 
     fs.insert_file(
         "/extensions/installed/example/extension.toml",
         manifest.replace("1.0.0", "2.0.0").into_bytes(),
     )
     .await;
+    let upgrade = store.update(cx, |store, cx| store.reload(Some("example".into()), cx));
     cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION);
+    upgrade.await;
     cx.run_until_parked();
     check_loaded(&store, false, cx);
     store.read_with(cx, |store, _| {
@@ -190,12 +210,10 @@ async fn disabled_extension_stays_installed_across_updates_and_restart(cx: &mut 
         assert!(store.extension_themes("example").next().is_none());
         assert!(store.extension_icon_themes("example").next().is_none());
     });
-    let index = fs.load(index_path).await.expect("saved extension index");
-    assert!(!index.contains("\"disabled\""));
-    let cached: ExtensionIndex = serde_json::from_str(&index).expect("upstream extension index");
-    assert!(cached.languages.contains_key(&LanguageName::new("Example")));
-    assert!(cached.themes.contains_key("Example Dark"));
-    assert!(cached.icon_themes.contains_key("Example Icons"));
+    let index = read_cache(&["example"]).await;
+    assert!(index["languages"].get("Example").is_some());
+    assert!(index["themes"].get("Example Dark").is_some());
+    assert!(index["icon_themes"].get("Example Icons").is_some());
 
     drop(store);
     let reads = fs.read_dir_call_count();
@@ -204,7 +222,7 @@ async fn disabled_extension_stays_installed_across_updates_and_restart(cx: &mut 
     check_loaded(&store, false, cx);
     set_disabled("example", false, cx);
     check_loaded(&store, true, cx);
-    assert_eq!(fs.load(index_path).await.expect("enabled index"), index);
+    assert_eq!(read_cache(&[]).await, index);
     store.read_with(cx, |store, _| {
         assert_eq!(
             store.extension_status("example"),
@@ -272,7 +290,9 @@ async fn disabled_winner_falls_back_after_reload_and_cached_start(cx: &mut TestA
     assert_eq!(background(&themes), gpui::rgb(0xff0000).into());
     drop(store);
 
+    let cached_reads = fs.read_dir_call_count();
     let (store, languages, themes) = start(cx);
+    assert_eq!(fs.read_dir_call_count(), cached_reads);
     assert_eq!(background(&themes), gpui::rgb(0xff0000).into());
     store.read_with(cx, |store, _| {
         assert_eq!(
@@ -298,6 +318,136 @@ async fn disabled_winner_falls_back_after_reload_and_cached_start(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn disabled_extension_edits_skip_rebuilds(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    insert_language_extension(&fs, "first", "First", "one").await;
+    insert_language_extension(&fs, "second", "Second", "two").await;
+    let store = create_extension_store_with(fs.clone(), Arc::new(ExtensionHostProxy::new()), cx);
+    set_disabled("first", true, cx);
+    let reads = fs.read_dir_call_count();
+    fs.touch_path("/extensions/installed/first/languages/lang/config.toml")
+        .await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    cx.run_until_parked();
+    assert_eq!(fs.read_dir_call_count() - reads, 0);
+
+    fs.insert_file(
+        "/extensions/installed/first/languages/lang/config.toml",
+        b"name = \"Edited\"\npath_suffixes = [\"one\"]".to_vec(),
+    )
+    .await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    assert_eq!(fs.read_dir_call_count(), reads);
+    set_disabled("first", false, cx);
+    store.read_with(cx, |store, _| {
+        assert!(
+            store
+                .extension_index
+                .languages
+                .contains_key(&LanguageName::new_static("Edited"))
+        )
+    });
+    set_disabled("first", true, cx);
+    let reads = fs.read_dir_call_count();
+    fs.touch_path("/extensions/installed/second/languages/lang/config.toml")
+        .await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    cx.run_until_parked();
+    assert!(fs.read_dir_call_count() > reads);
+
+    fs.remove_dir(
+        Path::new("/extensions/installed/first"),
+        RemoveOptions {
+            recursive: true,
+            ignore_if_not_exists: false,
+        },
+    )
+    .await
+    .expect("remove disabled extension");
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| {
+        assert!(!store.installed_extensions().contains_key("first"))
+    });
+    insert_language_extension(&fs, "first", "First", "one").await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    cx.run_until_parked();
+    store.read_with(cx, |store, _| {
+        assert!(
+            store
+                .installed_extensions()
+                .get("first")
+                .is_some_and(|entry| entry.disabled)
+        )
+    });
+}
+
+#[gpui::test]
+async fn reenable_while_closed_refreshes_edited_language_once(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    insert_language_extension(&fs, "first", "First", "one").await;
+    let start = |cx: &mut TestAppContext| {
+        create_extension_store_with(fs.clone(), Arc::new(ExtensionHostProxy::new()), cx)
+    };
+    set_disabled("first", true, cx);
+    let before = fs.read_dir_call_count();
+    let store = start(cx);
+    let rebuild_reads = fs.read_dir_call_count() - before;
+    assert!(rebuild_reads > 0);
+
+    let reads = fs.read_dir_call_count();
+    fs.insert_file(
+        "/extensions/installed/first/languages/lang/config.toml",
+        b"name = \"Edited\"\npath_suffixes = [\"one\"]".to_vec(),
+    )
+    .await;
+    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+    assert_eq!(fs.read_dir_call_count(), reads);
+    drop(store);
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings.extension.disabled_extensions.clear()
+        });
+    });
+    for expected_reads in [rebuild_reads, 0] {
+        let reads = fs.read_dir_call_count();
+        let store = start(cx);
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+        store.read_with(cx, |store, _| {
+            let languages = &store.extension_index.languages;
+            assert!(languages.contains_key(&LanguageName::new_static("Edited")));
+            assert!(!languages.contains_key(&LanguageName::new_static("First")));
+        });
+        assert_eq!(fs.read_dir_call_count() - reads, expected_reads);
+    }
+}
+
+#[gpui::test]
+async fn disjoint_names_skip_cached_rebuilds(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    insert_language_extension(&fs, "first", "First", "one").await;
+    insert_language_extension(&fs, "second", "Second", "two").await;
+    set_disabled("first", true, cx);
+    let start = |cx: &mut TestAppContext| {
+        create_extension_store_with(fs.clone(), Arc::new(ExtensionHostProxy::new()), cx)
+    };
+    drop(start(cx));
+    let reads = fs.read_dir_call_count();
+    for _ in 0..3 {
+        let store = start(cx);
+        store.read_with(cx, |store, _| {
+            let languages = &store.extension_index.languages;
+            assert_eq!(languages.len(), 1);
+            assert!(languages.contains_key(&LanguageName::new_static("Second")));
+        });
+    }
+    assert_eq!(fs.read_dir_call_count() - reads, 0);
+}
+
+#[gpui::test]
 async fn stale_index_with_disabled_winner_rebuilds_once(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
@@ -311,27 +461,43 @@ async fn stale_index_with_disabled_winner_rebuilds_once(cx: &mut TestAppContext)
     let single_rebuild = fs.read_dir_call_count() - before;
     assert!(single_rebuild > 0);
 
+    let path = Path::new("/extensions/index.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_str(&fs.load(path).await.expect("cached index")).expect("valid index");
+    legacy
+        .as_object_mut()
+        .expect("index object")
+        .remove("displaced");
+    fs.insert_file(path, legacy.to_string().into_bytes()).await;
+    let reads = fs.read_dir_call_count();
+    drop(start(cx));
+    assert_eq!(fs.read_dir_call_count(), reads);
     set_disabled("winner", true, cx);
+    let check_start = |expected_reads, cx: &mut TestAppContext| {
+        let before = fs.read_dir_call_count();
+        let store = start(cx);
+        cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
+        cx.run_until_parked();
+        assert_eq!(fs.read_dir_call_count() - before, expected_reads);
+        store.read_with(cx, |store, _| {
+            let language = store
+                .extension_index
+                .languages
+                .get(&LanguageName::new("Shared"));
+            assert_eq!(
+                language.map(|entry| entry.extension.as_ref()),
+                Some("first")
+            );
+        });
+    };
+    check_start(single_rebuild, cx);
+    check_start(0, cx);
     fs.touch_path("/extensions/installed").await;
-    let before = fs.read_dir_call_count();
-    let store = start(cx);
-    cx.executor().advance_clock(RELOAD_DEBOUNCE_DURATION * 2);
-    cx.run_until_parked();
-    assert_eq!(fs.read_dir_call_count() - before, single_rebuild);
-    store.read_with(cx, |store, _| {
-        let language = store
-            .extension_index
-            .languages
-            .get(&LanguageName::new("Shared"));
-        assert_eq!(
-            language.map(|entry| entry.extension.as_ref()),
-            Some("first")
-        );
-    });
+    check_start(single_rebuild, cx);
 }
 
 #[gpui::test]
-async fn cached_start_skips_rebuild_without_a_possible_fallback(cx: &mut TestAppContext) {
+async fn cached_start_rebuilds_once_per_changed_disabled_set(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     insert_language_extension(&fs, "first", "Shared", "one").await;
@@ -340,12 +506,17 @@ async fn cached_start_skips_rebuild_without_a_possible_fallback(cx: &mut TestApp
     let start = |cx: &mut TestAppContext| {
         create_extension_store_with(fs.clone(), Arc::new(ExtensionHostProxy::new()), cx)
     };
+    let before = fs.read_dir_call_count();
     drop(start(cx));
+    let single_rebuild = fs.read_dir_call_count() - before;
+    assert!(single_rebuild > 0);
     for id in ["first", "winner", "server"] {
         set_disabled(id, true, cx);
         let reads = fs.read_dir_call_count();
         drop(start(cx));
-        assert_eq!(fs.read_dir_call_count(), reads, "after disabling {id}");
+        assert_eq!(fs.read_dir_call_count() - reads, single_rebuild);
+        drop(start(cx));
+        assert_eq!(fs.read_dir_call_count() - reads, single_rebuild);
     }
 }
 

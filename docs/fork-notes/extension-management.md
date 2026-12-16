@@ -17,8 +17,6 @@ Upstream files to check during a sync:
 
 `extension_activation.rs` observes changes to the disabled map and uses the store's debounced reload. With an empty map, activation preparation returns in constant time. Otherwise it marks disabled extensions and removes their languages, themes and icon themes from the in-memory index so upstream lookups work unchanged. A rebuild restores any active fallback providers before removing those entries. Shared grammars only need a replacement path.
 
-`index.json` keeps upstream's format and records only the winning provider for each name. Before filtering the cache, the store requests a rebuild only if a disabled extension owns a language, theme or icon theme and an active extension provides the same category. If the cache is also stale, the reload loop combines both requests into one rebuild. Grammar names alone never trigger a rebuild.
-
 `extension_management.rs` builds the shared menu entries and writes preferences through the settings file queue. A development extension has only the local activation toggle. Its gallery counterpart has no management actions.
 
 ## EM2: Recommend extensions for trusted projects
@@ -69,3 +67,15 @@ Disabling an extension removes its language and global snippets. Re-enabling rea
 - `crates/extension_host/src/extension_host.rs` (+6/−0) collects paths from the old manifest and unregisters only those absent from the new list in the existing background task. It needs no access to the deleted files.
 
 The fork's `extension_activation.rs` (+13/−1) supplies the removal paths. `extension_store_test/activation.rs` (+77/−0) checks the order of three providers across upgrade, disable, re-enable and uninstall.
+
+## EM1: Avoid redundant index rebuilds {#em1-index-rebuilds}
+
+`index.json` keeps upstream's winners and adds an optional `displaced` field. It records earlier providers of the same language, theme or icon theme names and the IDs disabled at rebuild time. The fork omits the field when no names collide and nothing is disabled. Upstream ignores the extra field. The fork restores the last active provider from the cache without scanning extension directories.
+
+The watcher skips edits inside disabled extensions but still handles extension folders appearing or disappearing. Direct edits can leave installed metadata stale until re-enable or another rebuild. Zed's own upgrades explicitly request a reload, so their metadata stays current.
+
+If the disabled IDs changed while Zed was closed, the store rebuilds once before activating newly enabled extensions. This prevents stale names from loading after a skipped edit. A cache without `displaced` counts as having no disabled IDs, so upstream caches need no rebuild at default settings.
+
+- `crates/extension_host/src/extension_host.rs` (+12/−12) filters watcher events before enqueueing, captures settings before the background scan and saves `displaced`. Both callers pass only the index and context to `extensions_updated` again.
+- `crates/extension_host/src/extension_store_test.rs` (+5/−0) initializes the optional field in upstream fixtures.
+- The fork's `extension_activation.rs` (+67/−46) shares the disabled map with the watcher and consumes `displaced` during activation. `extension_store_test/activation.rs` (+197/−26) covers directory changes, skipped edits, offline re-enable, upgrades, cache migration and fallbacks.
