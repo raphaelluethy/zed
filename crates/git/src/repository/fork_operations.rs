@@ -104,6 +104,11 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    fn continue_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -152,6 +157,13 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.start_operation(GitOperation::Revert, commits, environment)
+    }
+
+    fn continue_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--continue", environment)
     }
 
     fn hard_reset(
@@ -209,6 +221,23 @@ impl ForkGitOperations for RealGitRepository {
 }
 
 impl RealGitRepository {
+    fn resume_operation(
+        &self,
+        flag: &'static str,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let operation = operation_in_progress(&git.git_directory)?
+                    .context("No Git operation in progress")?;
+                let command = git.build_command(&[operation.command(), flag]);
+                git.run_operation(command, &environment).await
+            })
+            .boxed()
+    }
+
     fn start_operation(
         &self,
         operation: GitOperation,

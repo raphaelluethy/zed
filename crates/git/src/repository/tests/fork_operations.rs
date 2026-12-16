@@ -203,6 +203,83 @@ async fn revert_reports_conflict_and_reverses_commits_in_order(cx: &mut TestAppC
     );
 }
 
+fn start_edit_rebase(path: &Path) {
+    for message in ["first", "second"] {
+        fs::write(path.join("tracked"), message).expect("write change");
+        git_command(path, ["commit", "-am", message]);
+    }
+    git_command(
+        path,
+        [
+            "-c",
+            "sequence.editor=sed -i.bak -e s/^pick/edit/",
+            "rebase",
+            "-i",
+            "HEAD~2",
+        ],
+    );
+}
+
+#[gpui::test]
+async fn continue_detects_successive_external_rebase_edits(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    start_edit_rebase(path);
+    for (message, outcome) in [
+        ("first", OperationOutcome::Stopped),
+        ("second", OperationOutcome::Completed),
+    ] {
+        assert_eq!(
+            git_command_output(path, ["log", "-1", "--format=%s"]),
+            message
+        );
+        assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+        assert_eq!(
+            repository.operation_in_progress().await.expect("rebase"),
+            Some(GitOperation::Rebase)
+        );
+        assert_eq!(
+            repository
+                .continue_operation(operation_environment())
+                .await
+                .expect("continue"),
+            outcome
+        );
+    }
+    assert_eq!(
+        repository.operation_in_progress().await.expect("complete"),
+        None
+    );
+    repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("nothing left to continue");
+}
+
+#[gpui::test]
+async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("start merge");
+    fs::write(path.join("tracked"), "resolved\n").expect("resolve");
+    git_command(path, ["add", "tracked"]);
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("finish merge"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["show", "HEAD:tracked"]),
+        "resolved"
+    );
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,

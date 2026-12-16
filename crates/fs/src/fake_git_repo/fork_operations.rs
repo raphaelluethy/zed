@@ -41,6 +41,23 @@ impl ForkGitOperations for FakeGitRepository {
         self.start_operation(GitOperation::Revert, commits)
     }
 
+    fn continue_operation(
+        &self,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, |state| {
+            state
+                .fork_operations
+                .operation_in_progress
+                .context("No Git operation in progress")?;
+            if !state.unmerged_paths.is_empty() {
+                return Ok(OperationOutcome::Stopped);
+            }
+            state.fork_operations.operation_in_progress = None;
+            Ok(OperationOutcome::Completed)
+        })
+    }
+
     fn hard_reset(
         &self,
         commit: String,

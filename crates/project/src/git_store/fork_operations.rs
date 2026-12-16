@@ -105,6 +105,18 @@ impl Repository {
         })
     }
 
+    pub fn continue_operation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "continue_operation",
+            "Continue Git operation".into(),
+            cx,
+            async move |local| local.backend.continue_operation(local.environment).await,
+        )
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,
