@@ -223,6 +223,9 @@ impl ActionLog {
         event: &BufferEvent,
         cx: &mut Context<Self>,
     ) {
+        if self.record_user_updates {
+            self.record_reload(&buffer, event, cx);
+        }
         match event {
             BufferEvent::Edited { .. } => {
                 let Some(tracked_buffer) = self.tracked_buffers.get_mut(&buffer) else {
@@ -237,7 +240,6 @@ impl ActionLog {
             BufferEvent::FileHandleChanged => {
                 self.handle_buffer_file_changed(buffer, cx);
             }
-            BufferEvent::Reloaded => self.record_reload(&buffer, cx),
             _ => {}
         };
     }
@@ -338,13 +340,16 @@ impl ActionLog {
         buffer_snapshot: text::BufferSnapshot,
         cx: &mut AsyncApp,
     ) -> Result<()> {
+        if let ChangeAuthor::AgentOnDisk = author {
+            return Self::apply_disk_write(this, buffer, buffer_snapshot, cx).await;
+        }
         let rebase = this.update(cx, |this, cx| {
             let tracked_buffer = this
                 .tracked_buffers
                 .get_mut(buffer)
                 .context("buffer not tracked")?;
 
-            let rebase = {
+            let rebase = cx.background_spawn({
                 let mut base_text = tracked_buffer.diff_base.clone();
                 let old_snapshot = tracked_buffer.snapshot.clone();
                 let new_snapshot = buffer_snapshot.clone();
@@ -362,15 +367,16 @@ impl ActionLog {
 
                     (Arc::from(base_text.to_string().as_str()), base_text)
                 }
-            };
+            });
 
-            anyhow::Ok(tracked_buffer.spawn_rebase(author, &buffer_snapshot, rebase, cx))
+            anyhow::Ok(rebase)
         })??;
         let (new_base_text, new_diff_base) = rebase.await;
 
         Self::update_diff(
             this,
             buffer,
+            author,
             buffer_snapshot,
             new_base_text,
             new_diff_base,
@@ -465,6 +471,7 @@ impl ActionLog {
         Self::update_diff(
             this,
             buffer,
+            ChangeAuthor::Agent,
             buffer_snapshot,
             new_base_text,
             new_diff_base,
@@ -476,6 +483,7 @@ impl ActionLog {
     async fn update_diff(
         this: &WeakEntity<ActionLog>,
         buffer: &Entity<Buffer>,
+        author: ChangeAuthor,
         buffer_snapshot: text::BufferSnapshot,
         new_base_text: Arc<str>,
         new_diff_base: Rope,
@@ -527,6 +535,9 @@ impl ActionLog {
                 .tracked_buffers
                 .get_mut(buffer)
                 .context("buffer not tracked")?;
+            if tracked_buffer.disk_writes.is_some() {
+                tracked_buffer.record_rebase(author, &buffer_snapshot, &new_diff_base);
+            }
             tracked_buffer.diff_base = new_diff_base;
             tracked_buffer.snapshot = buffer_snapshot;
             tracked_buffer.unreviewed_edits = unreviewed_edits;

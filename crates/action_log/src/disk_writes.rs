@@ -1,11 +1,10 @@
 use super::{ActionLog, ChangeAuthor, TrackedBuffer, TrackedBufferStatus};
 use collections::VecDeque;
 use futures::channel::oneshot;
-use gpui::{App, AppContext, Context, Entity, Task};
-use language::Buffer;
-use std::sync::{Arc, Mutex};
-use text::{BufferSnapshot, Rope};
-use util::ResultExt as _;
+use gpui::{App, AppContext, AsyncApp, Context, Entity, Task, WeakEntity};
+use language::{Buffer, BufferEvent};
+use std::sync::Arc;
+use text::{BufferSnapshot, Edit, LineEnding, Patch, Rope};
 
 const MAX_UPDATES: usize = 32;
 
@@ -18,25 +17,30 @@ fn push_recent<T>(queue: &mut VecDeque<T>, item: T) {
 
 #[derive(Default)]
 pub(super) struct DiskWrites {
+    clean_edit: Option<clock::Global>,
     reloads: VecDeque<clock::Global>,
-    pending: VecDeque<(clock::Global, Rope, oneshot::Sender<bool>)>,
-    // Only the serial background rebases access the queue. Disabling recording
-    // drops the handle without waiting for an in-flight rebase.
-    history: Arc<Mutex<VecDeque<UserUpdate>>>,
+    pending: VecDeque<PendingWrite>,
+    history: Arc<VecDeque<UserUpdate>>,
 }
 
+struct PendingWrite {
+    version: clock::Global,
+    before: Rope,
+    initial: bool,
+    sender: oneshot::Sender<bool>,
+}
+
+#[derive(Clone)]
 struct UserUpdate {
+    version_before: clock::Global,
     text_before: Rope,
     base_before: Rope,
     base_after: Rope,
 }
 
 impl ActionLog {
-    /// Enable this before a file can reload. Disabling it forgets previous reloads.
-    pub fn set_record_user_updates(&mut self, record: bool, cx: &mut Context<Self>) {
-        if let Some(linked) = &self.linked_action_log {
-            linked.update(cx, |log, cx| log.set_record_user_updates(record, cx));
-        }
+    /// Enable each log independently before a file can reload. Disabling it forgets previous reloads.
+    pub fn set_record_user_updates(&mut self, record: bool, _cx: &mut Context<Self>) {
         if self.record_user_updates && !record {
             for tracked in self.tracked_buffers.values_mut() {
                 tracked.disk_writes = None;
@@ -45,38 +49,74 @@ impl ActionLog {
         self.record_user_updates = record;
     }
 
-    pub(super) fn record_reload(&mut self, buffer: &Entity<Buffer>, cx: &App) {
-        if !self.record_user_updates {
+    pub(super) fn record_reload(&mut self, buffer: &Entity<Buffer>, event: &BufferEvent, cx: &App) {
+        let Some(tracked) = self.tracked_buffers.get_mut(buffer) else {
             return;
-        }
-        if let Some(tracked) = self.tracked_buffers.get_mut(buffer) {
-            // A save can make typing look clean by the time its rebase runs.
-            let writes = tracked.disk_writes.get_or_insert_default();
-            push_recent(&mut writes.reloads, buffer.read(cx).saved_version().clone());
+        };
+        let current = buffer.read(cx);
+        // Reloaded fires even for a touch. Only an actual reload pairs a clean
+        // Edited with Reloaded without a Saved event in between.
+        match event {
+            BufferEvent::Edited { .. }
+                if current.saved_version() == &current.version
+                    && !current.is_dirty()
+                    && current.version.changed_since(&tracked.version) =>
+            {
+                tracked.disk_writes.get_or_insert_default().clean_edit = Some(current.version());
+            }
+            BufferEvent::Edited { .. } | BufferEvent::Saved | BufferEvent::Reloaded => {
+                if let Some(writes) = &mut tracked.disk_writes {
+                    if let Some(version) = writes.clean_edit.take()
+                        && matches!(event, BufferEvent::Reloaded)
+                        && version == current.version
+                        && current.saved_version() == &version
+                        && !current.is_dirty()
+                    {
+                        push_recent(&mut writes.reloads, version);
+                    }
+                    tracked.prune_disk_writes();
+                }
+            }
+            _ => {}
         }
     }
 
     /// Attribute an agent's disk write after the buffer has reloaded it.
+    /// Capture `expected_version` from the snapshot used to reconstruct `before_text`.
+    /// The worker normalizes CRLF to LF to match the buffer's byte offsets.
     /// Pass `None` only when the agent proved it created the file: Reject can
     /// delete it. Pass `Some` even for an empty file or uncertain prior existence.
-    /// Returns whether this log accepted the attribution, not whether its diff
-    /// has finished updating. Dropping the task does not cancel the attribution.
+    /// The result covers this log alone. Linked logs validate independently.
+    /// Dropping the task does not cancel the attribution.
     pub fn agent_wrote_file(
         &mut self,
         buffer: Entity<Buffer>,
         before_text: Option<Rope>,
+        expected_version: clock::Global,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         if !self.record_user_updates {
             return Task::ready(false);
         }
         let current = buffer.read(cx);
-        if current.saved_version() != &current.version || current.is_dirty() {
+        if current.version != expected_version
+            || current.saved_version() != &expected_version
+            || current.is_dirty()
+        {
+            return Task::ready(false);
+        }
+        let initial = !self.tracked_buffers.contains_key(&buffer);
+        if !initial && before_text.is_none() {
             return Task::ready(false);
         }
         if let Some(linked) = &self.linked_action_log {
             linked.update(cx, |log, cx| {
-                drop(log.agent_wrote_file(buffer.clone(), before_text.clone(), cx));
+                drop(log.agent_wrote_file(
+                    buffer.clone(),
+                    before_text.clone(),
+                    expected_version.clone(),
+                    cx,
+                ));
             });
         }
 
@@ -88,115 +128,187 @@ impl ActionLog {
                 existing_file_content: None,
             };
             tracked.diff_base = Rope::default();
-            tracked.schedule_diff_update(ChangeAuthor::Agent, cx);
-            return Task::ready(true);
-        };
-        let Some(tracked) = self.tracked_buffers.get_mut(&buffer) else {
-            let tracked = self.track_buffer_internal(buffer, false, cx);
-            tracked.diff_base = before_text;
+            tracked.unreviewed_edits = Patch::new(vec![Edit {
+                old: 0..1,
+                new: 0..tracked.snapshot.max_point().row + 1,
+            }]);
             tracked.schedule_diff_update(ChangeAuthor::Agent, cx);
             return Task::ready(true);
         };
 
         // Re-registering would reset the version used to protect user edits
         // when rejecting a newly created file.
-        let Some(writes) = &mut tracked.disk_writes else {
-            return Task::ready(false);
+        let tracked = match self.tracked_buffers.get_mut(&buffer) {
+            Some(tracked) => tracked,
+            None => self.track_buffer_internal(buffer, false, cx),
         };
-        let version = buffer.read(cx).version();
-        if !writes.reloads.contains(&version) {
+        if !initial
+            && !tracked.disk_writes.as_ref().is_some_and(|writes| {
+                writes.reloads.contains(&expected_version) || !writes.history.is_empty()
+            })
+        {
+            return Task::ready(false);
+        }
+        let writes = tracked.disk_writes.get_or_insert_default();
+        if writes.pending.len() == MAX_UPDATES {
             return Task::ready(false);
         }
         let (sender, receiver) = oneshot::channel();
-        push_recent(&mut writes.pending, (version, before_text, sender));
+        writes.pending.push_back(PendingWrite {
+            version: expected_version,
+            before: before_text,
+            initial,
+            sender,
+        });
         tracked.schedule_diff_update(ChangeAuthor::AgentOnDisk, cx);
         cx.background_spawn(async move { receiver.await.unwrap_or(false) })
+    }
+
+    pub(super) async fn apply_disk_write(
+        this: &WeakEntity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        snapshot: BufferSnapshot,
+        cx: &mut AsyncApp,
+    ) -> anyhow::Result<()> {
+        let Some((mut before, initial, history, base)) = this.update(cx, |log, _| {
+            let tracked = log.tracked_buffers.get_mut(buffer)?;
+            let writes = tracked.disk_writes.as_mut()?;
+            let write = writes.pending.front()?;
+            if write.version != snapshot.version {
+                return None;
+            }
+            if tracked.snapshot.version != snapshot.version
+                || (!write.initial && writes.history.is_empty())
+            {
+                writes.pending.pop_front();
+                tracked.prune_disk_writes();
+                return None;
+            }
+            Some((
+                write.before.clone(),
+                write.initial,
+                writes.history.clone(),
+                tracked.diff_base.clone(),
+            ))
+        })?
+        else {
+            return Ok(());
+        };
+        let matched = cx
+            .background_spawn({
+                let history = history.clone();
+                async move {
+                    if before.chunks().any(|chunk| chunk.contains('\r')) {
+                        let mut text = before.to_string();
+                        LineEnding::normalize(&mut text);
+                        before = Rope::from(text);
+                    }
+                    let (index, original) = if initial {
+                        (0, before)
+                    } else {
+                        base_before_reload(&history, &before, &base)?
+                    };
+                    Some((index, Arc::from(original.to_string()), original))
+                }
+            })
+            .await;
+        let accepted = this.update(cx, |log, _| {
+            let tracked = log.tracked_buffers.get_mut(buffer)?;
+            let writes = tracked.disk_writes.as_mut()?;
+            // Disabling recording while the worker ran discarded its history.
+            if !Arc::ptr_eq(&history, &writes.history) {
+                return None;
+            }
+            let write = writes.pending.pop_front()?;
+            let (index, text, original) = matched?;
+            if let Some(update) = history.get(index)
+                && update.version_before == tracked.version
+            {
+                tracked.version = snapshot.version.clone();
+            }
+            drop(history);
+            Arc::make_mut(&mut writes.history).truncate(index);
+            tracked.prune_disk_writes();
+            Some((text, original, write.sender))
+        })?;
+        if let Some((text, original, sender)) = accepted {
+            Self::update_diff(
+                this,
+                buffer,
+                ChangeAuthor::AgentOnDisk,
+                snapshot,
+                text,
+                original,
+                cx,
+            )
+            .await?;
+            sender.send(true).ok();
+        }
+        Ok(())
     }
 }
 
 impl TrackedBuffer {
-    pub(super) fn spawn_rebase(
+    pub(super) fn record_rebase(
         &mut self,
         author: ChangeAuthor,
         snapshot: &BufferSnapshot,
-        rebase: impl Future<Output = (Arc<str>, Rope)> + Send + 'static,
-        cx: &App,
-    ) -> Task<(Arc<str>, Rope)> {
+        new_base: &Rope,
+    ) {
         let Some(writes) = &mut self.disk_writes else {
-            return cx.background_spawn(rebase);
+            return;
         };
-        match author {
-            ChangeAuthor::User
-                if self.snapshot.version != snapshot.version
-                    && writes.reloads.contains(&snapshot.version) =>
-            {
-                let history = writes.history.clone();
-                let text_before = self.snapshot.as_rope().clone();
-                let base_before = self.diff_base.clone();
-                cx.background_spawn(async move {
-                    let result = rebase.await;
-                    if let Some(mut history) = history.lock().log_err() {
-                        push_recent(
-                            &mut history,
-                            UserUpdate {
-                                text_before,
-                                base_before,
-                                base_after: result.1.clone(),
-                            },
-                        );
-                    }
-                    result
-                })
-            }
-            // Keep schedules a user rebase without changing the text version.
-            ChangeAuthor::Agent | ChangeAuthor::User => {
-                writes
-                    .reloads
-                    .retain(|version| version.changed_since(&snapshot.version));
-                if writes.reloads.is_empty() && writes.pending.is_empty() {
-                    self.disk_writes = None;
-                } else {
-                    writes.history = Arc::default();
-                }
-                cx.background_spawn(rebase)
-            }
-            ChangeAuthor::AgentOnDisk => {
-                let Some((_, before, sender)) = writes
-                    .pending
-                    .pop_front_if(|(version, ..)| *version == snapshot.version)
-                else {
-                    return cx.background_spawn(rebase);
-                };
-                if self.snapshot.version != snapshot.version {
-                    return cx.background_spawn(rebase);
-                }
-                let history = writes.history.clone();
-                let base = self.diff_base.clone();
-                cx.background_spawn(async move {
-                    if let Some(mut history) = history.lock().log_err()
-                        && let Some(original) = base_before_reload(&history, &before, &base)
-                    {
-                        history.clear();
-                        sender.send(true).ok();
-                        return (Arc::from(original.to_string()), original);
-                    }
-                    sender.send(false).ok();
-                    rebase.await
-                })
-            }
+        if matches!(author, ChangeAuthor::AgentOnDisk) {
+            return;
+        }
+        // Keep schedules a user rebase without changing the text version.
+        if matches!(author, ChangeAuthor::User)
+            && self.snapshot.version != snapshot.version
+            && writes.reloads.contains(&snapshot.version)
+        {
+            push_recent(
+                Arc::make_mut(&mut writes.history),
+                UserUpdate {
+                    version_before: self.snapshot.version.clone(),
+                    text_before: self.snapshot.as_rope().clone(),
+                    base_before: self.diff_base.clone(),
+                    base_after: new_base.clone(),
+                },
+            );
+        } else {
+            Arc::make_mut(&mut writes.history).clear();
+        }
+        writes
+            .reloads
+            .retain(|version| version.changed_since(&snapshot.version));
+        self.prune_disk_writes();
+    }
+
+    fn prune_disk_writes(&mut self) {
+        if let Some(writes) = &self.disk_writes
+            && writes.clean_edit.is_none()
+            && writes.reloads.is_empty()
+            && writes.pending.is_empty()
+            && writes.history.is_empty()
+        {
+            self.disk_writes = None;
         }
     }
 }
 
-fn base_before_reload(history: &VecDeque<UserUpdate>, before: &Rope, base: &Rope) -> Option<Rope> {
+fn base_before_reload(
+    history: &VecDeque<UserUpdate>,
+    before: &Rope,
+    base: &Rope,
+) -> Option<(usize, Rope)> {
     let mut expected = base;
-    for update in history.iter().rev() {
+    for (index, update) in history.iter().enumerate().rev() {
         // Keep and Git commits can advance the base without editing the buffer.
         if !same_text(expected, &update.base_after) {
             break;
         }
         if same_text(before, &update.text_before) {
-            return Some(update.base_before.clone());
+            return Some((index, update.base_before.clone()));
         }
         expected = &update.base_before;
     }
@@ -241,6 +353,18 @@ mod tests {
         (fs, buffer, log)
     }
 
+    async fn tracked_file(
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (Arc<FakeFs>, Entity<Buffer>, Entity<ActionLog>) {
+        let (fs, buffer, log) = setup(text, cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(true, cx);
+            log.buffer_read(buffer.clone(), cx);
+        });
+        (fs, buffer, log)
+    }
+
     async fn reload(fs: &FakeFs, text: &str, cx: &mut TestAppContext) {
         fs.insert_file(path!("/dir/file"), text.as_bytes().to_vec())
             .await;
@@ -255,7 +379,12 @@ mod tests {
     ) -> bool {
         let accepted = log
             .update(cx, |log, cx| {
-                log.agent_wrote_file(buffer.clone(), before.map(Rope::from), cx)
+                log.agent_wrote_file(
+                    buffer.clone(),
+                    before.map(Rope::from),
+                    buffer.read(cx).version(),
+                    cx,
+                )
             })
             .await;
         cx.run_until_parked();
@@ -284,7 +413,12 @@ mod tests {
         assert_eq!(edits.next(), Some(BufferEvent::Reloaded));
         assert_no_changes(&log, cx);
         drop(log.update(cx, |log, cx| {
-            log.agent_wrote_file(buffer.clone(), Some(original.into()), cx)
+            log.agent_wrote_file(
+                buffer.clone(),
+                Some(original.into()),
+                buffer.read(cx).version(),
+                cx,
+            )
         }));
         cx.run_until_parked();
         assert_eq!(
@@ -332,16 +466,30 @@ mod tests {
 
     #[gpui::test(iterations = 10)]
     async fn test_queued_reports_preserve_unreviewed_edits(cx: &mut TestAppContext) {
-        let (fs, buffer, parent) = setup("first\nmid\nend", cx).await;
+        let original = "start\ngap\nmid\ngap\nend";
+        let first_write = "first\ngap\nmid\ngap\nend";
+        let (fs, buffer, parent) = setup(first_write, cx).await;
         let project = parent.read_with(cx, |log, _| log.project().clone());
         let log = cx.new(|_| ActionLog::new(project).with_linked_action_log(parent.clone()));
+        parent.update(cx, |log, cx| log.set_record_user_updates(true, cx));
         log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
-        assert!(report(&log, &buffer, Some("start\nmid\nend"), cx).await);
-        reload(&fs, "first\nmid\nlast", cx).await;
+        assert!(report(&log, &buffer, Some(original), cx).await);
+        // A full-file write overlaps the first unreviewed hunk and changes two other lines.
+        reload(&fs, "revised\ngap\nmiddle\ngap\nlast", cx).await;
         let (unmatched, matched) = log.update(cx, |log, cx| {
             (
-                log.agent_wrote_file(buffer.clone(), Some("other".into()), cx),
-                log.agent_wrote_file(buffer.clone(), Some("first\nmid\nend".into()), cx),
+                log.agent_wrote_file(
+                    buffer.clone(),
+                    Some("other".into()),
+                    buffer.read(cx).version(),
+                    cx,
+                ),
+                log.agent_wrote_file(
+                    buffer.clone(),
+                    Some(first_write.into()),
+                    buffer.read(cx).version(),
+                    cx,
+                ),
             )
         });
         assert!(!unmatched.await);
@@ -351,18 +499,15 @@ mod tests {
             action_log.read_with(cx, |log, cx| {
                 let (buffer, diff) = log.changed_buffers(cx).next().expect("reviewable file");
                 let diff = diff.read(cx).snapshot(cx);
-                assert_eq!(diff.hunks(buffer.read(cx)).count(), 2);
-                assert_eq!(diff.base_text().text(), "start\nmid\nend");
+                assert_eq!(diff.hunks(buffer.read(cx)).count(), 3);
+                assert_eq!(diff.base_text().text(), original);
             });
         }
         parent
             .update(cx, |log, cx| log.reject_all_edits(None, cx))
             .await;
         cx.run_until_parked();
-        assert_eq!(
-            buffer.read_with(cx, |buffer, _| buffer.text()),
-            "start\nmid\nend"
-        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), original);
     }
 
     #[gpui::test]
@@ -374,6 +519,60 @@ mod tests {
             .await;
         cx.run_until_parked();
         assert!(!fs.is_file(path!("/dir/file").as_ref()).await);
+    }
+
+    #[gpui::test]
+    async fn test_reject_created_file_after_second_write(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("created\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, None, cx).await);
+        reload(&fs, "revised\n", cx).await;
+        assert!(report(&log, &buffer, Some("created\n"), cx).await);
+        assert!(log.read_with(cx, |log, cx| log.stale_buffers(cx).next().is_none()));
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(!fs.is_file(path!("/dir/file").as_ref()).await);
+    }
+
+    #[gpui::test]
+    async fn test_creation_report_cannot_replace_tracked_file(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("existing\n", cx).await;
+        reload(&fs, "written\n", cx).await;
+        assert!(report(&log, &buffer, Some("existing\n"), cx).await);
+        assert!(!report(&log, &buffer, None, cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("existing file"),
+            "existing\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_duplicate_creation_cannot_erase_saved_typing(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("created\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, None, cx).await);
+        buffer.update(cx, |buffer, cx| buffer.append("mine\n", cx));
+        let project = log.read_with(cx, |log, _| log.project().clone());
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .expect("save typing");
+        assert!(!report(&log, &buffer, None, cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("saved file"),
+            "created\nmine\n"
+        );
     }
 
     #[gpui::test]
@@ -389,14 +588,15 @@ mod tests {
             .expect("save typing");
         reload(&fs, "revised\nmine\n", cx).await;
         assert!(report(&log, &buffer, Some("created\nmine\n"), cx).await);
+        assert!(log.read_with(cx, |log, cx| log.stale_buffers(cx).next().is_some()));
         log.update(cx, |log, cx| log.reject_all_edits(None, cx))
             .await;
         cx.run_until_parked();
-        assert!(
+        assert_eq!(
             fs.load(path!("/dir/file").as_ref())
                 .await
-                .expect("preserved file")
-                .contains("mine\n")
+                .expect("preserved file"),
+            "revised\nmine\n"
         );
     }
 
@@ -417,12 +617,58 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_do_not_claim_unsaved_typing(cx: &mut TestAppContext) {
-        let (fs, buffer, log) = setup("before", cx).await;
-        log.update(cx, |log, cx| {
-            log.set_record_user_updates(true, cx);
-            log.buffer_read(buffer.clone(), cx);
+    async fn test_untracked_report_must_match_reconstruction_version(cx: &mut TestAppContext) {
+        let (_, buffer, log) = setup("after\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        let version = buffer.read_with(cx, |buffer, _| buffer.version());
+        buffer.update(cx, |buffer, cx| {
+            buffer.append("mine\n", cx);
+            buffer.did_save(buffer.version(), None, cx);
         });
+        let accepted = log
+            .update(cx, |log, cx| {
+                log.agent_wrote_file(buffer.clone(), Some("before\n".into()), version, cx)
+            })
+            .await;
+        assert!(!accepted);
+        cx.run_until_parked();
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_report_before_saved_edit_event_cannot_skip_the_user_rebase(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, buffer, log) = tracked_file("before\n", cx).await;
+        reload(&fs, "after\n", cx).await;
+        // Queue the report before GPUI delivers Edited to the log.
+        let accepted = cx.update(|cx| {
+            buffer.update(cx, |buffer, cx| {
+                buffer.append("mine\n", cx);
+                buffer.did_save(buffer.version(), None, cx);
+            });
+            log.update(cx, |log, cx| {
+                log.agent_wrote_file(
+                    buffer.clone(),
+                    Some("before\n".into()),
+                    buffer.read(cx).version(),
+                    cx,
+                )
+            })
+        });
+        assert!(!accepted.await);
+        cx.run_until_parked();
+        assert_no_changes(&log, cx);
+        assert!(!report(&log, &buffer, Some("before\n"), cx).await);
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "after\nmine\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_do_not_claim_unsaved_typing(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("before", cx).await;
         reload(&fs, "after", cx).await;
         buffer.update(cx, |buffer, cx| buffer.append("mine", cx));
         assert!(!report(&log, &buffer, Some("before"), cx).await);
@@ -431,11 +677,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_late_report_cannot_claim_saved_typing(cx: &mut TestAppContext) {
-        let (fs, buffer, log) = setup("before\n", cx).await;
-        log.update(cx, |log, cx| {
-            log.set_record_user_updates(true, cx);
-            log.buffer_read(buffer.clone(), cx);
-        });
+        let (fs, buffer, log) = tracked_file("before\n", cx).await;
         let project = log.read_with(cx, |log, _| log.project().clone());
         buffer.update(cx, |buffer, cx| buffer.append("mine\n", cx));
         project
@@ -456,20 +698,159 @@ mod tests {
 
     #[gpui::test]
     async fn test_coalesced_save_and_reload(cx: &mut TestAppContext) {
-        let (_, buffer, log) = setup("before\n", cx).await;
-        log.update(cx, |log, cx| {
-            log.set_record_user_updates(true, cx);
-            log.buffer_read(buffer.clone(), cx);
-        });
-        // Both Edited events see the final version when GPUI flushes this update.
+        let (_, buffer, log) = tracked_file("before\n", cx).await;
         buffer.update(cx, |buffer, cx| {
             buffer.append("mine\n", cx);
             buffer.did_save(buffer.version(), None, cx);
-            buffer.edit([(0..6, "after")], None, cx);
             buffer.did_reload(buffer.version(), buffer.line_ending(), None, cx);
         });
         assert!(!report(&log, &buffer, Some("before\n"), cx).await);
         assert_no_changes(&log, cx);
+
+        // Both Edited events see the final version when GPUI flushes this update.
+        buffer.update(cx, |buffer, cx| {
+            buffer.append("more\n", cx);
+            buffer.did_save(buffer.version(), None, cx);
+            buffer.edit([(0..6, "after")], None, cx);
+            buffer.did_reload(buffer.version(), buffer.line_ending(), None, cx);
+        });
+        assert!(!report(&log, &buffer, Some("before\nmine\n"), cx).await);
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_crlf_reload(cx: &mut TestAppContext) {
+        let original = "first\r\nsecond\r\nlast\r\n";
+        let (fs, buffer, log) = tracked_file(original, cx).await;
+        reload(&fs, "first\r\nchanged\r\nlast\r\n", cx).await;
+        assert!(report(&log, &buffer, Some(original), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("CRLF file"),
+            original
+        );
+    }
+
+    #[gpui::test]
+    async fn test_untracked_crlf_partial_keep(cx: &mut TestAppContext) {
+        let (_, buffer, log) = setup("one\r\nmiddle\r\nthree\r\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, Some("1\r\nmiddle\r\n3\r\n"), cx).await);
+        log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), 0..1, None, cx)
+        });
+        cx.run_until_parked();
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "one\nmiddle\n3\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reverse_order_reports(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("initial", cx).await;
+        reload(&fs, "first", cx).await;
+        reload(&fs, "second", cx).await;
+        assert!(report(&log, &buffer, Some("first"), cx).await);
+        assert!(!report(&log, &buffer, Some("first"), cx).await);
+        assert!(report(&log, &buffer, Some("initial"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "initial");
+    }
+
+    #[gpui::test]
+    async fn test_keep_prevents_late_attribution(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("initial", cx).await;
+        reload(&fs, "first", cx).await;
+        reload(&fs, "second", cx).await;
+        assert!(report(&log, &buffer, Some("first"), cx).await);
+        log.update(cx, |log, cx| log.keep_all_edits(None, cx));
+        assert!(!report(&log, &buffer, Some("initial"), cx).await);
+        assert_no_changes(&log, cx);
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "second");
+    }
+
+    #[gpui::test]
+    async fn test_partial_keep_prevents_late_attribution(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("initial", cx).await;
+        reload(&fs, "1\nmiddle\n3", cx).await;
+        reload(&fs, "one\nmiddle\nthree", cx).await;
+        assert!(report(&log, &buffer, Some("1\nmiddle\n3"), cx).await);
+        log.update(cx, |log, cx| {
+            log.keep_edits_in_range(buffer.clone(), 0..1, None, cx)
+        });
+        assert!(!report(&log, &buffer, Some("initial"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "one\nmiddle\n3"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_undo_reject_prevents_late_attribution(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = tracked_file("initial", cx).await;
+        reload(&fs, "first", cx).await;
+        reload(&fs, "second", cx).await;
+        assert!(report(&log, &buffer, Some("first"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "first");
+        log.update(cx, |log, cx| log.undo_last_reject(cx)).await;
+        cx.run_until_parked();
+        let after_undo = log.read_with(cx, |log, cx| log.changed_buffers(cx).count());
+        assert!(!report(&log, &buffer, Some("initial"), cx).await);
+        assert_eq!(
+            log.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            after_undo
+        );
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "second");
+    }
+
+    #[gpui::test]
+    async fn test_linked_logs_record_independently(cx: &mut TestAppContext) {
+        let (fs, buffer, parent) = tracked_file("before", cx).await;
+        let project = parent.read_with(cx, |log, _| log.project().clone());
+        let child =
+            cx.new(|_| ActionLog::new(project.clone()).with_linked_action_log(parent.clone()));
+        let sibling = cx.new(|_| ActionLog::new(project).with_linked_action_log(parent.clone()));
+        child.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        sibling.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        reload(&fs, "after", cx).await;
+        child.update(cx, |log, cx| log.set_record_user_updates(false, cx));
+        assert!(report(&sibling, &buffer, Some("before"), cx).await);
+        assert_no_changes(&child, cx);
+        parent
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "before");
+    }
+
+    #[gpui::test]
+    async fn test_child_cannot_enable_parent_recording(cx: &mut TestAppContext) {
+        let (_, buffer, parent) = setup("after", cx).await;
+        let project = parent.read_with(cx, |log, _| log.project().clone());
+        let child = cx.new(|_| ActionLog::new(project).with_linked_action_log(parent.clone()));
+        child.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&child, &buffer, Some("before"), cx).await);
+        assert_no_changes(&parent, cx);
+        assert_eq!(
+            child.read_with(cx, |log, cx| log.changed_buffers(cx).count()),
+            1
+        );
     }
 
     #[gpui::test]
@@ -493,11 +874,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_only_last_32_updates_can_be_claimed(cx: &mut TestAppContext) {
-        let (fs, buffer, log) = setup("0", cx).await;
-        log.update(cx, |log, cx| {
-            log.set_record_user_updates(true, cx);
-            log.buffer_read(buffer.clone(), cx);
-        });
+        let (fs, buffer, log) = tracked_file("0", cx).await;
         for number in 1..=33 {
             reload(&fs, &number.to_string(), cx).await;
         }
