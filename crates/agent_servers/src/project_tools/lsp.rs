@@ -238,7 +238,15 @@ impl LspQuery {
                         }
                     }
                 });
-                if !refreshed {
+                if output.text.is_empty() {
+                    output.text = if refreshed {
+                        format!("No diagnostics in {path}")
+                    } else {
+                        format!(
+                            "No diagnostics reported for {path} yet. Its language server may still be analyzing it."
+                        )
+                    };
+                } else if !refreshed {
                     output.text.insert_str(0, "Cached file diagnostics\n");
                 }
             }
@@ -692,12 +700,22 @@ mod tests {
         input.column = None;
         input.symbol = Some("example".to_string());
         let result = cx
-            .update(|cx| input.run(project, cx))
+            .update(|cx| input.run(project.clone(), cx))
             .await
             .expect("definition");
         assert!(
             result.contains("root/main.rs:1  fn example() {}"),
             "{result}"
         );
+
+        let diagnostics: LspQuery = serde_json::from_value(json!({
+            "operation":"diagnostics","path":"root/main.rs"
+        }))
+        .expect("diagnostics input");
+        let result = cx
+            .update(|cx| diagnostics.run(project, cx))
+            .await
+            .expect("diagnostics");
+        assert_eq!(result, "No diagnostics in root/main.rs");
     }
 }
