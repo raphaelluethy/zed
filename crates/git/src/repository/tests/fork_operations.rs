@@ -408,12 +408,31 @@ async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestA
         .merge("topic".into(), operation_environment())
         .await
         .expect("conflict");
-    fs::write(path.join(".gitattributes"), "tracked text eol=crlf\n").expect("set filter");
+    fs::write(
+        path.join(".gitattributes"),
+        "tracked text eol=crlf filter=marker\n",
+    )
+    .expect("set filter");
+    git_command(
+        path,
+        ["config", "filter.marker.smudge", "echo ran > marker; cat"],
+    );
     let tracked = repo_path("tracked");
+    repository.set_trusted(false);
+    let raw = repository
+        .load_conflict_stages(tracked.clone())
+        .await
+        .expect("raw stages");
+    assert!(!path.join("marker").exists());
+    assert_eq!(raw.base.as_deref(), Some(b"initial\n".as_slice()));
+    assert_eq!(raw.ours.as_deref(), Some(b"main\n".as_slice()));
+    assert_eq!(raw.theirs.as_deref(), Some(b"topic\n".as_slice()));
+    repository.set_trusted(true);
     let stages = repository
         .load_conflict_stages_with_limit(tracked.clone(), 22)
         .await
         .expect("exact budget");
+    assert!(path.join("marker").is_file());
     assert_eq!(stages.base.as_deref(), Some(b"initial\r\n".as_slice()));
     assert_eq!(stages.ours.as_deref(), Some(b"main\r\n".as_slice()));
     assert_eq!(stages.theirs.as_deref(), Some(b"topic\r\n".as_slice()));
@@ -429,6 +448,20 @@ async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestA
         assert_eq!(error.path, tracked);
         assert_eq!(error.limit_bytes, limit_bytes);
     }
+    git_command(path, ["config", "filter.marker.required", "true"]);
+    git_command(
+        path,
+        [
+            "config",
+            "filter.marker.smudge",
+            "echo filter-rejected >&2; exit 1",
+        ],
+    );
+    let error = repository
+        .load_conflict_stages(tracked)
+        .await
+        .expect_err("filter failed");
+    assert!(error.to_string().contains("filter-rejected"), "{error}");
 }
 
 #[gpui::test]
@@ -440,12 +473,14 @@ async fn conflict_stages_flag_binary_files_and_skip_gitlinks(cx: &mut TestAppCon
     git_command(path, ["checkout", "-b", "topic"]);
     set_gitlink(path, "2222222222222222222222222222222222222222");
     fs::write(path.join("tracked"), b"\0\0binary\xff").expect("binary change");
-    git_command(path, ["add", "tracked"]);
+    fs::write(path.join("utf16"), b"\xff\xfea\0").expect("UTF-16 LE");
+    git_command(path, ["add", "tracked", "utf16"]);
     git_command(path, ["commit", "-m", "topic change"]);
     git_command(path, ["checkout", "main"]);
     set_gitlink(path, "3333333333333333333333333333333333333333");
     fs::write(path.join("tracked"), b"text\n").expect("text change");
-    git_command(path, ["add", "tracked"]);
+    fs::write(path.join("utf16"), b"\xfe\xff\0b").expect("UTF-16 BE");
+    git_command(path, ["add", "tracked", "utf16"]);
     git_command(path, ["commit", "-m", "main change"]);
     git_command(path, ["read-tree", "-m", "HEAD^", "HEAD", "topic"]);
     assert_eq!(
@@ -459,6 +494,21 @@ async fn conflict_stages_flag_binary_files_and_skip_gitlinks(cx: &mut TestAppCon
         .await
         .expect("skip gitlinks");
     assert_eq!(link, ConflictStages::default());
+    repository
+        .resolve_conflict(
+            repo_path("modules/example"),
+            ConflictResolution::Theirs,
+            operation_environment(),
+        )
+        .await
+        .expect_err("cannot resolve a gitlink as a file");
+    let text = repository
+        .load_conflict_stages(repo_path("utf16"))
+        .await
+        .expect("load UTF-16");
+    assert_eq!(text.theirs.as_deref(), Some(b"\xff\xfea\0".as_slice()));
+    assert_eq!(text.ours.as_deref(), Some(b"\xfe\xff\0b".as_slice()));
+    assert!(!text.is_binary);
     let stages = repository
         .load_conflict_stages(repo_path("tracked"))
         .await
@@ -505,6 +555,13 @@ async fn whole_file_resolution_stages_only_the_literal_path(cx: &mut TestAppCont
     resolve("-delete", ConflictResolution::Delete)
         .await
         .expect("delete");
+    let stages = repository
+        .load_conflict_stages(repo_path("tracked"))
+        .await
+        .expect("delete/modify");
+    assert_eq!(stages.base.as_deref(), Some(b"initial\n".as_slice()));
+    assert_eq!(stages.ours, None);
+    assert_eq!(stages.theirs.as_deref(), Some(b"topic\n".as_slice()));
     resolve("tracked", ConflictResolution::Ours)
         .await
         .expect("ours was deleted");

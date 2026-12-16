@@ -137,6 +137,8 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    /// Returns checkout-filtered stages in trusted repositories. Untrusted repositories
+    /// return raw blobs without line ending conversion, encoding conversion or LFS smudging.
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>>;
 
     /// Stages a whole-file resolution. Taking a missing side stages a deletion.
@@ -404,22 +406,38 @@ impl RealGitRepository {
                     size <= remaining,
                     ConflictStagesTooLarge { path, limit_bytes }
                 );
-                let mut child = git
-                    .build_command(&["cat-file", "--filters", &path_argument, &oid])
+                let mut command = if git.is_trusted {
+                    git.build_command(&["cat-file", "--filters", &path_argument, &oid])
+                } else {
+                    git.build_command(&["cat-file", "blob", &oid])
+                };
+                let mut child = command
+                    .stdin(Stdio::null())
                     .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()?;
                 let stdout = child.stdout.take().context("git cat-file has no stdout")?;
                 let mut bytes = Vec::new();
-                stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
+                let read_stage = async {
+                    stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
+                    anyhow::ensure!(
+                        budget.charge(bytes.len()),
+                        ConflictStagesTooLarge {
+                            path: path.clone(),
+                            limit_bytes
+                        }
+                    );
+                    anyhow::Ok(())
+                };
+                let (_, output) = futures::try_join!(read_stage, async {
+                    child.output().await.context("waiting for git cat-file")
+                })?;
                 anyhow::ensure!(
-                    budget.charge(bytes.len()),
-                    ConflictStagesTooLarge { path, limit_bytes }
-                );
-                let status = child.status().await?;
-                anyhow::ensure!(
-                    status.success(),
-                    "git cat-file --filters failed for {path:?}: {status}"
+                    output.status.success(),
+                    "git cat-file failed for {path:?} ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
                 );
                 let (bom, content) = decode_byte_header(&bytes);
                 stages.is_binary |= content == ByteContent::Binary
