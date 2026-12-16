@@ -737,7 +737,10 @@ impl PickerDelegate for CommandPaletteDelegate {
             return;
         }
 
-        if !self.latest_query.is_empty() && self.command_palette.upgrade().is_some() {
+        if self.command_palette.upgrade().is_none() {
+            self.latest_query.clear();
+        }
+        if !self.latest_query.is_empty() {
             self.query_history.add(self.latest_query.clone(), cx);
             self.query_history.reset_cursor();
         }

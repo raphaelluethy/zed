@@ -470,6 +470,40 @@ async fn confirm_original_editor_action_while_symbols_are_pending(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn actions_count_toward_palette_usage_but_not_query_history(cx: &mut TestAppContext) {
+    let (workspace, _server, cx) = setup(cx).await;
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        workspace.active_item_as::<Editor>(cx).expect("editor")
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_keystrokes("shift-tab");
+    cx.simulate_input("editor: delete");
+    cx.simulate_keystrokes("enter");
+    assert!(editor.read_with(cx, |editor, cx| editor.text(cx).starts_with("n main")));
+
+    let (sender, mut palettes) = mpsc::unbounded();
+    let _subscription = cx.update(|_, cx| {
+        cx.observe_new(move |_: &mut Picker<CommandPaletteDelegate>, _, cx| {
+            sender.unbounded_send(cx.entity()).expect("record palette");
+        })
+    });
+    workspace.update_in(cx, |workspace, window, cx| {
+        command_palette::CommandPalette::toggle(workspace, "", window, cx)
+    });
+    cx.simulate_keystrokes("up");
+    let palette = palettes.try_recv().expect("standalone palette");
+    assert_eq!(palette.read_with(cx, |picker, cx| picker.query(cx)), "");
+
+    // The invocation still ranks Delete first in a fresh palette.
+    cx.simulate_keystrokes("escape");
+    workspace.update_in(cx, |workspace, window, cx| {
+        command_palette::CommandPalette::toggle(workspace, "", window, cx)
+    });
+    cx.simulate_keystrokes("enter");
+    assert!(editor.read_with(cx, |editor, cx| editor.text(cx).starts_with(" main")));
+}
+
+#[gpui::test]
 async fn unmatched_query_never_creates_a_file(cx: &mut TestAppContext) {
     let (workspace, server, cx) = setup(cx).await;
     server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async { Ok(None) });
