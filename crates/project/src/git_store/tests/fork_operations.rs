@@ -45,6 +45,44 @@ async fn hard_reset_restores_tracked_files_and_preserves_untracked_files(cx: &mu
 }
 
 #[gpui::test]
+async fn range_diff_reads_both_versions_while_a_job_is_blocked(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    let dot_git = Path::new(util::path!("/project/.git"));
+    fs.set_head_for_repo(dot_git, &[("tracked", "old".into())], "base");
+    fs.set_index_for_repo(dot_git, &[("tracked", "new".into())]);
+    let delegate = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+    repository
+        .update(cx, |repository, cx| {
+            repository.commit("new".into(), None, CommitOptions::default(), delegate, cx)
+        })
+        .await
+        .expect("commit job")
+        .expect("commit staged changes");
+
+    let (release, held) = oneshot::channel::<()>();
+    let job = repository.update(cx, |repository, _| {
+        repository.send_job("hold", None, move |_, _| held)
+    });
+    let diff = repository.read_with(cx, |repository, cx| {
+        repository.load_range_diff("base".into(), "HEAD".into(), cx)
+    });
+    cx.run_until_parked();
+    let diff = diff
+        .now_or_never()
+        .expect("range read waited on job queue")
+        .expect("read range");
+    let [file] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(file.path, repo_path("tracked"));
+    assert_eq!(file.old_text.as_deref(), Some("old"));
+    assert_eq!(file.new_text.as_deref(), Some("new"));
+    release.send(()).expect("release job");
+    job.await.expect("queued job").expect("job completed");
+}
+
+#[gpui::test]
 async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
     init_test(cx);
     let repository = cx.new(|cx| {
@@ -77,5 +115,12 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         .await
         .expect("checkout job")
         .expect_err("remote detached checkout");
+    assert_eq!(error.to_string(), "Not supported in remote projects");
+    let error = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_range_diff("base".into(), "head".into(), cx)
+        })
+        .await
+        .expect_err("remote range diff");
     assert_eq!(error.to_string(), "Not supported in remote projects");
 }

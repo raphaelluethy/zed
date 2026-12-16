@@ -69,6 +69,106 @@ async fn checkout_detached_leaves_both_branches_in_place(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn range_diff_compares_branch_tips_instead_of_the_merge_base(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["branch", "feature"]);
+    fs::write(path.join("deleted"), "only on main\n").expect("write deleted file");
+    fs::write(path.join("tracked"), "main\n").expect("write base version");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "main tip"]);
+    let base = git_command_output(path, ["rev-parse", "HEAD"]);
+
+    git_command(path, ["checkout", "feature"]);
+    fs::create_dir(path.join("nested")).expect("create subdirectory");
+    fs::write(path.join("nested/added"), b"binary\0bytes").expect("write binary file");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "add file"]);
+    fs::write(path.join("tracked"), "feature\n").expect("write head version");
+    git_command(path, ["commit", "-am", "feature tip"]);
+    let head = git_command_output(path, ["rev-parse", "HEAD"]);
+    fs::write(path.join("tracked"), "uncommitted\n").expect("dirty worktree");
+
+    let expected = git_command_output(path, ["diff", "--name-status", &base, &head, "--"]);
+    let diff = repository
+        .load_range_diff(base, head)
+        .await
+        .expect("compare tips");
+    assert!(!diff.is_shallow_boundary);
+    let statuses = diff
+        .files
+        .iter()
+        .map(|file| {
+            let code = match file.status() {
+                CommitFileStatus::Added => 'A',
+                CommitFileStatus::Deleted => 'D',
+                CommitFileStatus::Modified => 'M',
+            };
+            format!("{code}\t{}", file.path.as_unix_str())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(statuses.join("\n"), expected);
+    let [deleted, added, modified] = diff.files.as_slice() else {
+        panic!("unexpected changes: {:?}", diff.files);
+    };
+    assert_eq!(
+        deleted.old_content.as_deref(),
+        Some(b"only on main\n".as_slice())
+    );
+    assert_eq!(deleted.new_content, None);
+    assert!(added.is_binary);
+    assert_eq!(added.old_content, None);
+    assert_eq!(
+        added.new_content.as_deref(),
+        Some(b"binary\0bytes".as_slice())
+    );
+    assert!(!modified.is_binary);
+    assert_eq!(modified.old_content.as_deref(), Some(b"main\n".as_slice()));
+    assert_eq!(
+        modified.new_content.as_deref(),
+        Some(b"feature\n".as_slice())
+    );
+}
+
+#[gpui::test]
+async fn range_budget_counts_both_sides_across_files(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(path.join("added"), b"a\0b").expect("add binary file");
+    fs::write(path.join("tracked"), "new\n").expect("change tracked file");
+    git_command(path, ["add", "."]);
+    git_command(path, ["commit", "-m", "second"]);
+
+    // 3 binary bytes, 4 new bytes and 8 old bytes ("initial\n").
+    let error = repository
+        .load_range_diff_with_limit("HEAD^".into(), "HEAD".into(), 14)
+        .await
+        .expect_err("one byte over budget");
+    let error = error
+        .downcast_ref::<RangeDiffTooLarge>()
+        .expect("typed size error");
+    assert_eq!(error.total_bytes, 15);
+    assert_eq!(error.limit_bytes, 14);
+
+    let range = repository
+        .load_range_diff_with_limit("HEAD^".into(), "HEAD".into(), 15)
+        .await
+        .expect("exactly at budget");
+    let commit = repository
+        .load_commit("HEAD".into(), false, cx.to_async())
+        .await
+        .expect("read single commit");
+    assert_eq!(range.files.len(), 2);
+    assert_eq!(commit.files.len(), 2);
+    for (actual, expected) in range.files.iter().zip(&commit.files) {
+        assert_eq!(actual.path, expected.path);
+        assert_eq!(actual.old_content, expected.old_content);
+        assert_eq!(actual.new_content, expected.new_content);
+        assert_eq!(actual.is_binary, expected.is_binary);
+    }
+}
+
+#[gpui::test]
 async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let option = "--output=x";
@@ -81,6 +181,14 @@ async fn rejects_option_like_revisions(cx: &mut TestAppContext) {
             .checkout_detached(option.into())
             .await
             .expect_err("checkout revision"),
+        repository
+            .load_range_diff(option.into(), "HEAD".into())
+            .await
+            .expect_err("base revision"),
+        repository
+            .load_range_diff("HEAD".into(), option.into())
+            .await
+            .expect_err("head revision"),
     ] {
         assert!(
             error

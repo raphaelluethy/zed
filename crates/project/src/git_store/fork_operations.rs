@@ -44,6 +44,27 @@ impl Repository {
         receiver
     }
 
+    pub fn load_range_diff(
+        &self,
+        base: String,
+        head: String,
+        cx: &App,
+    ) -> Task<Result<CommitDiff>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.spawn(async move |cx| {
+            let local = repository_state
+                .await
+                .map_err(|error| anyhow!(error))?
+                .into_local()?;
+            let _permit = object_read_limiter.acquire_arc().await;
+            let diff = local.backend.load_range_diff(base, head).await?;
+            Ok(cx
+                .background_spawn(async move { decode_commit_diff(diff) })
+                .await)
+        })
+    }
+
     fn schedule_local_scan(&mut self, cx: &mut Context<Self>) {
         if let Some(store) = self.git_store()
             && let GitStoreState::Local { downstream, .. } = &store.read(cx).state

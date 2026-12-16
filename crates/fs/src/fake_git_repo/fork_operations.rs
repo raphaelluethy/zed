@@ -1,5 +1,6 @@
 use super::*;
-use git::repository::ForkGitOperations;
+use git::repository::{CommitDiff, CommitFile, ForkGitOperations, is_binary_content};
+use std::collections::BTreeSet;
 
 impl ForkGitOperations for FakeGitRepository {
     fn hard_reset(
@@ -21,6 +22,50 @@ impl ForkGitOperations for FakeGitRepository {
         }
         .boxed()
     }
+
+    fn load_range_diff(&self, base: String, head: String) -> BoxFuture<'_, Result<CommitDiff>> {
+        self.executor
+            .spawn(self.with_state_async(false, move |state| {
+                let base = state.commit_contents(&base)?;
+                let head = state.commit_contents(&head)?;
+                let paths = base.keys().chain(head.keys()).collect::<BTreeSet<_>>();
+                let mut files = Vec::new();
+                for path in paths {
+                    let old = base.get(path);
+                    let new = head.get(path);
+                    if old != new {
+                        files.push(CommitFile {
+                            path: path.clone(),
+                            old_content: old.cloned(),
+                            new_content: new.cloned(),
+                            is_binary: old
+                                .into_iter()
+                                .chain(new)
+                                .any(|bytes| is_binary_content(bytes)),
+                        });
+                    }
+                }
+                Ok(CommitDiff {
+                    files,
+                    is_shallow_boundary: false,
+                })
+            }))
+            .boxed()
+    }
+}
+
+impl FakeGitRepositoryState {
+    fn commit_contents(&self, revision: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
+        let sha = self.refs.get(revision).map_or(revision, String::as_str);
+        if self.refs.get("HEAD").map(String::as_str) == Some(sha) {
+            return Ok(&self.head_contents);
+        }
+        self.commit_history
+            .iter()
+            .find(|entry| entry.sha == sha)
+            .map(|entry| &entry.head_contents)
+            .with_context(|| format!("Unknown commit: {revision}"))
+    }
 }
 
 impl FakeGitRepository {
@@ -29,12 +74,7 @@ impl FakeGitRepository {
         let reset = self.with_state_async(true, move |state| {
             let sha = state.refs.get(&commit).cloned().unwrap_or(commit);
             if state.refs.get("HEAD") != Some(&sha) {
-                let snapshot = state
-                    .commit_history
-                    .iter()
-                    .find(|entry| entry.sha == sha)
-                    .with_context(|| format!("Unknown commit: {sha}"))?;
-                state.head_contents = snapshot.head_contents.clone();
+                state.head_contents = state.commit_contents(&sha)?.clone();
             }
             if detach {
                 state.current_branch_name = None;
