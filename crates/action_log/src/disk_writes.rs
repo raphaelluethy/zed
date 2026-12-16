@@ -206,3 +206,307 @@ fn base_before_reload(history: &VecDeque<UserUpdate>, before: &Rope, base: &Rope
 fn same_text(left: &Rope, right: &Rope) -> bool {
     left.len() == right.len() && left.chars().eq(right.chars())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ActionLog, DiffStats};
+    use gpui::{AppContext, Entity, TestAppContext};
+    use language::{Buffer, BufferEvent};
+    use project::{FakeFs, Fs, Project};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use std::sync::Arc;
+    use text::Rope;
+    use util::path;
+
+    async fn setup(
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (Arc<FakeFs>, Entity<Buffer>, Entity<ActionLog>) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/dir"), json!({"file": text})).await;
+        let project = Project::test(fs.clone(), [path!("/dir").as_ref()], cx).await;
+        let path = project
+            .read_with(cx, |project, cx| project.find_project_path("dir/file", cx))
+            .expect("test file in project");
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(path, cx))
+            .await
+            .expect("open test file");
+        let log = cx.new(|_| ActionLog::new(project));
+        (fs, buffer, log)
+    }
+
+    async fn reload(fs: &FakeFs, text: &str, cx: &mut TestAppContext) {
+        fs.insert_file(path!("/dir/file"), text.as_bytes().to_vec())
+            .await;
+        cx.run_until_parked();
+    }
+
+    async fn report(
+        log: &Entity<ActionLog>,
+        buffer: &Entity<Buffer>,
+        before: Option<&str>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let accepted = log
+            .update(cx, |log, cx| {
+                log.agent_wrote_file(buffer.clone(), before.map(Rope::from), cx)
+            })
+            .await;
+        cx.run_until_parked();
+        accepted
+    }
+
+    fn assert_no_changes(log: &Entity<ActionLog>, cx: &TestAppContext) {
+        log.read_with(cx, |log, cx| {
+            assert!(log.changed_buffers(cx).next().is_none())
+        });
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_reattribute_reload(cx: &mut TestAppContext) {
+        let original = "old\nseparator\nlast\n";
+        let (fs, buffer, log) = setup(original, cx).await;
+        log.update(cx, |log, cx| {
+            log.buffer_read(buffer.clone(), cx);
+            log.set_record_user_updates(true, cx);
+        });
+        let mut events = cx.events(&buffer);
+        reload(&fs, "new\nseparator\nlast\n", cx).await;
+        let mut edits = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| matches!(event, BufferEvent::Edited { .. } | BufferEvent::Reloaded));
+        assert!(matches!(edits.next(), Some(BufferEvent::Edited { .. })));
+        assert_eq!(edits.next(), Some(BufferEvent::Reloaded));
+        assert_no_changes(&log, cx);
+        drop(log.update(cx, |log, cx| {
+            log.agent_wrote_file(buffer.clone(), Some(original.into()), cx)
+        }));
+        cx.run_until_parked();
+        assert_eq!(
+            log.read_with(cx, ActionLog::diff_stats),
+            DiffStats {
+                lines_added: 1,
+                lines_removed: 1
+            }
+        );
+
+        buffer.update(cx, |buffer, cx| buffer.append("mine\n", cx));
+        cx.run_until_parked();
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("saved file"),
+            "old\nseparator\nlast\nmine\n"
+        );
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_keep_then_reject_next_write(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("first\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, Some(""), cx).await);
+        assert_eq!(log.read_with(cx, ActionLog::diff_stats).lines_added, 1);
+        log.update(cx, |log, cx| log.keep_all_edits(None, cx));
+        cx.run_until_parked();
+        reload(&fs, "second\n", cx).await;
+        assert!(report(&log, &buffer, Some("first\n"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("kept file"),
+            "first\n"
+        );
+    }
+
+    #[gpui::test(iterations = 10)]
+    async fn test_queued_reports_preserve_unreviewed_edits(cx: &mut TestAppContext) {
+        let (fs, buffer, parent) = setup("first\nmid\nend", cx).await;
+        let project = parent.read_with(cx, |log, _| log.project().clone());
+        let log = cx.new(|_| ActionLog::new(project).with_linked_action_log(parent.clone()));
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, Some("start\nmid\nend"), cx).await);
+        reload(&fs, "first\nmid\nlast", cx).await;
+        let (unmatched, matched) = log.update(cx, |log, cx| {
+            (
+                log.agent_wrote_file(buffer.clone(), Some("other".into()), cx),
+                log.agent_wrote_file(buffer.clone(), Some("first\nmid\nend".into()), cx),
+            )
+        });
+        assert!(!unmatched.await);
+        assert!(matched.await);
+        cx.run_until_parked();
+        for action_log in [&log, &parent] {
+            action_log.read_with(cx, |log, cx| {
+                let (buffer, diff) = log.changed_buffers(cx).next().expect("reviewable file");
+                let diff = diff.read(cx).snapshot(cx);
+                assert_eq!(diff.hunks(buffer.read(cx)).count(), 2);
+                assert_eq!(diff.base_text().text(), "start\nmid\nend");
+            });
+        }
+        parent
+            .update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "start\nmid\nend"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reject_created_file(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("created\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, None, cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(!fs.is_file(path!("/dir/file").as_ref()).await);
+    }
+
+    #[gpui::test]
+    async fn test_new_file_with_saved_user_edits_is_not_deleted(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("created\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, None, cx).await);
+        buffer.update(cx, |buffer, cx| buffer.append("mine\n", cx));
+        let project = log.read_with(cx, |log, _| log.project().clone());
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .expect("save typing");
+        reload(&fs, "revised\nmine\n", cx).await;
+        assert!(report(&log, &buffer, Some("created\nmine\n"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("preserved file")
+                .contains("mine\n")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reject_keeps_existing_empty_file(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("written\n", cx).await;
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(report(&log, &buffer, Some(""), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            fs.load(path!("/dir/file").as_ref())
+                .await
+                .expect("existing file"),
+            ""
+        );
+    }
+
+    #[gpui::test]
+    async fn test_do_not_claim_unsaved_typing(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("before", cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(true, cx);
+            log.buffer_read(buffer.clone(), cx);
+        });
+        reload(&fs, "after", cx).await;
+        buffer.update(cx, |buffer, cx| buffer.append("mine", cx));
+        assert!(!report(&log, &buffer, Some("before"), cx).await);
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_late_report_cannot_claim_saved_typing(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("before\n", cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(true, cx);
+            log.buffer_read(buffer.clone(), cx);
+        });
+        let project = log.read_with(cx, |log, _| log.project().clone());
+        buffer.update(cx, |buffer, cx| buffer.append("mine\n", cx));
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .expect("save typing");
+        reload(&fs, "after\nmine\n", cx).await;
+        assert!(!report(&log, &buffer, Some("before\n"), cx).await);
+        assert!(report(&log, &buffer, Some("before\nmine\n"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            "before\nmine\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_coalesced_save_and_reload(cx: &mut TestAppContext) {
+        let (_, buffer, log) = setup("before\n", cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(true, cx);
+            log.buffer_read(buffer.clone(), cx);
+        });
+        // Both Edited events see the final version when GPUI flushes this update.
+        buffer.update(cx, |buffer, cx| {
+            buffer.append("mine\n", cx);
+            buffer.did_save(buffer.version(), None, cx);
+            buffer.edit([(0..6, "after")], None, cx);
+            buffer.did_reload(buffer.version(), buffer.line_ending(), None, cx);
+        });
+        assert!(!report(&log, &buffer, Some("before\n"), cx).await);
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_recording_is_opt_in(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("before", cx).await;
+        log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+        reload(&fs, "after", cx).await;
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "after");
+        assert_no_changes(&log, cx);
+        log.update(cx, |log, cx| log.set_record_user_updates(true, cx));
+        assert!(!report(&log, &buffer, Some("before"), cx).await);
+        assert_no_changes(&log, cx);
+        reload(&fs, "another", cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(false, cx);
+            log.set_record_user_updates(true, cx);
+        });
+        assert!(!report(&log, &buffer, Some("after"), cx).await);
+        assert_no_changes(&log, cx);
+    }
+
+    #[gpui::test]
+    async fn test_only_last_32_updates_can_be_claimed(cx: &mut TestAppContext) {
+        let (fs, buffer, log) = setup("0", cx).await;
+        log.update(cx, |log, cx| {
+            log.set_record_user_updates(true, cx);
+            log.buffer_read(buffer.clone(), cx);
+        });
+        for number in 1..=33 {
+            reload(&fs, &number.to_string(), cx).await;
+        }
+        assert!(!report(&log, &buffer, Some("0"), cx).await);
+        assert_no_changes(&log, cx);
+        assert!(report(&log, &buffer, Some("1"), cx).await);
+        log.update(cx, |log, cx| log.reject_all_edits(None, cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), "1");
+    }
+}
