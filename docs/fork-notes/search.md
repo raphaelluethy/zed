@@ -42,3 +42,36 @@ The fork's a792237caf1dde6b8af12f3ebe3a3ffd7cea7adb removed the last `util` use 
 `crates/picker_preview/Cargo.toml` so `cargo shear` stays clean. Upstream still
 uses `util::ResultExt` there. If an upstream sync brings that code back, re-add
 `util.workspace = true` to the crate's dependencies.
+
+## SE2: Search Everywhere {#se2}
+
+`crates/search_everywhere` owns the modal, tabs, grouping and tests. It captures
+commands before moving focus and subscribes to project events on the visible
+picker. Each hidden picker owns its search. Only All and Types need a row map.
+All shows five rows per source and links to each full list. Types filters the
+first 100 symbol matches, so a more specific query can reveal missing types.
+
+The host waits for the first file search before replaying Enter on the default
+selection. Editing the query, switching tabs, moving the selection or closing
+the modal cancels that intent. File Finder's create suggestion never counts as
+a search result. The helpers in `crates/file_finder/src/detached.rs` and
+`crates/command_palette/src/detached.rs` expose readiness without changing the
+standalone pickers.
+
+Check these upstream files when syncing:
+
+- `Cargo.toml` registers the member and workspace dependency (two lines).
+  `Cargo.lock` records its dependencies. `crates/zed/Cargo.toml` adds the
+  dependency and `crates/zed/src/main.rs` calls `init` (one line each).
+- `crates/project_symbols/src/project_symbols.rs` adds two opt-in hooks for
+  detached pickers. Skip the empty query that `Picker::uniform_list` sends on
+  construction and clear old results on cancellation (eight lines). Track the
+  latest request until its future drops, including on error (four lines).
+  `src/detached.rs` holds the implementation. Keep the standalone picker's
+  initial empty search. SE4 should revisit `filter`'s synchronous fuzzy match.
+- `assets/keymaps/default-linux.json` (eight lines),
+  `assets/keymaps/default-macos.json` and `assets/keymaps/default-windows.json`
+  (nine each) bind double `Shift` in Workspace and tab navigation inside
+  Search Everywhere. Preserve the JetBrains command palette override.
+- `docs/src/finding-navigating.md` describes the tabs, symbol limit and
+  JetBrains opt-in binding.

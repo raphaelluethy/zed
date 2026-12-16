@@ -13,6 +13,27 @@ The Command Palette ({#kb command_palette::Toggle}) is your gateway to almost ev
 
 [Learn more about the Command Palette →](./command-palette.md)
 
+## Search Everywhere {#search-everywhere}
+
+Press {#kb search_everywhere::Toggle} or run {#action search_everywhere::Toggle} from the command palette. Start typing to search files, project symbols and actions together. Before you type, you'll see recent files and actions available where you opened the picker.
+
+The **All** tab shows up to five matches per group. Choose **Show all** to open the full group, or use {#kb search_everywhere::NextTab} and {#kb search_everywhere::PreviousTab} to switch between **All**, **Types**, **Files**, **Symbols** and **Actions** without losing your query. Press `Enter` to open a file, jump to a symbol or run an action.
+
+Symbols require a language server that supports workspace symbol search. **Types** shows only classes, structs, interfaces and enums among the first 100 matches from **Symbols**. If a type is missing, try a more specific query.
+
+The JetBrains keymap keeps double `Shift` for the command palette. To use it for Search Everywhere instead, change the shortcut in the [Keymap Editor](./key-bindings.md#keymap-editor) or add this binding to `keymap.json`:
+
+```json [keymap]
+[
+  {
+    "context": "Workspace",
+    "bindings": {
+      "shift shift": "search_everywhere::Toggle"
+    }
+  }
+]
+```
+
 ## Project Panel
 
 The Project Panel ({#kb project_panel::ToggleFocus}) shows a tree view of your workspace's files and directories. Browse, create, rename, move, and delete files without leaving the editor. It also surfaces git status and diagnostics at a glance.
