@@ -42,10 +42,14 @@ async fn confirm_dispatches_to_original_editor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     picker.update_in(cx, |picker, window, cx| {
         assert!(picker.focus_handle(cx).is_focused(window));
+        assert!(!picker.delegate.is_updating_matches());
+        assert!(picker.delegate.match_count() > 0);
         assert!(!window.is_action_available(&RemoveSelected, cx));
         picker.set_query("command palette: remove selected", window, cx);
     });
+    assert!(picker.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     cx.run_until_parked();
+    assert!(!picker.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
     assert_eq!(invocations.get(), 1);

@@ -17,4 +17,8 @@ impl CommandPaletteDelegate {
             previous_focus_handle,
         )
     }
+
+    pub fn is_updating_matches(&self) -> bool {
+        self.updating_matches.is_some()
+    }
 }
