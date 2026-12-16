@@ -50,7 +50,7 @@ pub use fork_operations::{
     OperationOutcome, RangeDiffTooLarge,
 };
 pub use fork_rebase::{ForkRebase, RebaseAction, RebaseCommit, RebasePlan, RebasePlanTooLarge};
-pub use fork_undo::{ForkUndo, UndoHead};
+pub use fork_undo::{ForkUndo, RestoreMode, UndoHead};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 

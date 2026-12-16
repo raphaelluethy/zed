@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::{ForkUndo, UndoHead};
+use git::repository::{ForkGitOperations, ForkUndo, RestoreMode, UndoHead};
 
 impl ForkUndo for FakeGitRepository {
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>> {
@@ -41,5 +41,22 @@ impl ForkUndo for FakeGitRepository {
             }
             Ok(())
         })
+    }
+
+    fn sync_after_undo(
+        &self,
+        _after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        match mode {
+            RestoreMode::Soft => future::ready(Ok(())).boxed(),
+            RestoreMode::Mixed => self.with_state_async(true, |state| {
+                state.index_contents = state.head_contents.clone();
+                Ok(())
+            }),
+            RestoreMode::Hard => self.hard_reset(before.to_string(), environment),
+        }
     }
 }

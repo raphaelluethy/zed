@@ -7,6 +7,13 @@ pub struct UndoHead {
     pub oid: Oid,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+
 pub trait ForkUndo {
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>>;
 
@@ -15,6 +22,14 @@ pub trait ForkUndo {
         reference: &str,
         target: Oid,
         expected: Oid,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn sync_after_undo(
+        &self,
+        after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+        environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
 }
 
@@ -73,6 +88,35 @@ impl ForkUndo for RealGitRepository {
                 ])
                 .await
                 .with_context(|| format!("Cannot restore {reference}: expected {expected}"))?;
+                Ok(())
+            })
+            .boxed()
+    }
+
+    fn sync_after_undo(
+        &self,
+        after: Oid,
+        before: Oid,
+        mode: RestoreMode,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let flag = match mode {
+                    RestoreMode::Soft => return Ok(()),
+                    RestoreMode::Mixed => "-i",
+                    RestoreMode::Hard => "-u",
+                };
+                // A second `reset` would move the ref unconditionally and could
+                // overwrite edits made between the clean check and update-ref.
+                let after = after.to_string();
+                let before = before.to_string();
+                ensure_revision_is_not_an_option(&after)?;
+                ensure_revision_is_not_an_option(&before)?;
+                git?.envs(Arc::unwrap_or_clone(environment))
+                    .run(&["read-tree", "-m", flag, &after, &before])
+                    .await?;
                 Ok(())
             })
             .boxed()
