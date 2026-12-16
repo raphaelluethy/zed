@@ -39,6 +39,23 @@ Language server extensions can use the same LSP features as built-in servers. In
 - Open read-only library sources such as `jar:` and `jrt:` documents, resolve workspace symbols on demand, and undo edits made by completion commands.
 - Use local servers for notebook synchronization, debugger inline values and inline completions. To enable inline completions, set `"edit_predictions": { "provider": "lsp" }`.
 
+Go to Supertype, Go to Subtype and Copy Symbol ID have no default key binding. To try them, add this to your `keymap.json` (on Linux and Windows, use `ctrl-k` instead of `cmd-k`). Expand and shrink selection use the server’s selection ranges when it provides them, and the syntax tree otherwise, so their default bindings already use them.
+
+```json
+[
+  {
+    "context": "Editor",
+    "bindings": {
+      "cmd-k [": "editor::GoToSupertype",
+      "cmd-k ]": "editor::GoToSubtype",
+      "cmd-k y": "editor::CopySymbolId",
+      "cmd-k =": "editor::SelectLargerSyntaxNode",
+      "cmd-k -": "editor::SelectSmallerSyntaxNode"
+    }
+  }
+]
+```
+
 Support depends on the server’s capabilities. The [LSP coverage notes](./crates/lsp/README.md) describe registration, save and file operations, partial results and remaining limits.
 
 ### Editor and installation
