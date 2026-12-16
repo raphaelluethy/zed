@@ -1,7 +1,7 @@
 use super::*;
 use git::repository::{
-    CommitDiff, CommitFile, ConflictStages, ForkGitOperations, GitOperation, OperationOutcome,
-    is_binary_content,
+    CommitDiff, CommitFile, ConflictResolution, ConflictStages, ForkGitOperations, GitOperation,
+    OperationOutcome, is_binary_content,
 };
 use std::collections::BTreeSet;
 
@@ -71,6 +71,7 @@ impl ForkGitOperations for FakeGitRepository {
                 .context("No Git operation in progress")?;
             anyhow::ensure!(operation != GitOperation::Merge, "Cannot skip a merge");
             state.fork_operations.operation_in_progress = None;
+            state.fork_operations.conflict_stages.clear();
             state.unmerged_paths.clear();
             Ok(OperationOutcome::Completed)
         })
@@ -86,6 +87,7 @@ impl ForkGitOperations for FakeGitRepository {
                 .operation_in_progress
                 .take()
                 .context("No Git operation in progress")?;
+            state.fork_operations.conflict_stages.clear();
             state.unmerged_paths.clear();
             Ok(OperationOutcome::Completed)
         })
@@ -100,6 +102,59 @@ impl ForkGitOperations for FakeGitRepository {
                 .cloned()
                 .unwrap_or_default())
         })
+    }
+
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        async move {
+            let absolute = self
+                .dot_git_path
+                .parent()
+                .context("missing worktree")?
+                .join(path.as_std_path());
+            let content = self
+                .with_state_async(false, {
+                    let path = path.clone();
+                    move |state| {
+                        let stages = state
+                            .fork_operations
+                            .conflict_stages
+                            .get(&path)
+                            .context("No unresolved conflict")?;
+                        Ok(match resolution {
+                            ConflictResolution::Ours => stages.ours.clone(),
+                            ConflictResolution::Theirs => stages.theirs.clone(),
+                            ConflictResolution::Delete => None,
+                        })
+                    }
+                })
+                .await?;
+            if let Some(content) = content {
+                self.fs.write_file_internal(absolute, content, false)?;
+            } else {
+                self.fs
+                    .remove_file(
+                        &absolute,
+                        RemoveOptions {
+                            ignore_if_not_exists: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+            }
+            self.stage_paths(vec![path.clone()], environment).await?;
+            self.with_state_async(true, move |state| {
+                state.unmerged_paths.remove(&path);
+                state.fork_operations.conflict_stages.remove(&path);
+                Ok(())
+            })
+            .await
+        }
+        .boxed()
     }
 
     fn hard_reset(
@@ -227,6 +282,8 @@ impl FakeGitRepository {
                     .insert(format!("refs/heads/{branch}"), sha.clone());
             }
             state.refs.insert("HEAD".into(), sha);
+            state.fork_operations.operation_in_progress = None;
+            state.fork_operations.conflict_stages.clear();
             state.unmerged_paths.clear();
             let removed = state
                 .index_contents

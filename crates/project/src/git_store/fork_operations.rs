@@ -1,5 +1,5 @@
 use super::*;
-use git::repository::{ConflictStages, GitOperation, OperationOutcome};
+use git::repository::{ConflictResolution, ConflictStages, GitOperation, OperationOutcome};
 
 const REMOTE_UNSUPPORTED: &str = "Not supported in remote projects";
 
@@ -138,6 +138,25 @@ impl Repository {
             "Abort Git operation".into(),
             cx,
             async move |local| local.backend.abort_operation(local.environment).await,
+        )
+    }
+
+    pub fn resolve_conflict(
+        &mut self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        self.local_mutation(
+            "resolve_conflict",
+            "Resolve Git conflict".into(),
+            cx,
+            async move |local| {
+                local
+                    .backend
+                    .resolve_conflict(path, resolution, local.environment)
+                    .await
+            },
         )
     }
 

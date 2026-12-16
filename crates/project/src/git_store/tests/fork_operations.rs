@@ -1,5 +1,85 @@
 use super::*;
-use git::repository::GitOperation;
+use git::repository::{ConflictResolution, ConflictStages, GitOperation, OperationOutcome};
+
+#[gpui::test]
+async fn queued_conflict_resolution_refreshes_the_snapshot(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[("tracked", "old".into())]).await;
+    let root = Path::new(util::path!("/project"));
+    let dot_git = root.join(".git");
+    fs.insert_tree(root, json!({"tracked": "conflict"})).await;
+    cx.run_until_parked();
+    fs.pause_events();
+    fs.with_git_state(&dot_git, false, |state| {
+        state.unmerged_paths.insert(
+            repo_path("tracked"),
+            UnmergedStatus {
+                first_head: UnmergedStatusCode::Updated,
+                second_head: UnmergedStatusCode::Updated,
+            },
+        );
+        state.fork_operations.conflict_stages.insert(
+            repo_path("tracked"),
+            ConflictStages {
+                ours: Some(b"old".to_vec()),
+                theirs: Some(b"new".to_vec()),
+                ..Default::default()
+            },
+        );
+    })
+    .expect("seed conflict");
+    let outcome = repository
+        .update(cx, |repository, cx| repository.merge("topic".into(), cx))
+        .await
+        .expect("merge job")
+        .expect("merge");
+    assert_eq!(outcome, OperationOutcome::Stopped);
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.merge.operation, Some(GitOperation::Merge))
+    });
+    let stages = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_conflict_stages(repo_path("tracked"), cx)
+        })
+        .await
+        .expect("read stages");
+    assert_eq!(stages.theirs.as_deref(), Some(b"new".as_slice()));
+    repository
+        .update(cx, |repository, cx| {
+            repository.resolve_conflict(repo_path("tracked"), ConflictResolution::Theirs, cx)
+        })
+        .await
+        .expect("resolution job")
+        .expect("take theirs");
+    assert_eq!(
+        fs.load(&root.join("tracked")).await.expect("worktree"),
+        "new"
+    );
+    fs.with_git_state(&dot_git, false, |state| {
+        assert_eq!(
+            state
+                .index_contents
+                .get(&repo_path("tracked"))
+                .map(Vec::as_slice),
+            Some(b"new".as_slice())
+        );
+        assert!(state.unmerged_paths.is_empty());
+        assert!(state.load_revisions_calls.is_empty());
+    })
+    .expect("index");
+    let outcome = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("continue");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    cx.run_until_parked();
+    repository.read_with(cx, |repository, _| {
+        assert_eq!(repository.merge.operation, None)
+    });
+    fs.unpause_events_and_flush();
+}
 
 #[gpui::test]
 async fn external_rebase_stops_notify_without_conflicted_paths(cx: &mut TestAppContext) {
@@ -267,6 +347,7 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
         for receiver in [
             repository.hard_reset("HEAD".into(), cx),
             repository.checkout_detached("HEAD".into(), cx),
+            repository.resolve_conflict(repo_path("tracked"), ConflictResolution::Ours, cx),
         ] {
             let error = receiver
                 .now_or_never()

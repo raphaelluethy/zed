@@ -455,6 +455,54 @@ async fn conflict_stages_flag_binary_files_and_skip_gitlinks(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn whole_file_resolution_stages_only_the_literal_path(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    create_topic(path);
+    for branch in ["topic", "main"] {
+        git_command(path, ["checkout", branch]);
+        for name in ["[a]", "a", "-delete"] {
+            fs::write(path.join(name), branch).expect("add file");
+        }
+        if branch == "main" {
+            git_command(path, ["rm", "tracked"]);
+        }
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", branch]);
+    }
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("conflict");
+    let resolve = |name: &str, resolution| {
+        repository.resolve_conflict(repo_path(name), resolution, operation_environment())
+    };
+    resolve("[a]", ConflictResolution::Ours)
+        .await
+        .expect("take ours");
+    assert_eq!(git_command_output(path, ["show", ":[a]"]), "main");
+    resolve("[a]", ConflictResolution::Delete)
+        .await
+        .expect_err("stale resolution");
+    assert_eq!(fs::read_to_string(path.join("[a]")).expect("ours"), "main");
+    resolve("a", ConflictResolution::Theirs)
+        .await
+        .expect("take theirs");
+    assert_eq!(git_command_output(path, ["show", ":a"]), "topic");
+    resolve("-delete", ConflictResolution::Delete)
+        .await
+        .expect("delete");
+    resolve("tracked", ConflictResolution::Ours)
+        .await
+        .expect("ours was deleted");
+    assert!(!path.join("-delete").exists());
+    assert!(!path.join("tracked").exists());
+    assert_eq!(git_command_output(path, ["ls-files"]), "[a]\na");
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    assert_eq!(git_command_output(path, ["diff", "--name-only"]), "");
+}
+
+#[gpui::test]
 async fn hard_reset_moves_branch_and_discards_staged_and_unstaged_changes(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();

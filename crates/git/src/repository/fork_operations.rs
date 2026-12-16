@@ -3,6 +3,13 @@ use super::*;
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictResolution {
+    Ours,
+    Theirs,
+    Delete,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConflictStages {
     pub base: Option<Vec<u8>>,
@@ -132,6 +139,14 @@ pub trait ForkGitOperations {
 
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>>;
 
+    /// Stages a whole-file resolution. Taking a missing side stages a deletion.
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -205,6 +220,42 @@ impl ForkGitOperations for RealGitRepository {
 
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
         self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+            .boxed()
+    }
+
+    fn resolve_conflict(
+        &self,
+        path: RepoPath,
+        resolution: ConflictResolution,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?.envs(Arc::unwrap_or_clone(environment));
+                let objects = git.unmerged_objects(&path).await?;
+                anyhow::ensure!(!objects.is_empty(), "No unresolved conflict at {path:?}");
+                anyhow::ensure!(
+                    objects.iter().all(|(_, object)| object.is_some()),
+                    "Cannot resolve submodule conflict at {path:?} as a file"
+                );
+                let path = path.as_unix_str();
+                let side = match resolution {
+                    ConflictResolution::Ours => Some((2, "--ours")),
+                    ConflictResolution::Theirs => Some((3, "--theirs")),
+                    ConflictResolution::Delete => None,
+                };
+                if let Some((stage, flag)) = side
+                    && objects.iter().any(|(number, _)| *number == stage)
+                {
+                    git.run(&["--literal-pathspecs", "checkout", flag, "--", path])
+                        .await?;
+                    git.run(&["--literal-pathspecs", "add", "--", path]).await?;
+                } else {
+                    git.run(&["--literal-pathspecs", "rm", "--", path]).await?;
+                }
+                Ok(())
+            })
             .boxed()
     }
 
