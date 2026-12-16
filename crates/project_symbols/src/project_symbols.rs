@@ -49,7 +49,7 @@ pub struct ProjectSymbolsDelegate {
 }
 
 impl ProjectSymbolsDelegate {
-    fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
         Self {
             workspace,
             project,
@@ -60,6 +60,11 @@ impl ProjectSymbolsDelegate {
             matches: Default::default(),
             show_worktree_root_name: false,
         }
+    }
+
+    pub fn symbol_for_match(&self, index: usize) -> Option<&Symbol> {
+        let candidate = self.matches.get(index)?.candidate_id;
+        self.symbols.get(candidate)
     }
 
     // Note if you make changes to this, also change `agent_ui::completion_provider::search_symbols`
@@ -342,6 +347,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use super::*;
     use futures::StreamExt;
     use gpui::{TestAppContext, VisualContext};

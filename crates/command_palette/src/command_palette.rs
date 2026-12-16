@@ -1,4 +1,5 @@
 mod command_palette_settings;
+mod detached;
 mod persistence;
 
 use std::{
@@ -110,16 +111,10 @@ impl CommandPalette {
         });
     }
 
-    fn new(
-        previous_focus_handle: FocusHandle,
-        query: &str,
-        entity: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
         let filter = CommandPaletteFilter::try_global(cx);
 
-        let commands = window
+        window
             .available_actions(cx)
             .into_iter()
             .filter_map(|action| {
@@ -133,12 +128,20 @@ impl CommandPalette {
                     usage: None,
                 })
             })
-            .collect();
+            .collect()
+    }
 
+    fn new(
+        previous_focus_handle: FocusHandle,
+        query: &str,
+        entity: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let delegate = CommandPaletteDelegate::new(
             cx.entity().downgrade(),
             entity,
-            commands,
+            Self::available_commands(window, cx),
             previous_focus_handle,
         );
 
@@ -737,11 +740,13 @@ impl PickerDelegate for CommandPaletteDelegate {
 
         let action_ix = self.matches[self.selected_ix].candidate_id;
         let command = self.commands.swap_remove(action_ix);
-        telemetry::event!(
-            "Action Invoked",
-            source = "command palette",
-            action = command.name
-        );
+        if self.command_palette.upgrade().is_some() {
+            telemetry::event!(
+                "Action Invoked",
+                source = "command palette",
+                action = command.name
+            );
+        }
         self.matches.clear();
         self.commands.clear();
         let command_name = command.name.clone();
@@ -938,6 +943,8 @@ impl std::fmt::Debug for Command {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use std::sync::Arc;
 
     use super::*;
