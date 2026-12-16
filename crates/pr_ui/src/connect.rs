@@ -34,7 +34,7 @@ impl ConnectModal {
             });
             return;
         }
-        self.token.read(cx).editor().clone().clear(window, cx);
+        self.token.update(cx, |input, cx| input.clear(window, cx));
         self.loader.update(cx, |loader, cx| {
             if loader
                 .target

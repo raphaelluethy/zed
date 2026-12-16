@@ -41,9 +41,8 @@ struct GithubApi<'a> {
     authorization: Option<HeaderValue>,
 }
 
-impl<'a> GithubApi<'a> {
-    fn new(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
-        let instance = provider.base_url();
+impl Github {
+    pub fn validate_pull_request_base_url(instance: &Url) -> Result<()> {
         let loopback = matches!(
             instance.host(),
             Some(
@@ -59,6 +58,14 @@ impl<'a> GithubApi<'a> {
                 && instance.password().is_none(),
             "Invalid GitHub instance URL"
         );
+        Ok(())
+    }
+}
+
+impl<'a> GithubApi<'a> {
+    fn new(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
+        let instance = provider.base_url();
+        Github::validate_pull_request_base_url(&instance)?;
         let public = instance.scheme() == "https"
             && instance.host_str() == Some("github.com")
             && instance.port().is_none();

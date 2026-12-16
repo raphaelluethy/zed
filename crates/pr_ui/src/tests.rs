@@ -86,6 +86,74 @@ fn connect(panel: &Entity<PullRequestPanel>, token: &str, cx: &mut VisualTestCon
     cx.run_until_parked();
 }
 
+async fn switch_repository(
+    workspace: &Entity<Workspace>,
+    remote: &str,
+    cx: &mut VisualTestContext,
+) {
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let filesystem = project.read_with(cx, |project, _| project.fs().as_fake());
+    filesystem
+        .insert_tree(path!("/other"), json!({".git": {}}))
+        .await;
+    filesystem.set_remote_for_repo(path!("/other/.git").as_ref(), "origin", remote);
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/other"), true, cx)
+        })
+        .await
+        .expect("second worktree");
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    project.update(cx, |project, cx| {
+        project.git_store().update(cx, |store, cx| {
+            store.set_active_repo_for_worktree(worktree.read(cx).id(), cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn invalid_enterprise_base_is_unsupported(cx: &mut TestAppContext) {
+    let credentials = Arc::new(FakeCredentialsProvider::default());
+    let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
+    let (workspace, panel, cx) = setup(
+        "git@ghe.internal:team/app.git",
+        client,
+        credentials.clone(),
+        cx,
+    )
+    .await;
+    cx.update(|_, cx| {
+        GitHostingProviderRegistry::global(cx).register_hosting_provider(Arc::new(
+            git_hosting_providers::Github::new(
+                "Internal",
+                "http://ghe.internal".parse().expect("URL"),
+            ),
+        ));
+    });
+    let loader = open(&workspace, &panel, cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Unsupported)));
+    credentials.assert_reads(&[]);
+}
+
+#[gpui::test]
+async fn inferred_enterprise_host_respects_gitlab_precedence(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    let filesystem = project.read_with(cx, |project, _| project.fs().as_fake());
+    filesystem.set_remote_for_repo(
+        path!("/project/.git").as_ref(),
+        "upstream",
+        "git@gitlab.github.example:team/app.git",
+    );
+    cx.run_until_parked();
+    let loader = open(&workspace, &panel, cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Unsupported)));
+}
+
 #[gpui::test]
 async fn follows_remote_changes_and_repository_removal(cx: &mut TestAppContext) {
     let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
@@ -251,39 +319,50 @@ async fn connect_and_refresh_only_while_visible(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn enterprise_authentication_and_reconnect(cx: &mut TestAppContext) {
     let credentials = Arc::new(FakeCredentialsProvider::default());
-    credentials
-        .state
-        .lock()
-        .keys
-        .insert(TOKEN_KEY.into(), b"public".to_vec());
-    let client = FakeHttpClient::create(|request| async move {
-        assert_eq!(request.uri().host(), Some("github.example"));
-        let authorization = request.headers().get(header::AUTHORIZATION).expect("PAT");
-        if request.uri().path() == "/api/v3/user" {
-            assert!(authorization == "Bearer old" || authorization == "Bearer new");
-            return Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#)));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let client = FakeHttpClient::create(move |request| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let authorization = request.headers().get(header::AUTHORIZATION).expect("PAT");
+            if request.uri().host() == Some("api.github.com") {
+                assert_eq!(authorization, "Bearer public");
+                return Ok(Response::new(AsyncBody::from(match request.uri().path() {
+                    "/user" => r#"{"login":"alice"}"#,
+                    "/repos/octo/tools/pulls" => "[]",
+                    _ => panic!("unexpected public request"),
+                })));
+            }
+            assert_eq!(request.uri().host(), Some("github.example"));
+            if request.uri().path() == "/api/v3/user" {
+                assert!(authorization == "Bearer old" || authorization == "Bearer new");
+                return Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#)));
+            }
+            assert_eq!(request.uri().path(), "/api/v3/repos/team/app/pulls");
+            if authorization == "Bearer old" {
+                return Ok(Response::builder().status(401).body(AsyncBody::empty())?);
+            }
+            assert_eq!(authorization, "Bearer new");
+            Ok(Response::new(AsyncBody::from("[]")))
         }
-        assert_eq!(request.uri().path(), "/api/v3/repos/team/app/pulls");
-        if authorization == "Bearer old" {
-            return Ok(Response::builder().status(401).body(AsyncBody::empty())?);
-        }
-        assert_eq!(authorization, "Bearer new");
-        Ok(Response::new(AsyncBody::from("[]")))
     });
-    let (workspace, panel, cx) = setup(
-        "https://github.example/team/app.git",
-        client,
-        credentials.clone(),
-        cx,
-    )
-    .await;
+    let (workspace, panel, cx) = setup(REMOTE, client, credentials.clone(), cx).await;
     let loader = open(&workspace, &panel, cx);
+    connect(&panel, "public", cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
+    switch_repository(&workspace, "https://github.example/team/app.git", cx).await;
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Disconnected)));
+    credentials.assert_reads(&[]);
     connect(&panel, "old", cx);
     assert!(loader.read_with(cx, |loader, _| matches!(
         loader.state,
         State::Authentication
     )));
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    cx.executor().advance_clock(Duration::from_secs(601));
+    cx.run_until_parked();
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+    credentials.assert_reads(&[]);
     connect(&panel, "new", cx);
     assert!(loader.read_with(
         cx,
@@ -301,6 +380,82 @@ async fn enterprise_authentication_and_reconnect(cx: &mut TestAppContext) {
             .map(Vec::as_slice),
         Some(b"new".as_slice())
     );
+}
+
+#[gpui::test]
+async fn reconnect_supersedes_a_pending_refresh(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        let authorization = request.headers().get(header::AUTHORIZATION).expect("PAT");
+        if request.uri().path() == "/user" {
+            return Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#)));
+        }
+        assert_eq!(request.uri().path(), "/repos/octo/tools/pulls");
+        if authorization == "Bearer old" {
+            return Ok(Response::builder().status(404).body(AsyncBody::empty())?);
+        }
+        assert_eq!(authorization, "Bearer replacement");
+        Ok(Response::new(AsyncBody::from("[]")))
+    });
+    let credentials = Arc::new(FakeCredentialsProvider::default());
+    let (workspace, panel, cx) = setup(REMOTE, client, credentials.clone(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "old", cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::NotFound)));
+    cx.executor().advance_clock(Duration::from_secs(299));
+    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("replacement");
+    let release = credentials.defer_read(TOKEN_KEY);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    credentials.assert_reads(&[TOKEN_KEY]);
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
+    assert!(release.send(()).is_err());
+    assert_eq!(
+        credentials
+            .state
+            .lock()
+            .keys
+            .get(TOKEN_KEY)
+            .map(Vec::as_slice),
+        Some(b"replacement".as_slice())
+    );
+}
+
+#[gpui::test]
+async fn switching_repositories_cancels_the_old_list(cx: &mut TestAppContext) {
+    let executor = cx.executor();
+    let client = FakeHttpClient::create(move |request| {
+        let executor = executor.clone();
+        async move {
+            match request.uri().path() {
+                "/user" => Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#))),
+                "/repos/octo/tools/pulls" => {
+                    executor.timer(Duration::from_secs(10)).await;
+                    panic!("old request was not cancelled");
+                }
+                "/repos/octo/studio/pulls" => Ok(Response::new(AsyncBody::from(
+                    r#"[{"number":9,"title":"Studio change","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}]"#,
+                ))),
+                _ => panic!("unexpected request"),
+            }
+        }
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    assert!(loader.read_with(cx, |loader, _| loader.busy()));
+    switch_repository(&workspace, "git@github.com:octo/studio.git", cx).await;
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    loader.read_with(cx, |loader, _| {
+        let State::Ready(rows) = &loader.state else {
+            panic!("new list did not load")
+        };
+        assert!(matches!(rows.as_slice(), [row] if row.title == "Studio change"));
+    });
 }
 
 #[gpui::test]

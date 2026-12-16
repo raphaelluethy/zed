@@ -6,7 +6,7 @@ use git::{
     GitHostingProvider, GitHostingProviderRegistry, ParsedGitRemote, parse_git_remote_url,
     pull_requests::{PullRequestError, PullRequestFilter, PullRequestState, PullRequestSummary},
 };
-use git_hosting_providers::Github;
+use git_hosting_providers::{Github, Gitlab};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Instant, SharedString, Subscription, Task};
 use project::git_store::{GitStore, GitStoreEvent};
 use settings::SettingsStore;
@@ -28,13 +28,22 @@ impl Target {
         let (provider, remote) = parse_git_remote_url(GitHostingProviderRegistry::global(cx), url)
             .or_else(|| {
                 // Remote projects don't register inferred enterprise providers on the client.
+                if Gitlab::from_remote_url(url).is_ok() {
+                    return None;
+                }
                 let github = Github::from_remote_url(url).ok()?;
+                let base = github.base_url();
+                if base.path() != "/" || base.query().is_some() || base.fragment().is_some() {
+                    return None;
+                }
                 let remote = github.parse_remote_url(url)?;
                 Some((Arc::new(github), remote))
             })?;
         provider.pull_requests()?;
+        let base = provider.base_url();
+        Github::validate_pull_request_base_url(&base).ok()?;
         Some(Self {
-            origin: provider.base_url().origin().ascii_serialization().into(),
+            origin: base.origin().ascii_serialization().into(),
             label: format!("{}/{}", remote.owner, remote.repo).into(),
             provider,
             remote,
@@ -283,7 +292,7 @@ impl Loader {
             {
                 self.schedule(deadline, cx);
             } else {
-                self.refresh(None, cx);
+                self.start_request(None, cx);
             }
         }
     }
@@ -293,12 +302,25 @@ impl Loader {
     }
 
     pub fn refresh(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) {
+        if self.subscriptions.is_empty() {
+            return;
+        }
+        if token.is_some() {
+            self.request = None;
+        } else {
+            // An SSH repository snapshot can change its URL without emitting a Git event.
+            self.check_remote(cx);
+            if self.request.is_some() {
+                return;
+            }
+        }
+        self.start_request(token, cx);
+    }
+
+    fn start_request(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) {
         let Some(target) = self.target.clone() else {
             return;
         };
-        if self.subscriptions.is_empty() || self.request.is_some() {
-            return;
-        }
         let now = cx.background_executor().now();
         self.rate_limits.retain(|(_, deadline)| *deadline > now);
         if let Some((_, deadline)) = self
