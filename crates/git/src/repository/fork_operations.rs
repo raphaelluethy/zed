@@ -114,6 +114,11 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    fn abort_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -176,6 +181,13 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.resume_operation("--skip", environment)
+    }
+
+    fn abort_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--abort", environment)
     }
 
     fn hard_reset(
@@ -248,6 +260,14 @@ impl RealGitRepository {
                     flag != "--skip" || operation != GitOperation::Merge,
                     "Cannot skip a merge"
                 );
+                // A failed abort leaves the original conflict in place. It is
+                // never a new stop, so propagate the command failure directly.
+                if flag == "--abort" {
+                    git.envs(Arc::unwrap_or_clone(environment))
+                        .run(&[operation.command(), flag])
+                        .await?;
+                    return Ok(OperationOutcome::Completed);
+                }
                 let command = git.build_command(&[operation.command(), flag]);
                 git.run_operation(command, &environment).await
             })

@@ -333,6 +333,45 @@ async fn skip_advances_a_sequence_but_refuses_a_merge(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn abort_restores_rebase_edit_and_conflicted_revert(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    start_edit_rebase(path);
+    assert_eq!(git_command_output(path, ["ls-files", "-u"]), "");
+    assert_eq!(
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort edit"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(git_command_output(path, ["show", "HEAD:tracked"]), "second");
+    assert_eq!(
+        repository
+            .revert(vec!["HEAD^".into()], operation_environment())
+            .await
+            .expect("conflict"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository
+            .abort_operation(operation_environment())
+            .await
+            .expect("abort revert"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+    repository
+        .abort_operation(operation_environment())
+        .await
+        .expect_err("nothing to abort");
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,

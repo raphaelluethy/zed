@@ -129,6 +129,18 @@ impl Repository {
         )
     }
 
+    pub fn abort_operation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "abort_operation",
+            "Abort Git operation".into(),
+            cx,
+            async move |local| local.backend.abort_operation(local.environment).await,
+        )
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,

@@ -248,6 +248,22 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
 
     repository.update(cx, |repository, cx| {
         let next_job = repository.job_id;
+        assert_eq!(repository.merge.operation, None);
+        for receiver in [
+            repository.merge("topic".into(), cx),
+            repository.cherry_pick(vec!["topic".into()], cx),
+            repository.revert(vec!["topic".into()], cx),
+            repository.continue_operation(cx),
+            repository.skip_operation(cx),
+            repository.abort_operation(cx),
+        ] {
+            let error = receiver
+                .now_or_never()
+                .expect("immediate rejection")
+                .expect("receive rejection")
+                .expect_err("remote operation");
+            assert_eq!(error.to_string(), "Not supported in remote projects");
+        }
         for receiver in [
             repository.hard_reset("HEAD".into(), cx),
             repository.checkout_detached("HEAD".into(), cx),
