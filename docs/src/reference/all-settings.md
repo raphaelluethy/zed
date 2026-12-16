@@ -397,7 +397,7 @@ Define extensions which should be installed (`true`) or never installed (`false`
 
 **Options**
 
-An array of up to 100 extension IDs. Zed ignores longer lists and skips installed extensions, including disabled ones. Set [`suggest_extensions`](#suggest-extensions) to `false` to turn off the prompt.
+An array of up to 100 extension IDs. Zed ignores longer lists. It skips installed extensions, including disabled ones, and IDs set to `true` in `auto_install_extensions`. Set [`suggest_extensions`](#suggest-extensions) to `false` to turn off the prompt.
 
 ```json [settings]
 {

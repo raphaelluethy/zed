@@ -1,5 +1,7 @@
 use super::*;
 use crate::extension_suggestions::tests::{init_test, install_extension_on_disk};
+use async_compression::futures::bufread::GzipEncoder;
+use futures::AsyncReadExt;
 use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
 use http_client::{HttpClient as _, Response};
 use project::{
@@ -8,8 +10,7 @@ use project::{
 };
 use serde_json::json;
 use std::sync::Mutex;
-use util::path;
-use workspace::AppState;
+use util::{path, test::TempTree};
 
 async fn recommend(state: &AppState, ids: &[&str]) {
     let settings = json!({"recommended_extensions": ids}).to_string();
@@ -40,19 +41,55 @@ fn advance(cx: &TestAppContext, duration: Duration) {
 }
 
 fn offered(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> bool {
-    workspace.read_with(cx, |workspace, cx| {
-        workspace
-            .project()
-            .read(cx)
-            .visible_worktrees(cx)
-            .any(|tree| workspace.has_notification(&notification_id(tree.read(cx).id())))
+    workspace.read_with(cx, |workspace, _| {
+        workspace.notification_ids().into_iter().any(|id| {
+            matches!(id, NotificationId::Composite(kind, _) if kind == std::any::TypeId::of::<Recommendations>())
+        })
     })
 }
 
+#[test]
+fn project_keys_distinguish_hosts_at_the_same_path() {
+    let root = Path::new("/project");
+    let ssh = |host: &'static str, port| RemoteConnectionIdentity::Ssh {
+        host: host.into(),
+        username: Some("alice".into()),
+        port,
+    };
+    let keys = [
+        None,
+        Some(ssh("host", None)),
+        Some(ssh("host", Some(2222))),
+        Some(ssh("other", None)),
+        Some(RemoteConnectionIdentity::Wsl {
+            distro_name: "host".into(),
+            user: Some("alice".into()),
+        }),
+        Some(RemoteConnectionIdentity::Docker {
+            container_id: "host".into(),
+            remote_user: "alice".into(),
+        }),
+        Some(RemoteConnectionIdentity::Mock { id: 1 }),
+        Some(RemoteConnectionIdentity::Mock { id: 2 }),
+    ]
+    .map(|remote| project_key(remote, root));
+    assert_eq!(
+        keys.iter().collect::<collections::BTreeSet<_>>().len(),
+        keys.len()
+    );
+}
+
 fn click(label: &str, cx: &mut VisualTestContext) {
+    let position = button_position(label, cx);
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    cx.simulate_click(position, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn button_position(label: &str, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
     cx.simulate_scale_factor_change(1.);
     cx.simulate_accessibility_activation();
-    let position = cx.update(|window, cx| {
+    cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let bounds = window
             .last_a11y_tree_update()
@@ -66,10 +103,113 @@ fn click(label: &str, cx: &mut VisualTestContext) {
             px((bounds.x0 + bounds.x1) as f32 / 2.),
             px((bounds.y0 + bounds.y1) as f32 / 2.),
         )
+    })
+}
+
+#[gpui::test]
+async fn dismiss_closes_the_same_project_in_every_window(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    recommend(&state, &["emmet"]).await;
+    let mut other = cx.clone();
+    let (first, cx) = open(&state, cx).await;
+    let (second, other) = open(&state, &mut other).await;
+    advance(cx, DEBOUNCE);
+    assert!(offered(&first, cx));
+    assert!(offered(&second, other));
+    click("Dismiss", cx);
+    assert!(!offered(&first, cx));
+    assert!(!offered(&second, other));
+}
+
+#[gpui::test]
+async fn install_all_does_not_overlap_across_windows(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    recommend(&state, &["emmet", "gleam"]).await;
+    let mut other = cx.clone();
+    let mut reopened = cx.clone();
+    let (first, cx) = open(&state, cx).await;
+    let (second, other) = open(&state, &mut other).await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let delay = Duration::from_secs(1);
+    state.client.http_client().as_fake().replace_handler({
+        let requests = requests.clone();
+        let executor = cx.executor();
+        move |_, request| {
+            requests
+                .lock()
+                .expect("requests")
+                .push(request.uri().path().to_owned());
+            let timer = executor.timer(delay);
+            async move {
+                timer.await;
+                anyhow::bail!("test download failure")
+            }
+        }
     });
-    cx.simulate_mouse_move(position, None, Modifiers::none());
-    cx.simulate_click(position, Modifiers::none());
+    advance(cx, DEBOUNCE);
+    assert!(requests.lock().expect("requests").is_empty());
+    let position = button_position("Install All", other);
+    other.simulate_mouse_move(position, None, Modifiers::none());
+    click("Install All", cx);
+    other.simulate_click(position, Modifiers::none());
+    other.run_until_parked();
+    assert_eq!(
+        *requests.lock().expect("requests"),
+        ["/extensions/emmet/download"]
+    );
+    assert!(!offered(&first, cx));
+    assert!(!offered(&second, other));
+    let (third, reopened) = open(&state, &mut reopened).await;
+    advance(cx, DEBOUNCE);
+    assert!(!offered(&third, reopened));
+    advance(cx, delay - DEBOUNCE);
+    assert_eq!(
+        *requests.lock().expect("requests"),
+        ["/extensions/emmet/download", "/extensions/gleam/download"]
+    );
+    advance(cx, delay);
+}
+
+#[gpui::test]
+async fn explicitly_auto_installed_extensions_are_not_offered(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    advance(cx, extension_host::RELOAD_DEBOUNCE_DURATION);
+    recommend(&state, &["gleam"]).await;
+    let (workspace, cx) = open(&state, cx).await;
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| {
+            settings
+                .extension
+                .auto_install_extensions
+                .insert("gleam".into(), true);
+        });
+    });
+    advance(cx, DEBOUNCE);
+    assert_eq!(
+        cx.update(|_, cx| ExtensionStore::global(cx)
+            .read(cx)
+            .extension_status("gleam")),
+        ExtensionStatus::NotInstalled
+    );
+    assert!(!offered(&workspace, cx));
+}
+
+#[gpui::test]
+async fn turning_off_suggestions_while_waiting_prevents_the_prompt(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    recommend(&state, &["emmet"]).await;
+    let (workspace, cx) = open(&state, cx).await;
     cx.run_until_parked();
+    let pending = workspace.update(cx, |workspace, cx| {
+        changed_lists(workspace, &mut BTreeMap::default(), cx)
+            .pop()
+            .expect("pending check")
+    });
+    cx.update_global::<SettingsStore, _>(|store, cx| {
+        store.update_user_settings(cx, |settings| settings.extension.suggest_extensions = false);
+    });
+    workspace.update(cx, |workspace, cx| pending.show(workspace, cx));
+    assert!(!offered(&workspace, cx));
 }
 
 #[gpui::test]
@@ -104,6 +244,7 @@ async fn install_all_only_requests_missing_registry_ids_and_reports_failures(
     cx: &mut TestAppContext,
 ) {
     let state = init_test(cx);
+    cx.executor().allow_parking();
     install_extension_on_disk("installed", &state, cx).await;
     recommend(
         &state,
@@ -121,6 +262,21 @@ async fn install_all_only_requests_missing_registry_ids_and_reports_failures(
     )
     .await;
     let (workspace, cx) = open(&state, cx).await;
+    advance(cx, DEBOUNCE);
+    assert!(offered(&workspace, cx));
+
+    // The host unpacks downloads on the real filesystem, even with a fake project.
+    let directory = TempTree::new(json!({"installed": {}}));
+    let store = cx.update(|_, cx| ExtensionStore::global(cx));
+    store.update(cx, |store, cx| {
+        store.fs = fs::RealFs::new(None, cx.background_executor().clone());
+        store.installed_dir = directory.path().join("installed");
+        store.staging_dir = directory.path().join("staging");
+        store.index_path = directory.path().join("index.json");
+        Arc::get_mut(&mut store.wasm_host)
+            .expect("idle wasm host")
+            .work_dir = directory.path().join("work");
+    });
     let requests = Arc::new(Mutex::new(Vec::new()));
     state.client.http_client().as_fake().replace_handler({
         let requests = requests.clone();
@@ -129,19 +285,51 @@ async fn install_all_only_requests_missing_registry_ids_and_reports_failures(
                 .lock()
                 .expect("requests")
                 .push(request.uri().path().to_string());
-            async { anyhow::bail!("test download failure") }
+            async move {
+                if request.uri().path() != "/extensions/gleam/download" {
+                    anyhow::bail!("test download failure");
+                }
+                let manifest =
+                    b"id = 'gleam'\nname = 'Gleam'\nversion = '1.2.3'\nschema_version = 1\n";
+                let mut archive = async_tar::Builder::new(Vec::new());
+                let mut header = async_tar::Header::new_gnu();
+                header.set_size(manifest.len() as u64);
+                archive
+                    .append_data(&mut header, "extension.toml", manifest.as_slice())
+                    .await?;
+                let bytes = archive.into_inner().await?;
+                let mut compressed = Vec::new();
+                GzipEncoder::new(bytes.as_slice())
+                    .read_to_end(&mut compressed)
+                    .await?;
+                Ok(Response::new(compressed.into()))
+            }
         }
     });
-    advance(cx, DEBOUNCE);
-    assert!(offered(&workspace, cx));
-    assert!(requests.lock().expect("requests").is_empty());
     click("Install All", cx);
     assert!(!offered(&workspace, cx));
+    cx.condition(&workspace, |workspace, _| {
+        !workspace.notification_ids().is_empty()
+    })
+    .await;
     assert_eq!(
         *requests.lock().expect("requests"),
         ["/extensions/emmet/download", "/extensions/gleam/download"]
     );
-    assert!(workspace.read_with(cx, |workspace, _| !workspace.notification_ids().is_empty()));
+    assert!(store.read_with(cx, |store, _| {
+        store.installed_extensions().contains_key("gleam")
+    }));
+    workspace.read_with(cx, |workspace, cx| {
+        let error = workspace
+            .notification_views()
+            .into_iter()
+            .find_map(|view| view.downcast::<MessageNotification>().ok())
+            .expect("install failure");
+        assert_eq!(
+            error.read(cx).copied_text().map(SharedString::as_ref),
+            Some("Error: Failed to install: emmet")
+        );
+    });
 }
 
 #[gpui::test]
@@ -222,14 +410,9 @@ async fn dismissal_is_scoped_to_the_worktree(cx: &mut TestAppContext) {
         .expect("second worktree");
     let id = added.read_with(cx, |tree, _| tree.id());
     advance(cx, DEBOUNCE);
-    assert!(workspace.read_with(cx, |workspace, _| {
-        workspace.has_notification(&notification_id(id))
-    }));
+    assert!(offered(&workspace, cx));
     project.update(cx, |project, cx| project.remove_worktree(id, cx));
     advance(cx, DEBOUNCE);
-    assert!(!workspace.read_with(cx, |workspace, _| {
-        workspace.has_notification(&notification_id(id))
-    }));
     assert!(!offered(&workspace, cx));
 }
 
@@ -279,7 +462,12 @@ async fn only_project_settings_apply_and_changes_are_debounced(cx: &mut TestAppC
     state
         .fs
         .as_fake()
-        .insert_tree(path!("/project"), json!({}))
+        .insert_tree(
+            path!("/project"),
+            json!({
+                "subdir": {".zed": {"settings.json": r#"{"recommended_extensions":["nested"]}"#}}
+            }),
+        )
         .await;
     let (workspace, cx) = open(&state, cx).await;
     advance(cx, DEBOUNCE);

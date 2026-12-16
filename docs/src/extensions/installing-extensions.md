@@ -19,9 +19,9 @@ To recommend extensions to contributors, add their IDs to `.zed/settings.json` a
 }
 ```
 
-When you trust the project, Zed offers to install any missing extensions. Choose **View Extensions** to review them in the gallery or **Install All** to install them. Zed leaves disabled extensions disabled.
+When you trust the project, Zed offers to install missing extensions. Choose **View Extensions** to review them in the gallery or **Install All** to install them one at a time. Zed skips extensions you've set to install automatically and leaves disabled extensions disabled.
 
-Choose **Dismiss** to skip this project's recommendations, even after you restart Zed or install one of them yourself. If the project adds a new ID, Zed asks again. Reordering the list has no effect.
+Choose **Dismiss** to skip this project's recommendations in all windows, even after you restart Zed or install one of them yourself. If the project changes the list, Zed asks again. Reordering the list has no effect.
 
 Zed ignores lists with more than 100 entries. For remote projects, Zed installs extensions on your computer and syncs those that run on the server. Collaboration guests don't see the prompt. To turn off these prompts and file-based suggestions, set [`suggest_extensions`](../reference/all-settings.md#suggest-extensions) to `false` in your user settings.
 

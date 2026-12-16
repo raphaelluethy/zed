@@ -1,20 +1,22 @@
 use std::{
     cell::{Cell, RefCell},
+    hash::BuildHasher,
+    path::Path,
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
-use collections::BTreeMap;
+use collections::{BTreeMap, BTreeSet, FxBuildHasher};
 use db::kvp::KeyValueStore;
 use extension_host::{ExtensionSettings, ExtensionStatus, ExtensionStore};
-use gpui::{App, AppContext as _, Context, SharedString, Task, WeakEntity, Window};
+use gpui::{App, AppContext as _, Context, Global, SharedString, Task, WeakEntity, Window};
 use project::{Event, WorktreeId, project_settings::SettingsObserverEvent};
 use settings::{Settings, SettingsFile, SettingsStore};
 use ui::prelude::*;
 use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
-    Workspace,
+    AppState, RemoteConnectionIdentity, Workspace,
     notifications::{
         NotificationId, NotifyTaskExt, simple_message_notification::MessageNotification,
     },
@@ -27,6 +29,13 @@ use crate::{ExtensionFilter, ExtensionsPage};
 mod tests;
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
+
+type CheckedLists = BTreeMap<WorktreeId, (String, String)>;
+
+#[derive(Default)]
+struct ActiveInstalls(Rc<RefCell<BTreeSet<String>>>);
+
+impl Global for ActiveInstalls {}
 
 struct Recommendations {
     worktree: WorktreeId,
@@ -52,8 +61,9 @@ pub(crate) fn init(cx: &mut App) {
             move |workspace, _, event, cx| match event {
                 Event::WorktreeAdded(_) => pending.set(check(checked.clone(), cx)),
                 Event::WorktreeRemoved(id) => {
-                    checked.borrow_mut().remove(id);
-                    workspace.dismiss_notification(&notification_id(*id), cx);
+                    if let Some((key, _)) = checked.borrow_mut().remove(id) {
+                        workspace.dismiss_notification(&notification_id(&key), cx);
+                    }
                     pending.set(check(checked.clone(), cx));
                 }
                 _ => {}
@@ -70,14 +80,55 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
-fn notification_id(worktree: WorktreeId) -> NotificationId {
-    NotificationId::composite::<Recommendations>(worktree.to_usize())
+fn project_key(remote: Option<RemoteConnectionIdentity<'_>>, root: &Path) -> String {
+    let identity = match remote {
+        Some(RemoteConnectionIdentity::Ssh {
+            host,
+            username,
+            port,
+        }) => serde_json::json!(["ssh", host, username, port]),
+        Some(RemoteConnectionIdentity::Wsl { distro_name, user }) => {
+            serde_json::json!(["wsl", distro_name, user])
+        }
+        Some(RemoteConnectionIdentity::Docker {
+            container_id,
+            remote_user,
+        }) => serde_json::json!(["docker", container_id, remote_user]),
+        // Feature unification can expose Mock even outside cfg(test).
+        other => other.map_or_else(
+            || serde_json::json!(["local"]),
+            |remote| serde_json::json!(["other", FxBuildHasher.hash_one(remote)]),
+        ),
+    };
+    format!(
+        "recommended_extensions:{identity}:{}",
+        root.as_os_str().as_encoded_bytes().escape_ascii()
+    )
 }
 
-fn check(
-    checked: Rc<RefCell<BTreeMap<WorktreeId, String>>>,
-    cx: &mut Context<Workspace>,
-) -> Task<()> {
+fn notification_id(key: &str) -> NotificationId {
+    NotificationId::composite::<Recommendations>(SharedString::from(key))
+}
+
+fn dismiss_in_all_windows(key: &str, cx: &mut App) {
+    let Some(state) = AppState::try_global(cx) else {
+        return;
+    };
+    let id = notification_id(key);
+    let workspaces = state
+        .workspace_store
+        .read(cx)
+        .workspaces()
+        .cloned()
+        .collect::<Vec<_>>();
+    for workspace in workspaces {
+        if let Some(workspace) = workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx));
+        }
+    }
+}
+
+fn check(checked: Rc<RefCell<CheckedLists>>, cx: &mut Context<Workspace>) -> Task<()> {
     cx.spawn(async move |workspace, cx| {
         cx.background_executor().timer(DEBOUNCE).await;
         let Ok(lists) = workspace.update(cx, |workspace, cx| {
@@ -93,7 +144,7 @@ fn check(
             .read_with(cx, |store, _| store.wait_for_initial_index())
             .await;
         for list in lists {
-            if store.read_with(cx, |store, _| list.missing(store).next().is_none()) {
+            if store.read_with(cx, |store, cx| list.missing(store, cx).next().is_none()) {
                 continue;
             }
             let database = cx.update(|cx| KeyValueStore::global(cx));
@@ -106,7 +157,7 @@ fn check(
             };
             checked
                 .borrow_mut()
-                .insert(list.worktree, list.fingerprint.clone());
+                .insert(list.worktree, (list.key.clone(), list.fingerprint.clone()));
             if saved.as_ref() == Some(&list.fingerprint) {
                 continue;
             }
@@ -119,7 +170,7 @@ fn check(
 
 fn changed_lists(
     workspace: &mut Workspace,
-    checked: &mut BTreeMap<WorktreeId, String>,
+    checked: &mut CheckedLists,
     cx: &mut Context<Workspace>,
 ) -> Vec<Recommendations> {
     let project = workspace.project().read(cx);
@@ -135,68 +186,85 @@ fn changed_lists(
             .and_then(|content| content.project.recommended_extensions.as_deref())
             .unwrap_or_default();
         if ids.is_empty() || !ExtensionSettings::get_global(cx).suggest_extensions {
-            if checked.remove(&worktree).is_some() {
-                stale.push(worktree);
+            if let Some((key, _)) = checked.remove(&worktree) {
+                stale.push(key);
             }
             continue;
         }
+        let key = project_key(project.remote_connection_identity(cx), &tree.abs_path());
         if ids.len() > MAX_IDS {
             // An empty fingerprint remembers the warning until the list is valid again.
-            if checked
-                .insert(worktree, String::new())
-                .is_none_or(|old| !old.is_empty())
-            {
+            let previous = checked.insert(worktree, (key, String::new()));
+            if previous.as_ref().is_none_or(|(_, old)| !old.is_empty()) {
                 log::warn!(
                     "Ignoring recommended_extensions for {:?}: more than {MAX_IDS} entries",
                     tree.abs_path()
                 );
-                stale.push(worktree);
+                if let Some((key, _)) = previous {
+                    stale.push(key);
+                }
             }
             continue;
         }
         let ids = registry_ids(ids.iter().map(AsRef::as_ref));
         let fingerprint = ids.join(",");
-        if !ids.is_empty() && checked.get(&worktree) == Some(&fingerprint) {
+        if !ids.is_empty()
+            && checked
+                .get(&worktree)
+                .is_some_and(|(old_key, old)| *old_key == key && *old == fingerprint)
+        {
             continue;
         }
-        if checked.remove(&worktree).is_some() {
-            stale.push(worktree);
+        if let Some((old_key, _)) = checked.remove(&worktree) {
+            stale.push(old_key);
         }
         if !ids.is_empty() {
             lists.push(Recommendations {
                 worktree,
                 name: tree.root_name_str().to_owned(),
-                key: format!(
-                    "recommended_extensions:{:?}:{:?}",
-                    project.remote_connection_identity(cx),
-                    tree.abs_path()
-                ),
+                key,
                 fingerprint,
                 ids,
             });
         }
     }
-    for worktree in stale {
-        workspace.dismiss_notification(&notification_id(worktree), cx);
+    for key in stale {
+        workspace.dismiss_notification(&notification_id(&key), cx);
     }
     lists
 }
 
 impl Recommendations {
-    fn missing<'a>(&'a self, store: &'a ExtensionStore) -> impl Iterator<Item = &'a Arc<str>> {
-        self.ids
-            .iter()
-            .filter(|id| store.extension_status(id) == ExtensionStatus::NotInstalled)
+    fn missing<'a>(
+        &'a self,
+        store: &'a ExtensionStore,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Arc<str>> {
+        let settings = ExtensionSettings::get_global(cx);
+        self.ids.iter().filter(move |id| {
+            store.extension_status(id) == ExtensionStatus::NotInstalled
+                && settings.auto_install_extensions.get(*id) != Some(&true)
+        })
     }
 
     fn show(self, workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+        if !ExtensionSettings::get_global(cx).suggest_extensions
+            || cx
+                .try_global::<ActiveInstalls>()
+                .is_some_and(|active| active.0.borrow().contains(&self.key))
+        {
+            return;
+        }
         let store = ExtensionStore::global(cx);
-        let mut ids = self.missing(store.read(cx)).cloned().collect::<Vec<_>>();
+        let mut ids = self
+            .missing(store.read(cx), cx)
+            .cloned()
+            .collect::<Vec<_>>();
         if ids.is_empty() {
             return;
         }
         let workspace_handle = cx.weak_entity();
-        workspace.show_notification(notification_id(self.worktree), cx, |cx| {
+        workspace.show_notification(notification_id(&self.key), cx, |cx| {
             cx.new(|cx| {
                 let notification = self.notification(ids.clone(), workspace_handle.clone(), cx);
                 let subscription = cx.subscribe(
@@ -204,11 +272,11 @@ impl Recommendations {
                     move |notification: &mut MessageNotification, store, event, cx| {
                         if let extension_host::Event::ExtensionsUpdated = event {
                             let store = store.read(cx);
-                            if self.missing(store).eq(&ids) {
+                            if self.missing(store, cx).eq(&ids) {
                                 return;
                             }
                             ids.clear();
-                            ids.extend(self.missing(store).cloned());
+                            ids.extend(self.missing(store, cx).cloned());
                             if ids.is_empty() {
                                 notification.dismiss(cx);
                             } else {
@@ -237,6 +305,7 @@ impl Recommendations {
             format!("{} recommends {} extensions", self.name, ids.len())
         });
         let filter = SharedString::from(ids.join(","));
+        let install_key = self.key.clone();
         let key = self.key.clone();
         let fingerprint = self.fingerprint.clone();
         MessageNotification::new_from_builder(cx, {
@@ -266,7 +335,8 @@ impl Recommendations {
         .show_close_button(false)
         .primary_message("Install All")
         .primary_on_click(move |window, cx| {
-            install_all(ids.clone(), cx).detach_and_notify_err(
+            dismiss_in_all_windows(&install_key, cx);
+            install_all(install_key.clone(), ids.clone(), cx).detach_and_notify_err(
                 workspace_handle.clone(),
                 window,
                 cx,
@@ -274,6 +344,7 @@ impl Recommendations {
         })
         .secondary_message("Dismiss")
         .secondary_on_click(move |_, cx| {
+            dismiss_in_all_windows(&key, cx);
             let database = KeyValueStore::global(cx);
             let key = key.clone();
             let fingerprint = fingerprint.clone();
@@ -284,9 +355,17 @@ impl Recommendations {
     }
 }
 
-fn install_all(ids: Vec<Arc<str>>, cx: &App) -> Task<anyhow::Result<()>> {
+fn install_all(key: String, ids: Vec<Arc<str>>, cx: &mut App) -> Task<anyhow::Result<()>> {
+    let active = cx.default_global::<ActiveInstalls>().0.clone();
+    if !active.borrow_mut().insert(key.clone()) {
+        return Task::ready(Ok(()));
+    }
+    let release = util::defer(move || {
+        active.borrow_mut().remove(&key);
+    });
     let store = ExtensionStore::global(cx);
     cx.spawn(async move |cx| {
+        let _release = release;
         let mut failed = Vec::new();
         for id in ids {
             let task = store.update(cx, |store, cx| {

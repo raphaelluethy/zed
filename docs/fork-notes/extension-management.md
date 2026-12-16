@@ -33,6 +33,7 @@ Upstream files to check during a sync:
 - `crates/settings/src/vscode_import.rs` leaves the new project field unset on import.
 - `crates/project/src/project.rs` exposes the project's settings observer so a workspace can subscribe to its own `LocalSettingsUpdated` events.
 - `crates/extension_host/src/extension_host.rs` exposes the existing latest-version install as a task. Other callers still detach it. Install All awaits each task and reports failed IDs after trying the rest.
+- `crates/extensions_ui/Cargo.toml` uses `serde_json` to encode connection identities. It and `Cargo.lock` list the workspace dependencies for building a test extension archive in memory.
 - `crates/extensions_ui/src/extensions_ui.rs` registers the workspace observer and handles comma-separated `id:` searches in both local and remote results.
 - `crates/extensions_ui/src/extension_suggestions.rs` shares the existing GPUI test setup and disk installation helper.
 - `docs/src/extensions/installing-extensions.md` explains the prompt and dismissal.
@@ -40,6 +41,8 @@ Upstream files to check during a sync:
 
 The fork's `extension_management/recommendations.rs` coalesces workspace open, worktree changes and local settings updates over 250 ms. Without recommendations, the check reads one in-memory settings entry per visible root and stops. Otherwise, `extension_activation.rs` lets it wait for the first index and exclude suppressed IDs. Disabled extensions remain installed in that index.
 
-Only a visible prompt subscribes to `ExtensionsUpdated`. It drops IDs installed elsewhere and closes when none remain. The KV key identifies the root path and remote connection. Its value is the sorted, deduplicated list of valid recommended IDs, including installed ones. Installing one extension therefore leaves a dismissal intact. The check reads and writes KV in the background.
+Only a visible prompt subscribes to `ExtensionsUpdated`. It drops IDs installed elsewhere and closes when none remain. Zed skips IDs the user has set to install automatically and checks `suggest_extensions` again before showing the prompt.
+
+The notification and KV store share a key made from the root path and explicit local, SSH, WSL or Docker identity. Dismiss and Install All close matching prompts in every window. Only one Install All run can hold a given key at a time. Zed reads and writes KV in the background. The saved value is the sorted, deduplicated list of valid recommended IDs, including installed ones. Installing one extension therefore leaves a dismissal intact.
 
 `extension_management.rs` limits lists to 100 entries. The gallery API doesn't search multiple exact IDs in one query, so for multiple IDs View Extensions fetches versions in batches of four and shows each ID's latest compatible release. Single IDs still use upstream's search. Neither path runs an update check.
