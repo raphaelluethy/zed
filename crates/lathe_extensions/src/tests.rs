@@ -1,0 +1,398 @@
+use super::*;
+use anyhow::{Context as _, Result};
+use command_palette::CommandPalette;
+use command_palette_hooks::{
+    CommandPaletteFilter, GlobalCommandPaletteInterceptor, provided_commands,
+};
+use db::kvp::KeyValueStore;
+use extension::{ExtensionHostProxy, ExtensionManifest};
+use extension_host::wasm_host::WasmHost;
+use fs::RealFs;
+use gpui::{Entity, TestAppContext, UpdateGlobal as _, VisualTestContext, point, px};
+use lathe_extension_host::{ApiVersion, Capability::*, Hooks as _, State};
+use permissions::{PermissionStore, key};
+use picker::PickerDelegate as _;
+use project::Project;
+use settings::SettingsStore;
+use workspace::{AppState, MultiWorkspace};
+
+const ID: &str = "test-lathe-extension";
+const MANIFEST: &str = include_str!("../../../extensions/test-lathe-extension/extension.toml");
+
+fn setup(cx: &mut TestAppContext) -> (Arc<AppState>, Entity<ExtensionStore>) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        cx.set_global(db::AppDatabase::test_new());
+        release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let app = AppState::test(cx);
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings
+                    .extension
+                    .auto_install_extensions
+                    .insert("html".into(), false);
+            });
+        });
+        gpui_tokio::init(cx);
+        extension::init(cx);
+        extension_host::init(
+            ExtensionHostProxy::global(cx),
+            app.fs.clone(),
+            app.client.clone(),
+            app.managed_resources.clone(),
+            cx,
+        );
+        editor::init(cx);
+        menu::init();
+        workspace::init(app.clone(), cx);
+        command_palette::init(cx);
+        init(cx);
+        assert!(cx.has_global::<LatheInitializer>());
+        assert!(!cx.has_global::<PermissionStore>());
+        assert!(!cx.has_global::<LatheExtensions>());
+        (app, ExtensionStore::global(cx))
+    })
+}
+
+#[gpui::test]
+async fn uninstall_without_loading(cx: &mut TestAppContext) {
+    let (app, store) = setup(cx);
+    app.fs
+        .as_fake()
+        .insert_tree(
+            paths::extensions_dir(),
+            serde_json::json!({"installed": {}, "work": {}}),
+        )
+        .await;
+    check_uninstall(&store, cx).await;
+}
+
+#[gpui::test]
+async fn uninstall_disabled_extension(cx: &mut TestAppContext) {
+    let (app, store) = setup(cx);
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |settings| {
+                settings
+                    .extension
+                    .disabled_extensions
+                    .insert(ID.into(), true);
+            });
+        });
+    });
+    let directory = paths::extensions_dir().join("installed").join(ID);
+    app.fs
+        .as_fake()
+        .insert_tree(paths::extensions_dir().join("work"), serde_json::json!({}))
+        .await;
+    app.fs
+        .as_fake()
+        .insert_tree(
+            &directory,
+            serde_json::json!({"extension.toml": MANIFEST, "extension.wasm": ""}),
+        )
+        .await;
+    cx.executor()
+        .advance_clock(extension_host::RELOAD_DEBOUNCE_DURATION);
+    cx.run_until_parked();
+    store.read_with(cx, |store, cx| {
+        assert!(
+            store
+                .installed_extensions()
+                .get(ID)
+                .is_some_and(|entry| entry.disabled)
+        );
+        assert!(store.wasm_extensions.is_empty());
+        assert!(!cx.has_global::<PermissionStore>());
+    });
+    check_uninstall(&store, cx).await;
+}
+
+async fn check_uninstall(store: &Entity<ExtensionStore>, cx: &mut TestAppContext) {
+    let database = cx.update(|cx| KeyValueStore::global(cx));
+    database
+        .write_kvp(key(ID), r#"{"buffer:read":true,"ui:status":false}"#.into())
+        .await
+        .expect("seed grants");
+    let task = store.update(cx, |store, cx| store.uninstall_extension(ID.into(), cx));
+    cx.executor()
+        .advance_clock(extension_host::RELOAD_DEBOUNCE_DURATION);
+    task.await.expect("uninstall");
+    cx.run_until_parked();
+    assert_eq!(database.read_kvp(&key(ID)).expect("query grants"), None);
+    store.read_with(cx, |store, cx| {
+        assert!(cx.has_global::<PermissionStore>());
+        assert!(!cx.has_global::<LatheExtensions>());
+        assert!(store.wasm_host.lathe_hooks.get().is_none());
+        assert_eq!(provided_commands(cx).count(), 0);
+    });
+}
+
+#[gpui::test]
+async fn command_and_permissions(cx: &mut TestAppContext) {
+    exercise_extension(cx).await.expect("Lathe integration");
+}
+
+async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
+    let (app, store) = setup(cx);
+    thread_local! { static INITIALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    INITIALIZATIONS.set(0);
+    let fs = RealFs::new(None, cx.executor());
+    let work = tempfile::tempdir()?;
+    let host = store.update(cx, |store, cx| {
+        store.wasm_host = WasmHost::new(
+            fs.clone(),
+            app.client.http_client(),
+            app.managed_resources.clone(),
+            ExtensionHostProxy::global(cx),
+            work.path().join("work"),
+            cx,
+        );
+        store.wasm_host.clone()
+    });
+    cx.update(|cx| {
+        cx.set_global(LatheInitializer(|handle, cx| {
+            INITIALIZATIONS.set(INITIALIZATIONS.get() + 1);
+            install(handle, cx);
+        }));
+        vim::init(cx);
+        SettingsStore::update_global(cx, |settings, cx| {
+            settings.update_user_settings(cx, |settings| settings.vim_mode = Some(true));
+        });
+    });
+    let project = Project::test(app.fs.clone(), [], cx).await;
+    let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    let intercept = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            GlobalCommandPaletteInterceptor::intercept(":42", workspace.downgrade(), cx)
+                .expect("Vim interceptor")
+        })
+    };
+    let before = intercept(cx).await;
+    assert_eq!(before.results.len(), 1);
+
+    let repo = util::dev_repo_root().context("test requires a checkout")?;
+    let target = repo.join("extensions/test-lathe-extension/target");
+    let output = util::command::new_command("cargo")
+        .current_dir(&repo)
+        .args(["build", "--target", "wasm32-wasip2", "--target-dir"])
+        .arg(&target)
+        .args(["-p", "test_lathe_extension", "-p", "zed_test_extension"])
+        .env("RUSTC_WRAPPER", "")
+        .output()
+        .await?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let async_cx = cx.to_async();
+    let load = async |directory: &str, binary: &str| {
+        let source = repo.join("extensions").join(directory);
+        let destination = work.path().join(directory);
+        std::fs::create_dir_all(&destination)?;
+        std::fs::copy(
+            source.join("extension.toml"),
+            destination.join("extension.toml"),
+        )?;
+        std::fs::copy(
+            target.join("wasm32-wasip2/debug").join(binary),
+            destination.join("extension.wasm"),
+        )?;
+        let manifest = ExtensionManifest::load(fs.clone(), &destination).await?;
+        WasmExtension::load(&destination, &Arc::new(manifest), host.clone(), &async_cx).await
+    };
+    let add = |extension: WasmExtension, cx: &mut VisualTestContext| {
+        store.update(cx, |store, cx| {
+            store
+                .wasm_extensions
+                .push((extension.manifest.clone(), extension));
+            ExtensionEvents::try_global(cx)
+                .expect("extension events")
+                .update(cx, |events, cx| {
+                    events.emit(extension::Event::ExtensionsInstalledChanged, cx);
+                });
+        });
+        cx.run_until_parked();
+    };
+    add(load("test-extension", "zed_test_extension.wasm").await?, cx);
+    cx.dispatch_action(ManagePermissions);
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.notification_ids().is_empty());
+        let picker = workspace
+            .active_modal::<Picker<PermissionPicker>>(cx)
+            .expect("empty picker");
+        assert_eq!(picker.read(cx).delegate.match_count(), 0);
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    assert_eq!(INITIALIZATIONS.get(), 0);
+    cx.update(|window, cx| {
+        assert!(host.lathe_hooks.get().is_none());
+        assert!(!cx.has_global::<PermissionStore>());
+        assert_eq!(provided_commands(cx).count(), 0);
+        assert!(
+            !window
+                .available_actions(cx)
+                .iter()
+                .any(|action| action.name() == "extension::RunCommand")
+        );
+    });
+    let extension = load(ID, "test_lathe_extension.wasm").await?;
+    assert!(host.lathe_hooks.get().is_some());
+    assert_eq!(INITIALIZATIONS.get(), 1);
+    add(extension.clone(), cx);
+    let after = intercept(cx).await;
+    assert_eq!(before.exclusive, after.exclusive);
+    assert_eq!(before.results.len(), after.results.len());
+    for (left, right) in before.results.iter().zip(after.results) {
+        assert_eq!(left.string, right.string);
+        assert_eq!(left.positions, right.positions);
+        assert!(left.action.partial_eq(&*right.action));
+    }
+    cx.simulate_accessibility_activation();
+    let state = State::new(
+        ApiVersion::V0_1,
+        ID.into(),
+        MANIFEST,
+        host.lathe_hooks.clone(),
+    )?;
+    let prompts = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, _| workspace.notification_ids())
+    };
+    assert!(state.require(BufferWrite).is_err());
+    cx.run_until_parked();
+    assert!(prompts(cx).is_empty());
+    workspace.update_in(cx, |workspace, window, cx| {
+        let mut commands = provided_commands(cx);
+        let command = commands.next().expect("palette command");
+        assert_eq!(command.action.name(), "extension::RunCommand");
+        assert_eq!(command.name.as_ref(), "Lathe host test: Read Buffer");
+        for field in ["command_id", "command"] {
+            let data = serde_json::json!({"extension_id": ID, (field): "read"});
+            let action = cx
+                .build_action("extension::RunCommand", Some(data))
+                .expect("keymap action");
+            assert!(command.action.partial_eq(&*action));
+        }
+        assert!(commands.next().is_none());
+        drop(commands);
+        CommandPaletteFilter::global_mut(cx).hide_namespace("extension");
+        assert_eq!(provided_commands(cx).count(), 0);
+        CommandPaletteFilter::global_mut(cx).show_namespace("extension");
+        CommandPalette::toggle(workspace, "Lathe host test: Read Buffer", window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    cx.update(|_, cx| cx.global_mut::<LatheExtensions>().running.pop())
+        .context("dispatched RunCommand")?
+        .await;
+    cx.run_until_parked();
+    let read = permissions::notification_id(ID, &[BufferRead]);
+    assert_eq!(prompts(cx).as_slice(), std::slice::from_ref(&read));
+    assert!(state.require(BufferRead).is_err());
+    assert!(state.require(UiStatus).is_err());
+    cx.run_until_parked();
+    assert_eq!(prompts(cx), [read]);
+    click("Allow", cx);
+    assert_eq!(state.require(BufferRead), Ok(()));
+    assert!(state.require(UiStatus).is_err());
+    assert_eq!(prompts(cx), [permissions::notification_id(ID, &[UiStatus])]);
+    click("Deny", cx);
+    assert!(state.require(UiStatus).is_err());
+    cx.run_until_parked();
+    assert!(prompts(cx).is_empty());
+
+    let (restarted, _requests) = cx.update(|_, cx| Permissions::new(cx));
+    restarted.load_grants(&ID.into())?;
+    assert!(restarted.grants().allows(ID, BufferRead));
+    restarted.request_permission(&ID.into(), UiStatus);
+    assert!(!restarted.awaiting_consent(ID));
+    assert!(!restarted.grants().allows(ID, UiStatus));
+
+    cx.dispatch_action(ManagePermissions);
+    cx.run_until_parked();
+    let picker = workspace
+        .read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<PermissionPicker>>(cx)
+        })
+        .context("permissions picker")?;
+    picker.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.delegate.match_count(), 2);
+        picker.set_query("active buffer", window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert!(
+        extension
+            .run_lathe_command("read".into())
+            .await
+            .expect_err("revoked")
+            .to_string()
+            .contains("permission denied")
+    );
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    assert_eq!(
+        extension
+            .run_lathe_command("read".into())
+            .await
+            .expect_err("granted stub")
+            .to_string(),
+        "not available yet"
+    );
+
+    let unload = |cx: &mut VisualTestContext| {
+        store.update(cx, |store, cx| {
+            store.wasm_extensions.clear();
+            cx.emit(extension_host::Event::ExtensionsUpdated);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(provided_commands(cx).count(), 0));
+    };
+    unload(cx);
+    assert!(extension.call(|_, _| Box::pin(async {})).await.is_err());
+    let replacement = load(ID, "test_lathe_extension.wasm").await?;
+    assert_eq!(INITIALIZATIONS.get(), 1);
+    add(replacement.clone(), cx);
+    assert!(extension.call(|_, _| Box::pin(async {})).await.is_err());
+    replacement.call(|_, _| Box::pin(async {})).await?;
+    assert_eq!(state.require(BufferRead), Ok(()));
+    unload(cx);
+    store.update(cx, |_, cx| {
+        cx.emit(extension_host::Event::ExtensionUninstalled(ID.into()))
+    });
+    state.load_grants()?;
+    assert!(state.require(BufferRead).is_err());
+    cx.run_until_parked();
+    let database = cx.update(|_, cx| KeyValueStore::global(cx));
+    assert_eq!(database.read_kvp(&key(ID))?, None);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    Ok(())
+}
+
+fn click(label: &str, cx: &mut VisualTestContext) {
+    let center = cx
+        .update(|window, _| {
+            let bounds = window
+                .last_a11y_tree_update()?
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))?
+                .1
+                .bounds()?;
+            let scale = window.scale_factor();
+            Some(point(
+                px((bounds.x0 + bounds.x1) as f32 / (2. * scale)),
+                px((bounds.y0 + bounds.y1) as f32 / (2. * scale)),
+            ))
+        })
+        .expect("notification button");
+    cx.simulate_click(center, Default::default());
+    cx.run_until_parked();
+}

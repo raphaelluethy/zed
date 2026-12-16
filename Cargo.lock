@@ -10145,6 +10145,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "lathe_extensions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "command_palette",
+ "command_palette_hooks",
+ "db",
+ "editor",
+ "extension",
+ "extension_host",
+ "fs",
+ "futures 0.3.34",
+ "gpui",
+ "gpui_tokio",
+ "lathe_extension_host",
+ "log",
+ "menu",
+ "parking_lot",
+ "paths",
+ "picker",
+ "project",
+ "release_channel",
+ "schemars 1.0.4",
+ "semver",
+ "serde",
+ "serde_json",
+ "settings",
+ "tempfile",
+ "ui",
+ "util",
+ "vim",
+ "workspace",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -23386,6 +23421,7 @@ dependencies = [
  "language_selector",
  "language_tools",
  "languages",
+ "lathe_extensions",
  "line_ending_selector",
  "log",
  "lsp_command_selector",

@@ -41,3 +41,47 @@ Check these upstream files when syncing:
   optional state to `None` in an existing test.
 
 EA1a fixes no upstream Zed bugs.
+
+## EA1b: Run commands and manage permissions {#ea1b}
+
+During initialization, a marked extension can register commands through the
+0.1 `commands` import. The palette shows `<extension name>: <title>`. Bind
+{#action extension::RunCommand} with `extension_id` and `command_id` in a
+keymap. Lathe's `command` spelling also works. The palette borrows cached
+commands from additive providers alongside window actions. Vim keeps its
+single interceptor. The palette still filters, ranks and records usage.
+
+At launch `lathe_extensions::init` registers workspace actions, stores one
+inert initializer function pointer and subscribes to `ExtensionUninstalled`.
+An extension can be uninstalled without ever loading, for example when
+`disabled_extensions` excludes it. Uninstall clears decisions immediately and
+queues one background KV delete by ID. Disabling or upgrading preserves them.
+
+The first marked load installs the hooks and command provider. Before guest
+initialization, the host loads any saved decisions for the ID off the UI thread
+if the manifest declares supported capabilities. Guest calls run on the host's
+Tokio queue through `with_bindings`. Dropping a temporary clone during
+registration must not close that queue. On unload the registry closes the old
+instance even if another caller still holds a clone.
+
+The first undecided request fails immediately so a user decision cannot block
+the extension's other calls. The notification names the extension and the
+capabilities it requested. Allow or Deny applies only to those shown. Run the
+command again after allowing it. Undeclared capabilities never prompt. Use
+{#action lathe_extensions::ManagePermissions} to toggle a loaded extension's
+declared permissions. The next call sees the change, including while the KV
+write is pending. EA1a's unported operations still return `not available yet`
+after the permission check.
+
+Upstream files to check when syncing EA1b:
+
+- `Cargo.toml` (+2/−0), `Cargo.lock` (+36/−0) and `crates/zed/Cargo.toml`
+  (+1/−0) link the UI crate only into the desktop app.
+- `crates/zed/src/main.rs` (+1/−0) registers the UI after the extension store
+  and palette. `crates/zed/src/zed.rs` (+2/−0) expects the two action namespaces.
+- `crates/command_palette_hooks/src/command_palette_hooks.rs` (+3/−0) exports
+  the provider API. `crates/command_palette/src/command_palette.rs` (+7/−0)
+  includes providers in `available_commands` for both palette modes.
+- `crates/extension_host/src/wasm_host.rs` (+19/−2) prepares marked loads,
+  retains their declarations and commands, and leaves their channel open until
+  unload. Ordinary Zed extensions keep the upstream drop behavior.

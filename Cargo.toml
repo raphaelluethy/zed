@@ -122,6 +122,7 @@ members = [
     "crates/language_tools",
     "crates/languages",
     "crates/lathe_extension_host",
+    "crates/lathe_extensions",
     "crates/line_ending_selector",
     "crates/livekit_api",
     "crates/livekit_client",
@@ -389,6 +390,7 @@ language_selector = { path = "crates/language_selector" }
 language_tools = { path = "crates/language_tools" }
 languages = { path = "crates/languages" }
 lathe_extension_host = { path = "crates/lathe_extension_host" }
+lathe_extensions = { path = "crates/lathe_extensions" }
 line_ending_selector = { path = "crates/line_ending_selector" }
 livekit_api = { path = "crates/livekit_api" }
 livekit_client = { path = "crates/livekit_client" }
