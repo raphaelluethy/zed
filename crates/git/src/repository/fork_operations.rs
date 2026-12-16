@@ -350,7 +350,17 @@ impl RealGitRepository {
                         previous_pick = git.cherry_pick_head()?;
                     }
                 }
-                let command = git.build_command(&[operation.command(), flag]);
+                let arguments = [operation.command(), flag];
+                let command = if operation == GitOperation::Rebase && flag == "--continue" {
+                    // A failed or cancelled abort can leave a rejected todo that Git
+                    // would accept under its default missingCommitsCheck setting.
+                    git.build_command_with_config(
+                        &[("rebase.missingCommitsCheck", "error")],
+                        &arguments,
+                    )
+                } else {
+                    git.build_command(&arguments)
+                };
                 git.run_operation(command, previous_pick).await
             })
             .boxed()

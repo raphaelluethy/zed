@@ -709,11 +709,41 @@ async fn failed_abort_preserves_the_rejection_and_warns_against_continue(cx: &mu
         .expect("start error");
     assert!(rejection.stderr.contains("omitted"), "{rejection}");
     fs::remove_file(repository.git_dir.join("index.lock")).expect("release index");
+    let error = repository
+        .continue_operation(operation_environment())
+        .await
+        .expect_err("must not resume a rejected todo");
+    assert!(error.to_string().contains("omitted"), "{error}");
+    assert!(repository.git_dir.join("rebase-merge/dropped").exists());
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), head);
     repository
         .abort_operation(operation_environment())
         .await
         .expect("retry abort");
     assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), head);
+}
+
+#[gpui::test]
+async fn continue_preserves_a_terminal_rebase_that_accepted_an_omission(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let included = git_command_output(path, ["rev-parse", "HEAD"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "omitted"]);
+    let editor = format!("sequence.editor=printf 'break\\npick {included}\\n' >");
+    git_command(path, ["-c", &editor, "rebase", "-i", "topic"]);
+    assert!(!repository.git_dir.join("rebase-merge/dropped").exists());
+    assert_eq!(
+        repository
+            .continue_operation(operation_environment())
+            .await
+            .expect("resume terminal rebase"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(
+        git_command_output(path, ["log", "--format=%s"]),
+        "main change\ntopic change\ninitial"
+    );
 }
 
 #[cfg(unix)]
