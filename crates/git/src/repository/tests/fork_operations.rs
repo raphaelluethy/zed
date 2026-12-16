@@ -280,6 +280,59 @@ async fn continue_commits_resolved_merge_without_editor(cx: &mut TestAppContext)
     );
 }
 
+#[gpui::test]
+async fn skip_advances_a_sequence_but_refuses_a_merge(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge(path);
+    git_command(path, ["checkout", "topic"]);
+    fs::write(path.join("tracked"), "next\n").expect("write next change");
+    git_command(path, ["commit", "-am", "next"]);
+    git_command(path, ["checkout", "main"]);
+    let commits = vec!["topic^".into(), "topic".into()];
+    assert_eq!(
+        repository
+            .cherry_pick(commits, operation_environment())
+            .await
+            .expect("first"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("second"),
+        OperationOutcome::Stopped
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "CHERRY_PICK_HEAD"]),
+        git_command_output(path, ["rev-parse", "topic"])
+    );
+    assert_eq!(
+        repository
+            .skip_operation(operation_environment())
+            .await
+            .expect("finish"),
+        OperationOutcome::Completed
+    );
+    assert_eq!(git_command_output(path, ["status", "--porcelain"]), "");
+    repository
+        .merge("topic".into(), operation_environment())
+        .await
+        .expect("merge");
+    repository
+        .skip_operation(operation_environment())
+        .await
+        .expect_err("merge cannot skip");
+    assert_eq!(
+        repository
+            .operation_in_progress()
+            .await
+            .expect("still merging"),
+        Some(GitOperation::Merge)
+    );
+}
+
 fn set_gitlink(path: &Path, commit: &str) {
     git_command(
         path,

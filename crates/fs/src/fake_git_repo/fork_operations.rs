@@ -58,6 +58,22 @@ impl ForkGitOperations for FakeGitRepository {
         })
     }
 
+    fn skip_operation(
+        &self,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.with_state_async(true, |state| {
+            let operation = state
+                .fork_operations
+                .operation_in_progress
+                .context("No Git operation in progress")?;
+            anyhow::ensure!(operation != GitOperation::Merge, "Cannot skip a merge");
+            state.fork_operations.operation_in_progress = None;
+            state.unmerged_paths.clear();
+            Ok(OperationOutcome::Completed)
+        })
+    }
+
     fn hard_reset(
         &self,
         commit: String,

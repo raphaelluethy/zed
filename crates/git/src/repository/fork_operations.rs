@@ -109,6 +109,11 @@ pub trait ForkGitOperations {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>>;
 
+    fn skip_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// Moves HEAD and resets the index and tracked worktree files to `commit`.
     fn hard_reset(
         &self,
@@ -164,6 +169,13 @@ impl ForkGitOperations for RealGitRepository {
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         self.resume_operation("--continue", environment)
+    }
+
+    fn skip_operation(
+        &self,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.resume_operation("--skip", environment)
     }
 
     fn hard_reset(
@@ -232,6 +244,10 @@ impl RealGitRepository {
                 let git = git?;
                 let operation = operation_in_progress(&git.git_directory)?
                     .context("No Git operation in progress")?;
+                anyhow::ensure!(
+                    flag != "--skip" || operation != GitOperation::Merge,
+                    "Cannot skip a merge"
+                );
                 let command = git.build_command(&[operation.command(), flag]);
                 git.run_operation(command, &environment).await
             })

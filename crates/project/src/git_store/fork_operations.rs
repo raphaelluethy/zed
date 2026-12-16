@@ -117,6 +117,18 @@ impl Repository {
         )
     }
 
+    pub fn skip_operation(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<OperationOutcome>> {
+        self.local_mutation(
+            "skip_operation",
+            "Skip Git operation step".into(),
+            cx,
+            async move |local| local.backend.skip_operation(local.environment).await,
+        )
+    }
+
     pub fn hard_reset(
         &mut self,
         commit: String,
