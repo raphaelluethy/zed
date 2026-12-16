@@ -823,13 +823,7 @@ impl ExtensionsPage {
                 .entry("Copy Author Info", None, move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
                 });
-            if ExtensionStore::global(cx)
-                .read(cx)
-                .is_dev_extension(&extension_id)
-            {
-                return menu;
-            }
-            extension_management::menu_entries(menu, &extension_id, cx)
+            extension_management::remote_menu_entries(menu, &extension_id, cx)
         })
     }
 

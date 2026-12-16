@@ -125,14 +125,7 @@ impl ExtensionCard {
         cx: &App,
     ) -> Self {
         let state = PublishedExtensionState::new(&extension.id, extension_store);
-        let disabled = matches!(
-            state,
-            PublishedExtensionState::Store(
-                ExtensionStatus::Installed(_)
-                    | ExtensionStatus::Upgrading
-                    | ExtensionStatus::Removing
-            )
-        ) && extension_management::is_disabled(&extension.id, extension_store);
+        let disabled = extension_management::is_remote_disabled(&extension.id, extension_store);
         Self::remote(extension, state, disabled, cx)
     }
 
