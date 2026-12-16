@@ -674,17 +674,15 @@ impl Editor {
 
         self.select_syntax_node_history.lsp_ranges = Default::default();
         self.select_syntax_node_history.range_refresh.take();
-        if !self.lsp_data_enabled() || !self.is_focused(window) || self.pending_rename.is_some() {
+        if !self.local_lsp_features_enabled(cx)
+            || !self.is_focused(window)
+            || self.pending_rename.is_some()
+        {
             return;
         }
-        let Some(project) = self
-            .project
-            .as_ref()
-            .filter(|project| project.read(cx).is_local())
-        else {
+        let Some(project) = self.project.clone() else {
             return;
         };
-        let project = project.clone();
 
         // Vim counts and macros rely on each expansion finishing before the next command.
         self.select_syntax_node_history.range_refresh = Some(cx.spawn(async move |editor, cx| {

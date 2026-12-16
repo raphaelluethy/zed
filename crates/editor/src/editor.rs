@@ -11462,7 +11462,8 @@ impl Editor {
         self.enable_lsp_data && self.mode().is_full()
     }
 
-    pub fn type_hierarchy_enabled(&self, cx: &App) -> bool {
+    /// Whether LSP features that only work with local language servers are available.
+    pub fn local_lsp_features_enabled(&self, cx: &App) -> bool {
         self.lsp_data_enabled()
             && self
                 .project()

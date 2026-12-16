@@ -571,7 +571,7 @@ impl EditorElement {
                 .go_to_type_definition_split(action, window, cx)
                 .detach_and_log_err(cx);
         });
-        if editor.read(cx).type_hierarchy_enabled(cx) {
+        if editor.read(cx).local_lsp_features_enabled(cx) {
             register_action(editor, window, |editor, action, window, cx| {
                 let task = editor.go_to_subtype(action, window, cx);
                 editor.detach_and_notify_err(task, window, cx);
@@ -622,11 +622,7 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_inline_values);
         register_action(editor, window, Editor::toggle_edit_predictions);
         if editor.read(cx).lsp_data_enabled() {
-            if editor
-                .read(cx)
-                .project()
-                .is_some_and(|project| project.read(cx).is_local())
-            {
+            if editor.read(cx).local_lsp_features_enabled(cx) {
                 register_action(editor, window, Editor::copy_symbol_id);
             }
             register_action(editor, window, Editor::toggle_inlay_hints);
