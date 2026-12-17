@@ -370,7 +370,9 @@ The panel refreshes every five minutes while visible. Click **Refresh Pull Reque
 
 Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.
 
-To review with a token that allows writes, place the cursor on a line and choose **Comment on line**, or click **Reply** in a thread. Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires **Submit**.
+To start a thread, place the cursor on a changed line or within three lines of a change and choose **Comment on line**. To respond to an existing thread, click **Reply**, even if the line is outside the diff.
+
+Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires a token with write access and a click on **Submit**.
 
 On GitLab, **Request changes** withdraws any approval you gave and posts a note on the merge request. **Retract** withdraws your approval and leaves existing notes in place.
 

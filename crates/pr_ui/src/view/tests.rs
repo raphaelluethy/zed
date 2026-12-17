@@ -28,10 +28,10 @@ async fn only_comment_on_diff_lines_and_context(cx: &mut TestAppContext) {
                 if request.uri().query()
                     == Some("ref=3333333333333333333333333333333333333333") =>
             {
-                json!({"sha":"5".repeat(40),"content":"MQoyCjMKNAo1CjYKNwo4CjkKMTAKMTEKMTIKMTMKMTQKMTUKMTYKMTcKMTgKMTkKMjAK","encoding":"base64"})
+                json!({"sha":"5".repeat(40),"content":"MDEKMDIKMDMKMDQKMDUKMDYKMDcKMDgKMDkKMTAKMTEKMTIKMTMKMTQKMTUKMTYKMTcKMTgKMTkKMjAK","encoding":"base64"})
             }
             "contents/numbers" => {
-                json!({"sha":"4".repeat(40),"content":"MQoyCjMKNAo1CjYKNwo4CjkKMTAKMTEKMTIKMTMKMTQKY2hhbmdlZAoxNgoxNwoxOAoxOQoyMAo=","encoding":"base64"})
+                json!({"sha":"4".repeat(40),"content":"MDEKMDIKMDMKMDQKMDUKMDYKMDcKMDgKMDkKMTAKMTEKMTIKMTMKMTQKY2hhbmdlZAoxNgoxNwoxOAoxOQoyMAo=","encoding":"base64"})
             }
             _ => panic!("unexpected request {path}"),
         };
