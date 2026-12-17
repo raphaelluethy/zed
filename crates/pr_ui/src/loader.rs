@@ -21,7 +21,7 @@ const ACCOUNTS: &str = "pull_request_panel.accounts";
 
 pub(super) struct Target {
     provider: Arc<dyn GitHostingProvider + Send + Sync>,
-    remote: ParsedGitRemote,
+    pub remote: ParsedGitRemote,
     pub origin: SharedString,
     pub label: SharedString,
 }
@@ -137,10 +137,10 @@ impl Target {
 
 #[derive(Clone)]
 pub(super) struct Session {
-    target: Arc<Target>,
+    pub target: Arc<Target>,
     pub login: SharedString,
-    token: Arc<Zeroizing<String>>,
-    client: Arc<dyn http_client::HttpClient>,
+    pub token: Arc<Zeroizing<String>>,
+    pub client: Arc<dyn http_client::HttpClient>,
 }
 
 impl Session {

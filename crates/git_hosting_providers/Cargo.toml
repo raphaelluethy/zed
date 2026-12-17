@@ -15,6 +15,7 @@ doctest = false
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 futures.workspace = true
 git.workspace = true
 gpui.workspace = true

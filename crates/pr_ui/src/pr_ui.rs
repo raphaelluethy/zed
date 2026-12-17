@@ -2,6 +2,7 @@ mod connect;
 mod loader;
 #[cfg(test)]
 mod tests;
+mod view;
 
 use fs::Fs;
 use git::pull_requests::StateFilter;
@@ -292,15 +293,47 @@ impl PullRequestPanel {
             State::Ready(rows) if rows.is_empty() => ("No matching pull requests.".into(), None),
             State::Ready(rows) => {
                 let loader = loader.clone();
+                let workspace = self.workspace.clone();
                 return uniform_list("pull-requests", rows.len(), move |range, _, cx| {
                     loader.update(cx, |loader, cx| loader.load_checks(range.clone(), cx));
-                    let State::Ready(rows) = &loader.read(cx).state else {
+                    let state = loader.read(cx);
+                    let (State::Ready(rows), Some(session)) = (&state.state, &state.session) else {
                         return Vec::new();
                     };
                     rows.get(range)
                         .unwrap_or_default()
                         .iter()
-                        .map(render_row)
+                        .map(|row| {
+                            let number = row.summary.pull_request.number;
+                            let session = session.clone();
+                            let workspace = workspace.clone();
+                            render_row(row)
+                                .id(number as usize)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            let languages =
+                                                workspace.project().read(cx).languages().clone();
+                                            let view = cx.new(|cx| {
+                                                view::PullRequestView::new(
+                                                    session.clone(),
+                                                    number,
+                                                    languages,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                            workspace.add_item_to_center(
+                                                Box::new(view),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                })
+                        })
                         .collect()
                 })
                 .size_full()

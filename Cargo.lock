@@ -7148,6 +7148,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures 0.3.34",
  "git",
  "gpui",
@@ -14411,6 +14412,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-lock",
+ "buffer_diff",
  "credentials_provider",
  "db",
  "editor",
@@ -14419,7 +14421,9 @@ dependencies = [
  "git_hosting_providers",
  "gpui",
  "gpui_http_client",
+ "language",
  "menu",
+ "multi_buffer",
  "project",
  "serde_json",
  "settings",

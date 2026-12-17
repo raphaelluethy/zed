@@ -209,6 +209,24 @@ pub trait PullRequestHost: Send + Sync {
         client: &dyn HttpClient,
     ) -> Result<PullRequestDetail>;
 
+    async fn merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Oid>;
+
+    /// Return the immutable blob ID and UTF-8 contents at the given commit.
+    async fn file_content(
+        &self,
+        remote: &ParsedGitRemote,
+        revision: Oid,
+        path: &RepoPath,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<(Oid, String)>;
+
     async fn pull_request_files(
         &self,
         remote: &ParsedGitRemote,

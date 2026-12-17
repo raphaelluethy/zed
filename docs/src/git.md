@@ -366,6 +366,8 @@ Zed stores the token on your computer, even for remote projects. Use **Open**, *
 
 The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If GitHub rate limits requests, the panel waits before retrying.
 
+Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.
+
 In the Settings Editor, go to **Panels > Pull Request Panel** to change the dock, default width or status bar button. The corresponding `settings.json` key is `pull_request_panel`.
 
 ## Git Integrations

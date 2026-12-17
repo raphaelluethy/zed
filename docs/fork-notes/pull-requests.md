@@ -82,3 +82,12 @@ panel shares four request slots across sections. Rows load checks when the
 list renders them. Hiding the panel cancels those reads too. Upstream changes:
 `Cargo.lock` records the shared semaphore dependency and `docs/src/git.md`
 describes the controls.
+
+## PR3a: Review tab
+
+The view loads the file list and compares one selected file at a time with
+Zed's `BufferDiff`. GitHub's compare endpoint supplies the merge base. Each
+tab caches up to 16 blobs by SHA and 64 path lookups. The view owns the tasks
+so closing the tab cancels downloads. `crates/git_hosting_providers/Cargo.toml`
+adds the workspace base64 decoder for file contents. `Cargo.lock` records
+the dependencies and `docs/src/git.md` describes the tab.

@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{AsyncReadExt, try_join};
 use git::{
     GitHostingProvider, Oid, ParsedGitRemote, PullRequest,
@@ -530,6 +531,64 @@ impl PullRequestHost for Github {
                 .zip(detail.deletions)
                 .map(|(added, deleted)| DiffStat { added, deleted }),
         })
+    }
+
+    async fn merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Oid> {
+        #[derive(Deserialize)]
+        struct Comparison {
+            merge_base_commit: HeadSha,
+        }
+        let api = GithubApi::new(self, token, client)?;
+        let base = detail.base_sha.context("Missing target commit")?;
+        let url = api.repository(
+            remote,
+            &format!("compare/{base}...{}?per_page=1", detail.head_sha),
+        )?;
+        let (comparison, _, _) = api.get::<Comparison>(&url, None).await?;
+        comparison
+            .merge_base_commit
+            .sha
+            .context("Missing merge base")
+    }
+
+    async fn file_content(
+        &self,
+        remote: &ParsedGitRemote,
+        revision: Oid,
+        path: &RepoPath,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<(Oid, String)> {
+        #[derive(Deserialize)]
+        struct Content {
+            sha: Oid,
+            encoding: String,
+            content: String,
+        }
+        let api = GithubApi::new(self, token, client)?;
+        let mut url = api.repository(remote, "contents/")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid API URL"))?
+            .pop_if_empty()
+            .extend(path.as_unix_str().split('/'));
+        url.query_pairs_mut()
+            .append_pair("ref", &revision.to_string());
+        let (file, _, _) = api.get::<Content>(&url, None).await?;
+        ensure!(
+            file.encoding == "base64",
+            "File too large for the GitHub contents API"
+        );
+        let bytes = STANDARD.decode(file.content.replace(['\r', '\n'], ""))?;
+        Ok((
+            file.sha,
+            String::from_utf8(bytes).context("Not a UTF-8 file")?,
+        ))
     }
 
     async fn pull_request_files(

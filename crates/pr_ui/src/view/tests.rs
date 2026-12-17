@@ -1,0 +1,78 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use gpui::TestAppContext;
+use http_client::{AsyncBody, FakeHttpClient, Response, http::header};
+use serde_json::json;
+
+use super::*;
+use crate::tests::{connect, open, setup};
+
+#[gpui::test]
+async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
+    let reads = Arc::new(AtomicUsize::default());
+    let client = FakeHttpClient::create({
+        let reads = reads.clone();
+        move |request| {
+            let reads = reads.clone();
+            async move {
+                assert_eq!(request.method(), "GET");
+                let mut response = Response::builder();
+                let path = request.uri().path().trim_start_matches("/repos/org/app/");
+                let body = match path {
+                    "/user" => json!({"login":"alice"}),
+                    "pulls" => json!([]),
+                    "pulls/5" => {
+                        json!({"number":5,"title":"Rename","state":"open","updated_at":"today","created_at":"yesterday","html_url":"https://github.com/org/app/pull/5","base":{"ref":"main","sha":"1".repeat(40)},"head":{"ref":"topic","sha":"2".repeat(40)}})
+                    }
+                    path if path.starts_with("compare/") => {
+                        json!({"merge_base_commit":{"sha":"3".repeat(40)}})
+                    }
+                    "pulls/5/files" if request.uri().query() == Some("page=2") => {
+                        json!([{"filename":"other","sha":"4".repeat(40),"status":"added","additions":1,"deletions":0}])
+                    }
+                    "pulls/5/files" => {
+                        response=response.header(header::LINK,"<https://api.github.com/repos/org/app/pulls/5/files?page=2>; rel=\"next\"");
+                        json!([{"filename":"a/new","previous_filename":"a/old","status":"renamed","sha":"4".repeat(40),"additions":1,"deletions":1}])
+                    }
+                    "contents/a/old" => {
+                        assert_eq!(
+                            request.uri().query(),
+                            Some("ref=3333333333333333333333333333333333333333")
+                        );
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        json!({"sha":"5".repeat(40),"content":"b2xkCg==","encoding":"base64"})
+                    }
+                    "contents/a/new" => {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        json!({"sha":"4".repeat(40),"content":"bmV3Cg==","encoding":"base64"})
+                    }
+                    _ => panic!("unexpected request {path}"),
+                };
+                Ok(response.body(AsyncBody::from(body.to_string()))?)
+            }
+        }
+    });
+    let (workspace, panel, cx) =
+        setup("git@github.com:org/app.git", client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    let view = workspace.update_in(cx, |workspace, window, cx| {
+        let session = loader.read(cx).session.clone().expect("connected");
+        let languages = workspace.project().read(cx).languages().clone();
+        let view = cx.new(|cx| PullRequestView::new(session, 5, languages, window, cx));
+        workspace.add_item_to_center(Box::new(view.clone()), window, cx);
+        view
+    });
+    cx.run_until_parked();
+    for (index, expected) in [(0, "old\nnew\n"), (1, "new\n"), (0, "old\nnew\n")] {
+        view.update_in(cx, |view, window, cx| view.select(index, window, cx));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.error, None);
+            let editor = view.editor.as_ref().expect("file diff").read(cx);
+            assert!(editor.read_only(cx));
+            assert_eq!(editor.text(cx), expected);
+        });
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+}

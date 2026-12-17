@@ -22,7 +22,7 @@ use super::*;
 const REMOTE: &str = "git@github.com:octo/tools.git";
 const TOKEN_KEY: &str = "zed-pull-requests:https://github.com/alice";
 
-async fn setup<'a>(
+pub(super) async fn setup<'a>(
     remote: &str,
     client: Arc<dyn HttpClient>,
     credentials: Arc<FakeCredentialsProvider>,
@@ -66,7 +66,7 @@ async fn setup<'a>(
     (workspace, panel, cx)
 }
 
-fn open(
+pub(super) fn open(
     workspace: &Entity<Workspace>,
     panel: &Entity<PullRequestPanel>,
     cx: &mut VisualTestContext,
@@ -89,7 +89,7 @@ fn show_connect(panel: &Entity<PullRequestPanel>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn connect(panel: &Entity<PullRequestPanel>, token: &str, cx: &mut VisualTestContext) {
+pub(super) fn connect(panel: &Entity<PullRequestPanel>, token: &str, cx: &mut VisualTestContext) {
     show_connect(panel, cx);
     cx.simulate_input(token);
     cx.dispatch_action(menu::Confirm);
