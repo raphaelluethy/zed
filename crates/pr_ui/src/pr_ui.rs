@@ -1,5 +1,6 @@
 mod connect;
 mod loader;
+mod rollup;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -292,52 +293,84 @@ impl PullRequestPanel {
             State::Failed(error) => (error.clone(), None),
             State::Ready(rows) if rows.is_empty() => ("No matching pull requests.".into(), None),
             State::Ready(rows) => {
-                let loader = loader.clone();
-                let workspace = self.workspace.clone();
-                return uniform_list("pull-requests", rows.len(), move |range, _, cx| {
-                    loader.update(cx, |loader, cx| loader.load_checks(range.clone(), cx));
-                    let state = loader.read(cx);
-                    let (State::Ready(rows), Some(session)) = (&state.state, &state.session) else {
-                        return Vec::new();
-                    };
-                    rows.get(range)
-                        .unwrap_or_default()
-                        .iter()
-                        .map(|row| {
-                            let number = row.summary.pull_request.number;
-                            let session = session.clone();
-                            let workspace = workspace.clone();
-                            render_row(row)
-                                .id(number as usize)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(cx.theme().colors().element_hover))
-                                .on_click(move |_, window, cx| {
-                                    if let Some(workspace) = workspace.upgrade() {
-                                        workspace.update(cx, |workspace, cx| {
-                                            let languages =
-                                                workspace.project().read(cx).languages().clone();
-                                            let view = cx.new(|cx| {
-                                                view::PullRequestView::new(
-                                                    session.clone(),
-                                                    number,
-                                                    languages,
+                let login = loader
+                    .read(cx)
+                    .session
+                    .as_ref()
+                    .map(|session| &session.login);
+                let own = rows.partition_point(|row| row.summary.author.as_ref() == login);
+                let list = |start: usize, len: usize, authored: bool| {
+                    let loader = loader.clone();
+                    let workspace = self.workspace.clone();
+                    uniform_list(("pull-requests", start), len, move |range, _, cx| {
+                        let range = start + range.start..start + range.end;
+                        loader.update(cx, |loader, cx| loader.load_metadata(range.clone(), cx));
+                        let state = loader.read(cx);
+                        let (State::Ready(rows), Some(session)) = (&state.state, &state.session)
+                        else {
+                            return Vec::new();
+                        };
+                        rows.get(range)
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|row| {
+                                let number = row.summary.pull_request.number;
+                                let session = session.clone();
+                                let workspace = workspace.clone();
+                                render_row(row, authored)
+                                    .id(number as usize)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(workspace) = workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                let languages = workspace
+                                                    .project()
+                                                    .read(cx)
+                                                    .languages()
+                                                    .clone();
+                                                let view = cx.new(|cx| {
+                                                    view::PullRequestView::new(
+                                                        session.clone(),
+                                                        number,
+                                                        languages,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                                workspace.add_item_to_center(
+                                                    Box::new(view),
                                                     window,
                                                     cx,
-                                                )
+                                                );
                                             });
-                                            workspace.add_item_to_center(
-                                                Box::new(view),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })
-                        })
-                        .collect()
-                })
-                .size_full()
-                .into_any_element();
+                                        }
+                                    })
+                            })
+                            .collect()
+                    })
+                    .size_full()
+                };
+                let header = |label: &'static str| {
+                    div()
+                        .ml_3()
+                        .child(Label::new(label).size(LabelSize::Small).color(Color::Muted))
+                };
+                return v_flex()
+                    .size_full()
+                    .when(own > 0, |this| {
+                        this.child(header("Your pull requests"))
+                            .child(list(0, own, true).when(own < rows.len(), |this| {
+                                this.h(rems(own as f32 * 5.))
+                                    .max_h(gpui::relative(0.5))
+                                    .flex_none()
+                            }))
+                    })
+                    .when(own < rows.len(), |this| {
+                        this.when(own > 0, |this| this.child(header("Other pull requests")))
+                            .child(list(own, rows.len() - own, false).flex_1().min_h_0())
+                    })
+                    .into_any_element();
             }
         };
         v_flex()
@@ -361,7 +394,7 @@ impl PullRequestPanel {
     }
 }
 
-fn render_row(row: &Row) -> Div {
+fn render_row(row: &Row, authored: bool) -> Div {
     v_flex()
         .w_full()
         .px_3()
@@ -396,6 +429,19 @@ fn render_row(row: &Row) -> Div {
                     )
                 }),
         )
+        .when(authored, |this| {
+            let text = match &row.reviewers {
+                Some(Ok(reviewers)) => reviewers.clone(),
+                Some(Err(_)) => "Reviewers unavailable".into(),
+                None => "Loading reviewers…".into(),
+            };
+            this.child(
+                div()
+                    .id("reviewers")
+                    .tooltip(Tooltip::text(text.clone()))
+                    .child(Label::new(text).size(LabelSize::Small).truncate()),
+            )
+        })
 }
 
 struct Resize(gpui::EntityId);

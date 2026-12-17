@@ -138,6 +138,7 @@ async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext
         let mut response = Response::builder();
         let body = match request.uri().path() {
             "/user" => json!({"login":"alice"}),
+            "/search/issues" => json!({"items":[],"incomplete_results":false}),
             "/repos/octo/studio/pulls" => {
                 json!([{"number":9,"title":"Studio","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}])
             }
@@ -187,6 +188,56 @@ async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext
         );
         assert_eq!(second.summary.title, "Tools");
     });
+}
+
+#[gpui::test]
+async fn reviewers_of_own_pull_requests(cx: &mut TestAppContext) {
+    let reads = Arc::new(AtomicUsize::default());
+    let version = Arc::new(AtomicUsize::default());
+    let client = FakeHttpClient::create({
+        let reads = reads.clone();
+        let version = version.clone();
+        move |request| {
+            let reads = reads.clone();
+            let version = version.load(Ordering::SeqCst);
+            async move {
+                let data = match request.uri().path() {
+                    "/user" => json!({"login":"alice"}),
+                    "/repos/octo/tools/pulls" => json!([
+                        {"number":8,"title":"Other","state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/8"},
+                        {"number":7,"title":"Own","state":"open","user":{"login":"alice"},"updated_at":version.to_string(),"html_url":"https://github.com/octo/tools/pull/7"}]),
+                    "/repos/octo/tools/pulls/7/reviews" => {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        json!([{"id":2,"user":{"login":"bob"},"state":"CHANGES_REQUESTED"},{"id":3,"user":{"login":"bob"},"state":"APPROVED"}])
+                    }
+                    "/repos/octo/tools/pulls/7/requested_reviewers" => {
+                        json!({"teams":[{"slug":"team"}],"users":[]})
+                    }
+                    path => panic!("Unexpected request {path}"),
+                };
+                Ok(Response::new(AsyncBody::from(data.to_string())))
+            }
+        }
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    for update in [0, 1] {
+        version.store(update, Ordering::SeqCst);
+        loader.update(cx, |loader, cx| loader.refresh(None, cx));
+        cx.run_until_parked();
+        loader.read_with(cx, |loader, _| {
+            let State::Ready(rows) = &loader.state else {
+                panic!("expected pull requests")
+            };
+            assert_eq!(
+                rows.first()
+                    .and_then(|row| row.reviewers.as_ref()?.as_deref().ok()),
+                Some("@team Pending · bob ✓")
+            );
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1 + update);
+    }
 }
 
 #[gpui::test]

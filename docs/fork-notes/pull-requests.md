@@ -115,3 +115,11 @@ lets delegates opt into checkboxes and plain-click toggling (+9/−2 production
 lines, +14 test lines). Other pickers keep
 their existing click behavior. `Cargo.lock` records the picker dependency and
 `docs/src/git.md` describes the actions.
+
+## PR6: Your pull requests
+
+Each section puts the signed-in author's rows first. When the repository has
+more pages, the loader also queries by author. Visible rows load reviewers
+through the same four slots as checks. A refresh reuses up to 100 summaries
+for the same login, pull request number and `updated_at`. No upstream hooks
+changed.

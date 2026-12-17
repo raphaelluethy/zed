@@ -198,6 +198,7 @@ pub(super) struct Row {
     pub summary: PullRequestSummary,
     pub metadata: SharedString,
     pub checks: Option<(SharedString, ui::Color)>,
+    pub reviewers: Option<Result<SharedString>>,
     task: Option<Task<()>>,
 }
 
@@ -213,6 +214,7 @@ impl From<PullRequestSummary> for Row {
             metadata: format!("#{} · {author} · {state}", summary.pull_request.number).into(),
             summary,
             checks: None,
+            reviewers: None,
             task: None,
         }
     }
@@ -372,7 +374,7 @@ impl Loader {
         }
     }
 
-    pub fn load_checks(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+    pub fn load_metadata(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
         let (Some(session), State::Ready(rows)) = (&self.session, &mut self.state) else {
             return;
         };
@@ -383,29 +385,46 @@ impl Loader {
             let Some(row) = rows.get_mut(index) else {
                 continue;
             };
-            let Some(sha) = row.summary.head_sha else {
-                continue;
-            };
-            if row.task.is_some() || row.checks.is_some() {
+            let sha = row.summary.head_sha.filter(|_| row.checks.is_none());
+            let number = row.summary.pull_request.number;
+            let authored =
+                row.summary.author.as_ref() == Some(&session.login) && row.reviewers.is_none();
+            if row.task.is_some() || (!authored && sha.is_none()) {
                 continue;
             }
             let session = session.clone();
             let limit = self.limit.clone();
             row.task = Some(cx.spawn(async move |this, cx| {
-                let checks = cx
+                let (checks, reviewers) = cx
                     .background_spawn(async move {
                         let _permit = limit.acquire().await;
-                        session.checks(sha).await
+                        let reviewers = if authored {
+                            Some(session.reviewers(number).await)
+                        } else {
+                            None
+                        };
+                        let checks = match sha {
+                            Some(sha) => session.checks(sha).await.unwrap_or_else(|_| {
+                                Some(("Checks unavailable".into(), ui::Color::Muted))
+                            }),
+                            None => None,
+                        };
+                        (checks, reviewers)
                     })
                     .await;
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
                         if let State::Ready(rows) = &mut this.state
-                            && let Some(row) = rows.get_mut(index)
+                            && let Some(row) = rows
+                                .iter_mut()
+                                .find(|row| row.summary.pull_request.number == number)
                         {
-                            row.checks = checks.unwrap_or_else(|_| {
-                                Some(("Checks unavailable".into(), ui::Color::Muted))
-                            });
+                            if sha.is_some() {
+                                row.checks = checks;
+                            }
+                            if authored {
+                                row.reviewers = reviewers;
+                            }
                             cx.notify();
                         }
                     });
@@ -453,7 +472,7 @@ impl Loader {
                     return Ok(None);
                 };
                 cx.background_spawn(async move {
-                    let page = session
+                    let mut page = session
                         .host()?
                         .list_pull_requests(
                             &session.target.remote,
@@ -463,6 +482,25 @@ impl Loader {
                             session.client.as_ref(),
                         )
                         .await?;
+                    // On smaller repositories the first page already contains every authored PR.
+                    if !append
+                        && page.next_page.is_some()
+                        && let Ok(own) = session
+                            .host()?
+                            .list_pull_requests(
+                                &session.target.remote,
+                                &PullRequestFilter {
+                                    author: Some(session.login.clone()),
+                                    ..filter
+                                },
+                                None,
+                                Some(&session.token),
+                                session.client.as_ref(),
+                            )
+                            .await
+                    {
+                        page.items.extend(own.items);
+                    }
                     Ok(Some((session, page)))
                 })
                 .await
@@ -491,14 +529,24 @@ impl Loader {
         self.state = match result {
             Ok(None) => State::Disconnected,
             Ok(Some((session, page))) => {
-                let mut rows = if append
-                    && previous.is_some_and(|old| old.login == session.login)
+                let mut rows = if previous.is_some_and(|old| old.login == session.login)
                     && let State::Ready(rows) = &mut self.state
                 {
                     std::mem::take(rows)
                 } else {
                     Vec::new()
                 };
+                let mut cached = std::collections::BTreeMap::new();
+                if !append {
+                    for row in rows.drain(..).take(100) {
+                        if let Some(reviewers) = row.reviewers.filter(Result::is_ok) {
+                            cached.insert(
+                                (row.summary.pull_request.number, row.summary.updated_at),
+                                reviewers,
+                            );
+                        }
+                    }
+                }
                 let mut numbers = rows
                     .iter()
                     .map(|row| row.summary.pull_request.number)
@@ -507,8 +555,16 @@ impl Loader {
                     page.items
                         .into_iter()
                         .filter(|item| numbers.insert(item.pull_request.number))
-                        .map(Row::from),
+                        .map(|item| {
+                            let reviewers =
+                                cached.remove(&(item.pull_request.number, item.updated_at.clone()));
+                            Row {
+                                reviewers,
+                                ..Row::from(item)
+                            }
+                        }),
                 );
+                rows.sort_by_key(|row| row.summary.author.as_ref() != Some(&session.login));
                 self.session = Some(session);
                 self.next = page.next_page;
                 State::Ready(rows)
