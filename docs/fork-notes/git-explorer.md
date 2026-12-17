@@ -133,3 +133,14 @@ namespace. Check for a name collision if upstream adds an action with that name.
 - `crates/settings/src/vscode_import.rs` leaves these settings at their defaults
   when importing a VS Code configuration.
 - `docs/src/git.md` describes the panel, dock and initial size.
+
+## GE7: Explorer context menus {#ge7-explorer-context-menus}
+
+Explorer builds the menu on right-click. It passes the exact local or remote
+branch to `GitMenu::branch_entries` in `branch_context_menu.rs`, dispatches the
+worktree picker's actions and uses the existing stash operations. It looks up
+the stash by object ID again after confirmation because new stashes change the
+indices. Guests can copy names, paths and messages and view stash diffs.
+
+The only upstream files touched are `docs/src/git.md` for the menu actions
+and `README.md` for the Git Panel credits. All Rust changes are in Explorer.

@@ -48,6 +48,8 @@ Open **Explorer** next to **History** in the Git Panel to browse the active repo
 
 Click a branch to reveal its latest commit in the Git Graph without checking it out. Focus stays in Explorer so you can keep browsing. Click a [worktree](#git-worktrees) to switch to it or a [stash](#stash-diff-view) to view its diff. Guests in a shared project can't switch worktrees.
 
+Right-click a branch for the same actions as in the Git Graph. Right-click a worktree to open it in a new window or copy its path. Right-click a stash to apply, pop, or drop it. **Apply** keeps the stash. **Pop** removes it after applying it successfully. **Drop** removes it without applying it and asks for confirmation first.
+
 Use the up and down arrows to move between rows, left and right to collapse and expand folders, and {#kb menu::Confirm} to open a row. The filter matches parts of full branch names, worktree paths, and stash messages, even inside collapsed folders. Clear the filter to return to the tree.
 
 ### Configuration

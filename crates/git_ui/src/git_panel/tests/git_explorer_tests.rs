@@ -30,6 +30,46 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
     draw_panel_frames(cx);
 }
 
+fn right_click(selector: &'static str, cx: &mut VisualTestContext) {
+    let position = cx.debug_bounds(selector).expect("visible row").center();
+    cx.simulate_mouse_down(position, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(position, MouseButton::Right, Modifiers::none());
+    draw_panel_frames(cx);
+}
+
+fn topic_branch() -> Branch {
+    let mut topic = branch("refs/heads/topic");
+    topic.most_recent_commit = Some(CommitSummary {
+        sha: "1".repeat(40).into(),
+        author_name: "user".into(),
+        subject: "first".into(),
+        has_parent: false,
+        commit_timestamp: 1,
+    });
+    topic
+}
+
+#[gpui::test]
+async fn explorer_menu_checks_out_the_clicked_branch(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
+    let cx = &mut cx;
+    let repository = project
+        .read_with(cx, |project, cx| project.active_repository(cx))
+        .expect("repository");
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(vec![topic_branch()], cx)
+    });
+    open_explorer(&workspace, &panel, cx);
+    right_click("git-explorer-row-1", cx);
+    click("MENU_ITEM-Check Out Branch", cx);
+    fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
+        assert_eq!(state.current_branch_name.as_deref(), Some("topic"));
+    })
+    .expect("checkout");
+}
+
 #[gpui::test]
 async fn explorer_actions_leave_hidden_changes_alone(cx: &mut TestAppContext) {
     init_test(cx);
@@ -143,14 +183,7 @@ async fn rebuilding_preserves_branch_selection(cx: &mut TestAppContext) {
     let repository = project
         .read_with(cx, |project, cx| project.active_repository(cx))
         .expect("repository");
-    let mut topic = branch("refs/heads/topic");
-    topic.most_recent_commit = Some(CommitSummary {
-        sha: "1".repeat(40).into(),
-        author_name: "user".into(),
-        subject: "first".into(),
-        has_parent: false,
-        commit_timestamp: 1,
-    });
+    let mut topic = topic_branch();
     repository.update(cx, |repository, cx| {
         repository.set_branch_list_for_test(vec![topic.clone()], cx)
     });
@@ -651,6 +684,10 @@ async fn stash_click_opens_diff_and_worktree_click_switches_workspace(cx: &mut T
     cx.dispatch_action(Deploy::find());
     cx.simulate_input("draft");
     draw_panel_frames(cx);
+    right_click("git-explorer-row-0", cx);
+    click("MENU_ITEM-Drop Stash…", cx);
+    cx.simulate_prompt_answer("Cancel");
+    draw_panel_frames(cx);
     click("git-explorer-row-0", cx);
     cx.update(|window, cx| {
         let view = workspace
@@ -664,6 +701,14 @@ async fn stash_click_opens_diff_and_worktree_click_switches_workspace(cx: &mut T
     cx.dispatch_action(Deploy::find());
     cx.simulate_input("topic");
     draw_panel_frames(cx);
+    right_click("git-explorer-row-0", cx);
+    click("MENU_ITEM-Copy Worktree Path", cx);
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(path!("/root/topic"))
+    );
     click("git-explorer-row-0", cx);
     multi_workspace.read_with(cx, |multi_workspace, cx| {
         let active = multi_workspace.workspace();
