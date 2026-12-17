@@ -47,7 +47,7 @@ impl Axis {
 impl<H: GraphHost> CodeGraph<H> {
     pub(super) fn table(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors();
-        let active = self.hovered.or(self.selected);
+        let active = self.selected;
         let cell = |value: &str, header: bool, linked: bool| {
             div().min_w_0().flex_1().px_2().py_1p5().child(
                 Label::new(value.to_owned())
@@ -100,7 +100,7 @@ impl<H: GraphHost> CodeGraph<H> {
         let colors = cx.theme().colors();
         let accent = Color::Accent.color(cx);
         let line = self.graph.kind == Kind::Line;
-        let active = self.hovered.or(self.selected);
+        let active = self.selected;
         let graph = &self.graph;
         let x = Axis::range(graph.nodes.iter().filter_map(|node| node.x_value));
         let y = Axis::range(graph.nodes.iter().filter_map(|node| node.value));

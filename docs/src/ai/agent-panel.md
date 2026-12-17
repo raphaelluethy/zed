@@ -85,7 +85,7 @@ Ask “Map how checkout decides whether delivery is free. Link each step to its 
 
 The built-in Ask and Write profiles include `render_code_graph`. You can also enable it in a custom profile. [Compatible external agents](./external-agents.md#interactive-graphs) receive the same tool through MCP. Existing Mermaid blocks still render.
 
-Hover over a node to highlight its connections. Drag the background to pan, use **−** and **+** to zoom, or click the percentage to fit the graph to the available width.
+Click a linked node to open its file. Drag the background to pan, use **−** and **+** to zoom, or click the percentage to fit the graph to the available width.
 
 Choose **Open Graph in Tab** to explore the map in the editor. From a graph or Agent tab, click a linked node to switch to its file and line in the same pane. Use the **Back** arrow to return to the map with your selection and zoom intact. The default editor shortcuts are Ctrl+Alt+Minus on Linux, Alt+Left on Windows and Ctrl+Minus on macOS. If the Agent Panel is docked, it stays visible while the file opens in the editor.
 

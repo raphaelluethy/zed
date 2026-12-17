@@ -9,7 +9,7 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ### Interactive code graphs
 
-Ask “Map the dependencies behind this feature and link each step to its source.” The built-in Ask and Write profiles and compatible ACP agents share the `render_code_graph` tool. Hover over a step to highlight its connections.
+Ask “Map the dependencies behind this feature and link each step to its source.” The built-in Ask and Write profiles and compatible ACP agents share the `render_code_graph` tool.
 
 Choose **Open Graph in Tab** to pan and zoom in the editor. Click a linked step to jump to its file and line in the same pane. Use the **Back** arrow to return to the map. You can also click linked table rows, bars and points on line or scatter plots. The [dynamic_ui crate](./crates/dynamic_ui) renders graphs, charts and tables natively in GPUI.
 

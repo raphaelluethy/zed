@@ -109,7 +109,6 @@ pub struct CodeGraph<H: GraphHost> {
     focus: FocusHandle,
     origin: Option<GraphOrigin<H>>,
     nav_history: Option<ItemNavHistory>,
-    hovered: Option<usize>,
     selected: Option<usize>,
     error: Option<SharedString>,
     zoom: Option<f32>,
@@ -210,7 +209,6 @@ impl<H: GraphHost> CodeGraph<H> {
             focus: cx.focus_handle(),
             origin,
             nav_history: None,
-            hovered: None,
             selected: None,
             error: None,
             zoom: None,
@@ -264,7 +262,6 @@ impl<H: GraphHost> CodeGraph<H> {
         } else {
             Some(cx.entity_id())
         };
-        self.hovered = None;
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<()> = async {
@@ -432,17 +429,6 @@ impl<H: GraphHost> CodeGraph<H> {
             })
             .aria_label(tooltip.clone())
             .tooltip(Tooltip::text(tooltip))
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                let next = if *hovered {
-                    Some(index)
-                } else {
-                    this.hovered.filter(|old| *old != index)
-                };
-                if this.hovered != next {
-                    this.hovered = next;
-                    cx.notify();
-                }
-            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -492,7 +478,7 @@ impl<H: GraphHost> CodeGraph<H> {
             .gap_1()
             .children(self.graph.nodes.iter().enumerate().map(|(index, node)| {
                 let location = node.location();
-                let active = self.hovered.or(self.selected) == Some(index);
+                let active = self.selected == Some(index);
                 let value = node.value.unwrap_or_default();
                 let fraction = if maximum > 0. {
                     (value / maximum) as f32
@@ -558,7 +544,7 @@ impl<H: GraphHost> CodeGraph<H> {
     }
 
     fn node(&self, index: usize, node: &Node, scale: f32, cx: &Context<Self>) -> impl IntoElement {
-        let focus = self.hovered.or(self.selected);
+        let focus = self.selected;
         let active = focus == Some(index);
         let neighbor = focus.is_some_and(|other| {
             self.graph.edges.iter().any(|edge| {
@@ -641,7 +627,7 @@ impl<H: GraphHost> CodeGraph<H> {
     }
 
     fn diagram(&self, scale: f32, cx: &Context<Self>) -> impl IntoElement {
-        let focus = self.hovered.or(self.selected);
+        let focus = self.selected;
         let graph = self.graph.clone();
         let colors = cx.theme().colors();
         let accent = Color::Accent.color(cx);
