@@ -158,14 +158,14 @@ impl Changes {
             files.extend(page.items);
             cursor = page.next_page;
             if cursor.is_none() {
-                let (threads, comment_error) =
-                    match comments::load(&session, number, &mut files).await {
-                        Ok(threads) => (threads, None),
-                        Err(error) => (
-                            Default::default(),
-                            Some(format!("Could not load comments: {error}").into()),
-                        ),
-                    };
+                let (threads, comment_error) = match comments::load(&session, number).await {
+                    Ok(threads) => (threads, None),
+                    Err(error) => (
+                        Default::default(),
+                        Some(format!("Could not load comments: {error}").into()),
+                    ),
+                };
+                comments::include_files(&threads, &mut files);
                 let mut changes = Self {
                     detail,
                     base,

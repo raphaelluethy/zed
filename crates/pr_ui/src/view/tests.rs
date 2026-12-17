@@ -85,6 +85,9 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
             let response_gate = response_gate.clone();
             async move {
                 if request.method() == "POST" {
+                    if request.uri().path() == "/repos/org/app/pulls/5/comments/7/replies" {
+                        return Ok(Response::new(AsyncBody::from("{}")));
+                    }
                     assert_eq!(request.uri().path(), "/repos/org/app/pulls/5/reviews");
                     assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer sample");
                     writes.fetch_add(1, Ordering::SeqCst);
@@ -112,6 +115,11 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                         json!({"number":5,"title":"Rename","state":"open","updated_at":"today","created_at":"yesterday","html_url":"https://github.com/org/app/pull/5","base":{"ref":"main","sha":"1".repeat(40)},"head":{"ref":"topic","sha":"2".repeat(40)}})
                     }
                     path if path.starts_with("compare/") => {
+                        assert_eq!(
+                            reads.load(Ordering::SeqCst),
+                            0,
+                            "writes must not reload the diff"
+                        );
                         json!({"merge_base_commit":{"sha":"3".repeat(40)}})
                     }
                     "pulls/5/files" if request.uri().query() == Some("page=2") => {
@@ -209,6 +217,14 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
     view.update_in(cx, |view, window, cx| {
         view.comment(window, cx);
         assert!(view.composer.is_none());
+        view.compose(ReviewAction::Reply("7".into()), window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Reply");
+    view.update_in(cx, PullRequestView::submit);
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        assert_eq!(view.message.as_deref(), Some("Submitted"));
         view.compose(ReviewAction::Approve, window, cx)
     });
     cx.run_until_parked();

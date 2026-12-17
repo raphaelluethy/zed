@@ -7,11 +7,7 @@ use super::*;
 
 pub(super) type Threads = BTreeMap<RepoPath, Vec<Arc<Vec<ReviewComment>>>>;
 
-pub(super) async fn load(
-    session: &Session,
-    number: u32,
-    files: &mut Vec<PullRequestFile>,
-) -> Result<Threads> {
+pub(super) async fn load(session: &Session, number: u32) -> Result<Threads> {
     let mut cursor = None;
     let mut grouped = BTreeMap::<SharedString, Vec<ReviewComment>>::new();
     let mut bytes = 0;
@@ -50,19 +46,22 @@ pub(super) async fn load(
                 .push(Arc::new(thread));
         }
     }
-    for path in threads.keys() {
-        if !files.iter().any(|file| file.path == *path) {
-            files.push(PullRequestFile {
-                path: path.clone(),
-                previous_path: None,
-                status: StatusCode::Unmodified,
-                blob_id: None,
-                diff_stat: Default::default(),
-                patch: None,
-            });
-        }
-    }
     Ok(threads)
+}
+
+pub(super) fn include_files(threads: &Threads, files: &mut Vec<PullRequestFile>) {
+    let mut missing = threads.keys().collect::<std::collections::BTreeSet<_>>();
+    for file in files.iter() {
+        missing.remove(&file.path);
+    }
+    files.extend(missing.into_iter().map(|path| PullRequestFile {
+        path: path.clone(),
+        previous_path: None,
+        status: StatusCode::Unmodified,
+        blob_id: None,
+        diff_stat: Default::default(),
+        patch: None,
+    }));
 }
 
 pub(super) fn blocks(

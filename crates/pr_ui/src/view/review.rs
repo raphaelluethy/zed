@@ -2,6 +2,11 @@ use multi_buffer::{MultiBufferRow, ToPoint};
 
 use super::*;
 
+enum Refresh {
+    Threads(comments::Threads),
+    Detail(Box<PullRequestDetail>),
+}
+
 impl PullRequestView {
     pub(super) fn compose(
         &mut self,
@@ -118,7 +123,13 @@ impl PullRequestView {
                             session.client.as_ref(),
                         )
                         .await?;
-                    anyhow::Ok(Changes::load(session, detail.summary.pull_request.number).await)
+                    let number = detail.summary.pull_request.number;
+                    let refresh = if matches!(action, ReviewAction::Comment { .. } | ReviewAction::Reply(_)) {
+                        comments::load(&session, number).await.map(Refresh::Threads)
+                    } else {
+                        session.host()?.get_pull_request(&session.target.remote, number, Some(&session.token), session.client.as_ref()).await.map(|detail| Refresh::Detail(Box::new(detail)))
+                    };
+                    anyhow::Ok(refresh)
                 })
                 .await;
             if let Some(view) = this.upgrade() {
@@ -134,20 +145,26 @@ impl PullRequestView {
                         Ok(refresh) => {
                             view.composer = None;
                             view.message = Some(match refresh {
-                                Ok(changes) => {
-                                    let file = view
-                                        .changes
-                                        .as_ref()
-                                        .and_then(|old| old.files.get(view.selected));
-                                    let index = changes
-                                        .files
-                                        .iter()
-                                        .position(|new| {
-                                            file.is_some_and(|old| old.path == new.path)
-                                        })
-                                        .unwrap_or_default();
-                                    view.changes = Some(changes);
-                                    view.select(index, window, cx);
+                                Ok(Refresh::Threads(threads)) => {
+                                    if let Some(changes) = &mut view.changes {
+                                        comments::include_files(&threads, &mut changes.files);
+                                        changes.threads = threads;
+                                        changes.comment_error = None;
+                                        changes.update_labels();
+                                        view.select(view.selected, window, cx);
+                                    }
+                                    "Submitted".into()
+                                }
+                                Ok(Refresh::Detail(detail)) => {
+                                    if let Some(changes) = &mut view.changes {
+                                        if detail.head_sha != changes.detail.head_sha || detail.base_sha != changes.detail.base_sha {
+                                            view.changes = None;
+                                            view.error = Some("Submitted. The diff changed. Reopen this pull request.".into());
+                                        } else {
+                                            changes.detail = *detail;
+                                            changes.update_labels();
+                                        }
+                                    }
                                     "Submitted".into()
                                 }
                                 Err(error) => {
