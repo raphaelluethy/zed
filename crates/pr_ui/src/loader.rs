@@ -62,8 +62,8 @@ pub(super) struct Target {
 
 impl Target {
     fn resolve(url: &str, cx: &App) -> Option<Self> {
-        let (provider, remote) = parse_git_remote_url(GitHostingProviderRegistry::global(cx), url)
-            .or_else(|| {
+        let (provider, mut remote) =
+            parse_git_remote_url(GitHostingProviderRegistry::global(cx), url).or_else(|| {
                 // Remote projects don't register inferred enterprise providers on the client.
                 if let Ok(gitlab) = Gitlab::from_remote_url(url) {
                     let remote = gitlab.parse_remote_url(url)?;
@@ -80,8 +80,15 @@ impl Target {
         provider.pull_requests()?;
         let base = provider.base_url();
         Github::validate_pull_request_base_url(&base).ok()?;
+        if base.scheme() != "https" || base.query().is_some() || base.fragment().is_some() {
+            return None;
+        }
+        let prefix = base.path().trim_matches('/');
+        if !prefix.is_empty() && url.starts_with("https://") {
+            remote.owner = remote.owner.strip_prefix(prefix)?.strip_prefix('/')?.into();
+        }
         Some(Self {
-            origin: base.origin().ascii_serialization().into(),
+            origin: base.as_str().trim_end_matches('/').to_owned().into(),
             label: format!("{}/{}", remote.owner, remote.repo).into(),
             provider,
             remote,

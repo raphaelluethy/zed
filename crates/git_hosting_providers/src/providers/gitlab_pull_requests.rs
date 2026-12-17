@@ -39,6 +39,12 @@ struct User {
 }
 
 #[derive(Deserialize)]
+struct Reviewer {
+    user: User,
+    state: String,
+}
+
+#[derive(Deserialize)]
 struct MergeRequest {
     iid: u32,
     web_url: String,
@@ -136,18 +142,21 @@ impl PullRequestHost for Gitlab {
                 let approve = matches!(action, ReviewAction::Approve);
                 if approve {
                     api.write(Method::POST, endpoint("/approve")?, json!({"sha":head}))
-                        .await?;
+                        .await.map_err(|error| {
+                            if matches!(error.downcast_ref(), Some(PullRequestError::Authentication { .. })) {
+                                anyhow::anyhow!("GitLab refused approval. You may have already approved, or approval rules may prevent it.")
+                            } else { error }
+                        })?;
                 } else {
                     // GitLab has no REST request-changes verdict. Only withdraw an existing approval.
                     let login = self.authenticated_login(Some(token), client).await?;
                     let reviews = self
                         .reviews(remote, number, None, Some(token), client)
                         .await?;
-                    if reviews
-                        .items
-                        .iter()
-                        .any(|review| review.author.as_ref() == Some(&login))
-                    {
+                    if reviews.items.iter().any(|review| {
+                        review.state == ReviewState::Approved
+                            && review.author.as_ref() == Some(&login)
+                    }) {
                         api.write(Method::POST, endpoint("/unapprove")?, json!({}))
                             .await?;
                     }
@@ -248,19 +257,32 @@ impl PullRequestHost for Gitlab {
             approved_by: Vec<Approval>,
         }
         let api = Api::gitlab(self, token, client)?;
-        let url = api.project(remote, &format!("merge_requests/{number}/approvals"))?;
-        let (approvals, next_page) = api.page::<Approvals>(&url, cursor).await?;
-        let items = approvals
-            .approved_by
-            .into_iter()
-            .map(|approval| Review {
-                id: approval.user.id,
-                author: Some(approval.user.username),
-                body: SharedString::default(),
-                state: ReviewState::Approved,
-                submitted_at: None,
-            })
-            .collect();
+        let mut items = Vec::new();
+        let review = |user: User, state| Review {
+            id: user.id,
+            author: Some(user.username),
+            body: SharedString::default(),
+            state,
+            submitted_at: None,
+        };
+        if cursor.is_none() {
+            let url = api.project(remote, &format!("merge_requests/{number}/approvals"))?;
+            let (approvals, _, _) = api.get::<Approvals>(&url, None).await?;
+            items.extend(
+                approvals
+                    .approved_by
+                    .into_iter()
+                    .map(|approval| review(approval.user, ReviewState::Approved)),
+            );
+        }
+        let url = api.project(remote, &format!("merge_requests/{number}/reviewers"))?;
+        let (reviewers, next_page) = api.page::<Vec<Reviewer>>(&url, cursor).await?;
+        items.extend(
+            reviewers
+                .into_iter()
+                .filter(|reviewer| reviewer.state == "requested_changes")
+                .map(|reviewer| review(reviewer.user, ReviewState::ChangesRequested)),
+        );
         Ok(Page { items, next_page })
     }
 
@@ -272,11 +294,6 @@ impl PullRequestHost for Gitlab {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<Page<RequestedReviewer>> {
-        #[derive(Deserialize)]
-        struct Reviewer {
-            user: User,
-            state: String,
-        }
         let api = Api::gitlab(self, token, client)?;
         let url = api.project(remote, &format!("merge_requests/{number}/reviewers"))?;
         let (reviewers, next_page) = api.page::<Vec<Reviewer>>(&url, cursor).await?;
@@ -435,12 +452,21 @@ impl PullRequestHost for Gitlab {
             url.query_pairs_mut()
                 .append_pair("reviewer_username", reviewer);
         }
-        let (requests, next_page) = api.page::<Vec<MergeRequest>>(&url, cursor).await?;
+        let mut next_page = cursor.cloned();
         let mut items = Vec::new();
-        for request in requests {
-            let summary = request.summary()?;
-            if filter.state != StateFilter::Closed || summary.state != PullRequestState::Open {
-                items.push(summary);
+        for _ in 0..5 {
+            let (requests, next) = api
+                .page::<Vec<MergeRequest>>(&url, next_page.as_ref())
+                .await?;
+            next_page = next;
+            for request in requests {
+                let summary = request.summary()?;
+                if filter.state != StateFilter::Closed || summary.state != PullRequestState::Open {
+                    items.push(summary);
+                }
+            }
+            if filter.state != StateFilter::Closed || !items.is_empty() || next_page.is_none() {
+                break;
             }
         }
         Ok(Page { items, next_page })

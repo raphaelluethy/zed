@@ -34,6 +34,51 @@ fn rejects_redirects_even_on_the_same_gitlab_host() -> Result<()> {
 }
 
 #[test]
+fn closed_merge_requests_skip_open_pages_under_the_instance_path() -> Result<()> {
+    let provider = Gitlab::new("GitLab", "https://corp.example/gitlab".parse()?);
+    let remote = ParsedGitRemote {
+        owner: "team".into(),
+        repo: "app".into(),
+    };
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(
+            request.uri().path(),
+            "/gitlab/api/v4/projects/team%2Fapp/merge_requests"
+        );
+        let mut response = Response::builder();
+        let state = if request.uri().query() == Some("page=2") {
+            "merged"
+        } else {
+            response = response.header(header::LINK, "<https://corp.example/gitlab/api/v4/projects/team%2Fapp/merge_requests?page=2>; rel=\"next\"");
+            "opened"
+        };
+        let item = json!({"iid":1,"title":"Fix","state":state,"updated_at":"now","web_url":"https://corp.example/gitlab/team/app/-/merge_requests/1"});
+        Ok(response.body(AsyncBody::from(serde_json::to_string(&vec![
+            item;
+            if state == "opened" {
+                100
+            } else {
+                1
+            }
+        ])?))?)
+    });
+    let page = block_on(provider.list_pull_requests(
+        &remote,
+        &PullRequestFilter {
+            state: StateFilter::Closed,
+            ..Default::default()
+        },
+        None,
+        Some("sample"),
+        client.as_ref(),
+    ))?;
+    assert!(matches!(page.items.as_slice(), [item] if item.state == PullRequestState::Merged));
+    let insecure = Gitlab::new("GitLab", "http://localhost/gitlab".parse()?);
+    assert!(block_on(insecure.authenticated_login(Some("sample"), client.as_ref())).is_err());
+    Ok(())
+}
+
+#[test]
 fn review_a_nested_self_hosted_merge_request() -> Result<()> {
     let provider = Gitlab::new("GitLab", "https://gitlab.example:8443".parse()?);
     let remote = ParsedGitRemote {
@@ -67,6 +112,9 @@ fn review_a_nested_self_hosted_merge_request() -> Result<()> {
                         path if path.ends_with("/approvals") => {
                             json!({"approved_by":[{"user":{"username":"bob","id":3}}]})
                         }
+                        path if path.ends_with("/reviewers") => {
+                            json!([{"state":"requested_changes","user":{"username":"carol","id":5}}])
+                        }
                         path if path.ends_with("/discussions") => json!([{"id":"abc","notes":[
                             {"id":1,"body":"First","created_at":"today","system":false,"position":{"new_path":"new","old_path":"old","old_line":7}},
                             {"id":2,"body":"Reply","created_at":"today","system":false}]}]),
@@ -92,6 +140,29 @@ fn review_a_nested_self_hosted_merge_request() -> Result<()> {
         }
     });
     let client = client.as_ref();
+    let reviews = block_on(provider.reviews(&remote, 7, None, Some("sample"), client))?;
+    assert!(
+        reviews
+            .items
+            .iter()
+            .any(|review| review.author.as_deref() == Some("carol")
+                && review.state == ReviewState::ChangesRequested)
+    );
+    let detail = block_on(provider.get_pull_request(&remote, 7, Some("sample"), client))?;
+    let refused = FakeHttpClient::create(|request| async move {
+        assert!(request.uri().path().ends_with("/approve"));
+        Ok(Response::builder().status(401).body(AsyncBody::empty())?)
+    });
+    let error = block_on(provider.submit_review(
+        &remote,
+        &detail,
+        &ReviewAction::Approve,
+        "",
+        "sample",
+        refused.as_ref(),
+    ))
+    .expect_err("approval refused");
+    assert!(error.to_string().contains("approval rules"));
     let comments = block_on(provider.review_comments(&remote, 7, None, Some("sample"), client))?;
     assert_eq!(comments.items.len(), 2);
     assert!(

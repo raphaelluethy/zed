@@ -73,7 +73,17 @@ impl<'a> Api<'a> {
     ) -> Result<Self> {
         let instance = provider.base_url();
         Github::validate_pull_request_base_url(&instance).context("Invalid GitLab instance URL")?;
-        let base = instance.join("/api/v4/")?;
+        ensure!(
+            instance.scheme() == "https"
+                && instance.query().is_none()
+                && instance.fragment().is_none(),
+            "Invalid GitLab instance URL"
+        );
+        let mut base = instance.clone();
+        base.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid GitLab instance URL"))?
+            .pop_if_empty()
+            .extend(["api", "v4", ""]);
         Self::new(client, instance, base, token, false)
     }
 
