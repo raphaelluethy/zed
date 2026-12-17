@@ -144,12 +144,96 @@ async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut 
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     view.read_with(&cx, |view, cx| {
-        let Some(SidePanes::Ready([ours, theirs])) = &view.sides else {
+        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
             panic!("missing stage editors");
         };
         assert_eq!(ours.read(cx).text(cx), "café\n");
         assert_eq!(theirs.read(cx).text(cx), "日本語\n");
     });
+}
+
+#[gpui::test]
+async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let gap = "unchanged\n".repeat(60);
+    fs.insert_file(
+        path!("/project/b.txt"),
+        format!("{MARKERS}{gap}{MARKERS}{gap}").into_bytes(),
+    )
+    .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        let stages = state
+            .fork_operations
+            .conflict_stages
+            .get_mut(&repo_path("b.txt"))
+            .expect("stages");
+        stages.ours = Some(format!("ours\n{gap}").repeat(2).into_bytes());
+        stages.theirs = Some(format!("theirs\n{gap}").repeat(2).into_bytes());
+    })
+    .expect("set stages");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let [result, ours, theirs] = view.read_with(&cx, |view, _| {
+        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+            panic!("side panes")
+        };
+        [
+            view.editors
+                .get(&repo_path("b.txt"))
+                .expect("editor")
+                .result
+                .clone(),
+            ours.clone(),
+            theirs.clone(),
+        ]
+    });
+    click("next-conflict", &mut cx);
+    assert!(cx.debug_bounds("merge-Ours-1").is_some());
+    for pane in [&ours, &theirs] {
+        pane.update_in(&mut cx, |editor, window, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            let stripes = editor.gutter_highlights_in_range(
+                multi_buffer::Anchor::Min..multi_buffer::Anchor::Max,
+                &snapshot,
+                cx,
+            );
+            assert!(
+                stripes
+                    .iter()
+                    .any(|(range, _)| range.start.row() == DisplayRow(61))
+            );
+            assert!(
+                editor
+                    .all_text_highlights(window, cx)
+                    .iter()
+                    .any(|(style, ranges)| {
+                        style.fade_out.is_some()
+                            && ranges.len() == 1
+                            && ranges[0].start.row() == DisplayRow(0)
+                    })
+            );
+        });
+    }
+    ours.update_in(&mut cx, |editor, window, cx| {
+        editor.set_scroll_top_row(DisplayRow(11), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        theirs.update(&mut cx, |editor, cx| editor.scroll_position(cx).y),
+        11.
+    );
+    // Result includes four extra marker lines and two rows of controls.
+    assert_eq!(
+        result.update(&mut cx, |editor, cx| editor.scroll_position(cx).y),
+        17.
+    );
+    click("previous-conflict", &mut cx);
+    assert!(cx.debug_bounds("merge-Ours-0").is_some());
 }
 
 #[gpui::test]
@@ -522,7 +606,7 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     view.update_in(&mut cx, |view, window, cx| {
-        let Some(SidePanes::Ready([ours, theirs])) = &view.sides else {
+        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
             panic!("stage editors");
         };
         for (side, expected) in [(ours, "ours\n"), (theirs, "theirs\n")] {

@@ -11,9 +11,12 @@ use project::ConflictRegion;
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 use ui::{Checkbox, ToggleState};
 
+mod navigation;
+use navigation::Navigation;
+
 pub(super) enum SidePanes {
     Pending { ropes: [Rope; 2], queued: bool },
-    Ready([Entity<Editor>; 2]),
+    Ready([Entity<Editor>; 2], Navigation),
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +160,8 @@ impl MergeControls {
                     .collect();
                 editor.blocks.resize(editor.choices.len(), None);
                 editor.has_choices = editor.choices.iter().any(|choice| choice.available);
+                let view = cx.entity();
+                cx.defer(move |cx| view.update(cx, ConflictResolutionView::refresh_navigation));
                 cx.notify();
             })
             .log_err()?;
@@ -270,6 +275,7 @@ pub(super) struct MergeEditor {
     original: TextBufferSnapshot,
     last_edit: TextBufferSnapshot,
     regions: Arc<[ConflictRegion]>,
+    active: usize,
     choices: Vec<Choice>,
     blocks: Vec<Option<CustomBlockId>>,
     has_choices: bool,
@@ -328,7 +334,10 @@ impl MergeEditor {
                     }
                 }
                 BufferEvent::Edited { .. } => editor.edited(cx),
-                BufferEvent::Reloaded => editor.reloaded(cx),
+                BufferEvent::Reloaded => {
+                    editor.reloaded(cx);
+                    view.refresh_navigation(cx);
+                }
                 _ => {}
             }
         });
@@ -341,6 +350,7 @@ impl MergeEditor {
             blocks: Vec::new(),
             has_choices: false,
             regions: Arc::default(),
+            active: 0,
             headers: [ToggleState::Unselected; 2],
             history: VecDeque::new(),
             _subscription: subscription,
@@ -376,6 +386,7 @@ impl MergeEditor {
         }
         self.history.clear();
         self.regions = Arc::default();
+        self.active = 0;
         self.choices.clear();
         self.headers = [ToggleState::Unselected; 2];
         self.has_choices = false;
@@ -555,6 +566,8 @@ impl MergeEditor {
         if changed.peek().is_none() {
             return;
         }
+        let view = cx.entity();
+        cx.defer(move |cx| view.update(cx, ConflictResolutionView::refresh_highlights));
         let view = cx.weak_entity();
         let id = self.result.entity_id();
         self.result.update(cx, |editor, cx| {
@@ -621,7 +634,7 @@ impl MergeEditor {
     ) -> impl IntoElement + use<> {
         let (ours, theirs) = match sides {
             SidePanes::Pending { .. } => (None, None),
-            SidePanes::Ready([ours, theirs]) => (Some(ours), Some(theirs)),
+            SidePanes::Ready([ours, theirs], _) => (Some(ours), Some(theirs)),
         };
         let id = self.result.entity_id();
         let disabled = view.choosable_editor(id, cx).is_none();
@@ -721,7 +734,8 @@ impl ConflictResolutionView {
                     }) = &mut view.sides
                 {
                     let editors = editor.side_editors(std::mem::take(ropes), window, cx);
-                    view.sides = Some(SidePanes::Ready(editors));
+                    let navigation = Navigation::connect(editor, &editors, window, cx);
+                    view.sides = Some(SidePanes::Ready(editors, navigation));
                     cx.notify();
                 }
             });
@@ -752,6 +766,9 @@ impl ConflictResolutionView {
             && let Some(path) = &self.selected
             && let Some(editor) = self.editors.get_mut(path)
         {
+            if let Change::Toggle(index, _) = change {
+                editor.active = index;
+            }
             editor.apply(change, window, cx);
             window.focus(&editor.result.focus_handle(cx), cx);
         }

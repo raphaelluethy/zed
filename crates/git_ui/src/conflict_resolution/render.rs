@@ -134,7 +134,13 @@ impl ConflictResolutionView {
             .flex_none()
             .border_b_1()
             .border_color(cx.theme().colors().border)
-            .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
+                    .child(div().flex_1())
+                    .children(self.navigation(cx)),
+            )
             .child(
                 Label::new(summary)
                     .size(LabelSize::Small)

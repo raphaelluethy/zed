@@ -91,6 +91,16 @@ Upstream files to check during a sync:
 
 MC3a fixes no upstream bug. It leaves the inline actions and remote protocol unchanged.
 
+## MC3b: Navigate conflicts
+
+Use the arrows in the file header to move between conflicts, or click the
+counter to cycle back to the first. The gutter stripe follows the selected
+conflict in every pane. Other conflicts appear dimmer in the side panes.
+Vertical scrolling follows the corresponding lines, accounting for the
+marker and control rows. Each editor keeps its own horizontal position.
+
+MC3b changes no upstream files and fixes no upstream bug.
+
 ## `git_store` follow-up: Consecutive conflicts in the same file
 
 If a rebase or cherry-pick stops on the same file in two consecutive commits,
