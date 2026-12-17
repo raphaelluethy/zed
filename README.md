@@ -73,6 +73,8 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
 - Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer).
+- Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.
+- Back up files you discard in the Git Panel and restore them with **Undo** (off by default; turn on **Stash Before Discard** in the Settings Editor).
 - Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
 - Pick a side for each conflict in a text file, with both versions shown next to the result.
 - [Review edits that external agents write to disk](./docs/src/ai/agent-panel.md#review-external-agent-edits-review-external-agent-edits) with **Keep** and **Reject** (off by default; turn on **Review External Agent Edits** in the Settings Editor).
