@@ -1,7 +1,6 @@
 use super::*;
 use anyhow::ensure;
 use std::fs;
-use std::hash::{DefaultHasher, Hash, Hasher as _};
 use std::sync::atomic::Ordering;
 use tempfile::{NamedTempFile, TempPath};
 use util::paths::PathExt as _;
@@ -162,9 +161,7 @@ impl DiscardBackup {
         if let Some(tip) = &head {
             ensure!(git.undo_head().await? == *tip, "HEAD changed during backup");
         }
-        let mut hash = DefaultHasher::new();
-        git.git_directory.canonicalize()?.hash(&mut hash);
-        let reference = format!("refs/zed/discard/{:016x}/{}", hash.finish(), Uuid::new_v4());
+        let reference = format!("{}/{}", git.discard_prefix()?, Uuid::new_v4());
         ensure_revision_is_not_an_option(&commit)?;
         git.run(&["update-ref", "--no-deref", &reference, &commit, ""])
             .await?;
@@ -178,36 +175,6 @@ impl DiscardBackup {
             before,
             after: None,
             keep: AtomicBool::new(false),
-        })
-    }
-
-    pub fn start_session(&self) -> Task<Result<Option<fs::File>>> {
-        let git = self.git.clone();
-        let reference = self.reference.clone();
-        self.git.executor.spawn(async move {
-            // Other windows or processes may still own entries older than a week.
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(git.git_directory.join("zed-discard.lock"))?;
-            match file.try_lock() {
-                Ok(()) => {
-                    git.sweep_discard_refs(&reference).await.log_err();
-                    file.unlock()?;
-                }
-                Err(fs::TryLockError::WouldBlock) => {}
-                Err(fs::TryLockError::Error(error))
-                    if error.kind() == std::io::ErrorKind::Unsupported =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error.into()),
-            }
-            file.try_lock_shared()
-                .context("Another window is cleaning discard backups. Try again")?;
-            Ok(Some(file))
         })
     }
 
@@ -429,8 +396,43 @@ impl Drop for DiscardBackup {
 }
 
 impl GitBinary {
-    async fn sweep_discard_refs(&self, live: &str) -> Result<()> {
-        let (prefix, _) = live.rsplit_once('/').context("Invalid backup ref")?;
+    fn discard_prefix(&self) -> Result<String> {
+        // FNV-1a keeps the sweep prefix stable across Rust upgrades.
+        let directory = self.git_directory.canonicalize()?;
+        let mut hash = 0xcbf29ce484222325u64;
+        for &byte in directory.as_os_str().as_encoded_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        Ok(format!("refs/zed/discard/{hash:016x}"))
+    }
+
+    pub(super) async fn start_discard_session(&self) -> Result<Option<fs::File>> {
+        // Other windows or processes may still own entries older than a week.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.git_directory.join("zed-discard.lock"))?;
+        match file.try_lock() {
+            Ok(()) => {
+                self.sweep_discard_refs().await.log_err();
+                file.unlock()?;
+            }
+            Err(fs::TryLockError::WouldBlock) => {}
+            Err(fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        file.try_lock_shared()
+            .context("Another window is cleaning discard backups. Try again")?;
+        Ok(Some(file))
+    }
+
+    async fn sweep_discard_refs(&self) -> Result<()> {
         let cutoff = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs()
@@ -439,7 +441,7 @@ impl GitBinary {
             .run(&[
                 "for-each-ref",
                 "--format=%(committerdate:unix) %(refname) %(objectname)",
-                prefix,
+                &self.discard_prefix()?,
             ])
             .await?;
         let mut input = String::new();
@@ -447,10 +449,7 @@ impl GitBinary {
             let Some((timestamp, name_and_oid)) = line.split_once(' ') else {
                 continue;
             };
-            let Some((name, _)) = name_and_oid.split_once(' ') else {
-                continue;
-            };
-            if name != live && timestamp.parse::<u64>().is_ok_and(|time| time < cutoff) {
+            if timestamp.parse::<u64>().is_ok_and(|time| time < cutoff) {
                 input.push_str(&format!("delete {name_and_oid}\n"));
             }
         }

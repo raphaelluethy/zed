@@ -17,6 +17,8 @@ pub enum RestoreMode {
 }
 
 pub trait ForkUndo {
+    fn start_discard_session(&self) -> BoxFuture<'_, Result<Option<std::fs::File>>>;
+
     fn backup_discard(&self, paths: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>>;
 
     fn restore_discard(&self, backup: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>>;
@@ -47,6 +49,13 @@ pub trait ForkUndo {
 }
 
 impl ForkUndo for RealGitRepository {
+    fn start_discard_session(&self) -> BoxFuture<'_, Result<Option<std::fs::File>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { git?.start_discard_session().await })
+            .boxed()
+    }
+
     fn backup_discard(&self, paths: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>> {
         let git = self.git_binary_in_worktree();
         self.executor

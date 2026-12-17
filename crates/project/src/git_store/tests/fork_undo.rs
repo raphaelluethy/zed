@@ -220,12 +220,11 @@ async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn discard_failed_preflight_removes_backup(cx: &mut TestAppContext) {
+async fn discard_failed_session_does_not_create_backup(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();
     std::fs::write(path.join("file"), "raw").expect("write");
-    std::fs::create_dir(path.join(".git/zed-discard.lock"))
-        .expect("block session setup after backup");
+    std::fs::create_dir(path.join(".git/zed-discard.lock")).expect("block session setup");
     let discard = RecordedOperation::Discard(DiscardPaths {
         untracked: vec![repo_path("file")],
         ..Default::default()
@@ -236,6 +235,7 @@ async fn discard_failed_preflight_removes_backup(cx: &mut TestAppContext) {
         .expect("discard job")
         .expect_err("blocked");
     assert_eq!(std::fs::read(path.join("file")).expect("file"), b"raw");
+    assert!(!path.join(".git/refs/zed").exists());
     assert!(
         git(path, &["for-each-ref", "refs/zed/discard"])
             .await

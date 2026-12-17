@@ -4,6 +4,10 @@ use git::repository::{
 };
 
 impl ForkUndo for FakeGitRepository {
+    fn start_discard_session(&self) -> BoxFuture<'_, Result<Option<std::fs::File>>> {
+        async { bail!("Discard backups require a real Git repository") }.boxed()
+    }
+
     fn backup_discard(&self, _: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>> {
         async { bail!("Discard backups require a real Git repository") }.boxed()
     }

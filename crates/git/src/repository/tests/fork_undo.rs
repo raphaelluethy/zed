@@ -198,10 +198,18 @@ async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppC
         .open(path.join(".git/zed-discard.lock"))
         .expect("lock");
     lock.try_lock_shared().expect("shared lock");
-    drop(backup.start_session().await.expect("second session"));
+    drop(
+        repository
+            .start_discard_session()
+            .await
+            .expect("second session"),
+    );
     assert_eq!(git_command_output(path, ["rev-parse", &old]), oid);
     drop(lock);
-    let _session = backup.start_session().await.expect("first session");
+    let _session = repository
+        .start_discard_session()
+        .await
+        .expect("first session");
     let refs = git_command_output(
         path,
         ["for-each-ref", "--format=%(refname)", "refs/zed/discard"],

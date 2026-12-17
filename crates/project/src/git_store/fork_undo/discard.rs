@@ -98,31 +98,28 @@ pub(super) async fn run(
                 .is_none_or(|log| log.quit.is_none()),
         )
     })??;
-    let backup = local.backend.backup_discard(paths).await?;
-    let preflight = async {
-        if first {
-            let mut lock = backup.start_session().await?;
-            repository.update(cx, |repository, cx| {
-                repository.undo_log.get_or_insert_default().quit =
-                    Some(cx.on_app_quit(move |repository, _| {
-                        let cleanup = repository.undo_log.as_ref().map(UndoLog::release_backups);
-                        let lock = lock.take();
-                        async move {
-                            if let Some(cleanup) = cleanup {
-                                cleanup.await;
-                            }
-                            drop(lock);
+    if first {
+        let mut lock = local.backend.start_discard_session().await?;
+        repository.update(cx, |repository, cx| {
+            repository.undo_log.get_or_insert_default().quit =
+                Some(cx.on_app_quit(move |repository, _| {
+                    let cleanup = repository.undo_log.as_ref().map(UndoLog::release_backups);
+                    let lock = lock.take();
+                    async move {
+                        if let Some(cleanup) = cleanup {
+                            cleanup.await;
                         }
-                    }));
-            })?;
-        }
-        repository.read_with(cx, |repository, cx| {
-            repository.check_discard_buffers(backup.paths().iter(), cx)?;
-            anyhow::Ok(repository.work_directory_abs_path.clone())
-        })?
+                        drop(lock);
+                    }
+                }));
+        })?;
     }
-    .await;
-    let root = match preflight {
+    let backup = local.backend.backup_discard(paths).await?;
+    let preflight = repository.read_with(cx, |repository, cx| {
+        repository.check_discard_buffers(backup.paths().iter(), cx)?;
+        anyhow::Ok(repository.work_directory_abs_path.clone())
+    });
+    let root = match preflight.and_then(|result| result) {
         Ok(root) => root,
         Err(error) => {
             DiscardBackup::delete_refs([&backup]).await;
