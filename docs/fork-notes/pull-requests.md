@@ -123,3 +123,14 @@ more pages, the loader also queries by author. Visible rows load reviewers
 through the same four slots as checks. A refresh reuses up to 100 summaries
 for the same login, pull request number and `updated_at`. No upstream hooks
 changed.
+
+## PR7: GitLab merge requests
+
+`crates/git_hosting_providers/src/providers.rs` loads `gitlab_pull_requests`.
+`crates/git_hosting_providers/src/providers/gitlab.rs` opts into the pull request
+hook (+4 lines). GitLab uses the same response limits and timeouts as GitHub, rejects all
+redirects and never reads `GITHUB_TOKEN`. The panel uses registered providers
+first, then infers self-hosted instances from hostnames containing `gitlab`.
+Configure a provider for other hostnames or custom ports. Nested namespaces
+form one encoded project ID. `docs/src/git.md` explains how GitLab approvals
+and notes differ from GitHub reviews.

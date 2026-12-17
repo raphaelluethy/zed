@@ -358,17 +358,19 @@ These instructions are sent to the model in addition to any instruction files, s
 
 Click **Pull Requests** in the status bar or run {#action pull_request_panel::ToggleFocus} from the command palette. Each repository has its own section. The panel uses the `upstream` remote if present, otherwise `origin`.
 
-1. Click **Connect** and check that the host matches your GitHub or GitHub Enterprise instance.
+1. Click **Connect** and check that the host matches your GitHub or GitLab instance. GitHub Enterprise and self-hosted GitLab are supported.
 2. Enter a personal access token for that host with permission to read pull requests in the repository. Click **Connect**.
-3. If GitHub rejects the token, click **Reconnect** to replace it.
+3. If the host rejects the token, click **Reconnect** to replace it.
 
 Zed stores the token on your computer, even for remote projects. Use **Open**, **Closed** (including merged), or **All** to filter a repository. Click **Load more** for older results. Check counts appear beside visible pull requests. Drag a divider to resize a section or double-click to reset it.
 
-The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If GitHub rate limits requests, the panel waits before retrying.
+The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If the host rate limits requests, the panel waits before retrying.
 
 Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.
 
 To review with a token that allows writes, place the cursor on a line and choose **Comment on line**, or click **Reply** in a thread. Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires **Submit**.
+
+On GitLab, **Request changes** withdraws any approval you gave and posts a note on the merge request. **Retract** withdraws your approval and leaves existing notes in place.
 
 Click **Request reviewers** to select people. Click a name again to remove it from your selection. On someone else's pull request, open **More** to merge, squash, change draft status, close, or reopen. On your own pull request, these actions appear directly in the header.
 

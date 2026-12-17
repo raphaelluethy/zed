@@ -31,8 +31,9 @@ impl Target {
         let (provider, remote) = parse_git_remote_url(GitHostingProviderRegistry::global(cx), url)
             .or_else(|| {
                 // Remote projects don't register inferred enterprise providers on the client.
-                if Gitlab::from_remote_url(url).is_ok() {
-                    return None;
+                if let Ok(gitlab) = Gitlab::from_remote_url(url) {
+                    let remote = gitlab.parse_remote_url(url)?;
+                    return Some((Arc::new(gitlab), remote));
                 }
                 let github = Github::from_remote_url(url).ok()?;
                 let base = github.base_url();

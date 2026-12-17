@@ -73,6 +73,8 @@ pub struct PullRequestDetail {
     /// The base commit the host reports. On GitHub this is the target branch
     /// tip, which can differ from the merge base.
     pub base_sha: Option<Oid>,
+    /// GitLab also needs the target tip at the start of this diff version.
+    pub start_sha: Option<Oid>,
     pub mergeable: Option<bool>,
     pub commits: Option<u32>,
     pub changed_files: Option<u32>,

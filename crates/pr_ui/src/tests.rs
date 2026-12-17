@@ -266,7 +266,15 @@ async fn invalid_enterprise_base_is_unsupported(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn inferred_enterprise_host_respects_gitlab_precedence(cx: &mut TestAppContext) {
-    let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(request.uri().host(), Some("gitlab.github.example"));
+        let response = match request.uri().path() {
+            "/api/v4/user" => json!({"id":1,"username":"alice"}),
+            "/api/v4/projects/team%2Fapp/merge_requests" => json!([]),
+            path => panic!("Unexpected request {path}"),
+        };
+        Ok(Response::new(AsyncBody::from(response.to_string())))
+    });
     let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
     let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
     let filesystem = project.read_with(cx, |project, _| project.fs().as_fake());
@@ -277,7 +285,8 @@ async fn inferred_enterprise_host_respects_gitlab_precedence(cx: &mut TestAppCon
     );
     cx.run_until_parked();
     let loader = open(&workspace, &panel, cx);
-    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Unsupported)));
+    connect(&panel, "sample", cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
 }
 
 #[gpui::test]
@@ -285,7 +294,7 @@ async fn follows_remote_changes_and_repository_removal(cx: &mut TestAppContext) 
     let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
     let credentials = Arc::new(FakeCredentialsProvider::default());
     let (workspace, panel, cx) = setup(
-        "git@gitlab.com:octo/tools.git",
+        "git@unsupported.example:octo/tools.git",
         client,
         credentials.clone(),
         cx,

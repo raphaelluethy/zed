@@ -97,6 +97,19 @@ fn token_scope_and_enterprise_origin() -> Result<()> {
             "alice"
         );
     }
+    let gitlab = crate::Gitlab::new("GitLab", "https://gitlab.example:8443".parse()?);
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(request.uri(), "https://gitlab.example:8443/api/v4/user");
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert_eq!(request.headers()[header::ACCEPT], "application/json");
+        Ok(Response::new(AsyncBody::from(
+            r#"{"id":1,"username":"alice"}"#,
+        )))
+    });
+    assert_eq!(
+        block_on(gitlab.authenticated_login(None, client.as_ref()))?,
+        "alice"
+    );
     Ok(())
 }
 

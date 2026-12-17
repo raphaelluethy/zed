@@ -169,6 +169,9 @@ impl PullRequestView {
                         .join(", ")
                 )
                 .into(),
+                ReviewAction::Retract if detail.start_sha.is_some() => {
+                    "Withdraw your GitLab approval? Existing notes will remain.".into()
+                }
                 ReviewAction::Retract => {
                     "Retract your latest verdict? This leaves a public dismissal message on GitHub."
                         .into()

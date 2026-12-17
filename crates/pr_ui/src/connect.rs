@@ -47,7 +47,7 @@ impl ConnectModal {
             {
                 "The repository host changed. Reopen Connect for the current host."
             } else if matches!(loader.state, State::RateLimited) {
-                "GitHub’s rate limit was reached. Try again after the next refresh."
+                "Rate limit reached. Try again after the next refresh."
             } else {
                 "Open the Pull Requests panel and try again."
             };
@@ -82,7 +82,7 @@ impl Render for ConnectModal {
                 Modal::new("connect-pull-requests", None)
                     .header(
                         ModalHeader::new()
-                            .headline("Connect to GitHub")
+                            .headline("Connect an account")
                             .show_dismiss_button(true),
                     )
                     .section(

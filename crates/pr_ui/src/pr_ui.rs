@@ -270,12 +270,12 @@ impl PullRequestPanel {
     fn render_contents(&self, loader: &Entity<Loader>, cx: &Context<Self>) -> AnyElement {
         let (message, action): (SharedString, _) = match &loader.read(cx).state {
             State::Unsupported => (
-                "This repository needs a GitHub or GitHub Enterprise remote.".into(),
+                "This repository needs a GitHub or GitLab remote.".into(),
                 None,
             ),
             State::Loading => ("Loading pull requests…".into(), None),
             State::Disconnected => (
-                "Connect to GitHub to see open pull requests.".into(),
+                "Connect an account to see pull requests.".into(),
                 Some("Connect"),
             ),
             State::Authentication => (
@@ -287,7 +287,7 @@ impl PullRequestPanel {
                 Some("Reconnect"),
             ),
             State::RateLimited => (
-                "GitHub’s rate limit was reached. Pull requests will refresh automatically.".into(),
+                "Rate limit reached. Pull requests will refresh automatically.".into(),
                 None,
             ),
             State::Failed(error) => (error.clone(), None),
