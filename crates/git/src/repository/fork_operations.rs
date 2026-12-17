@@ -122,6 +122,29 @@ impl BlobBudget {
 pub trait ForkGitOperations: ForkRebase + ForkUndo {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
+    /// A failed step can still leave earlier steps to undo.
+    fn run_flow(
+        self: Arc<Self>,
+        _operation: FlowOperation,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'static, (Result<()>, Option<FlowUndo>)> {
+        async {
+            (
+                Err(anyhow!("Git Flow requires a local Git repository")),
+                None,
+            )
+        }
+        .boxed()
+    }
+
+    fn undo_flow(
+        self: Arc<Self>,
+        _undo: FlowUndo,
+        _environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'static, Result<()>> {
+        async { bail!("Git Flow requires a local Git repository") }.boxed()
+    }
+
     fn merge(
         &self,
         branch: String,
@@ -190,6 +213,32 @@ impl ForkGitOperations for RealGitRepository {
         let git_dir = self.path();
         self.executor
             .spawn(async move { operation_in_progress(&git_dir) })
+            .boxed()
+    }
+
+    fn run_flow(
+        self: Arc<Self>,
+        operation: FlowOperation,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'static, (Result<()>, Option<FlowUndo>)> {
+        self.executor
+            .clone()
+            .spawn(async move {
+                let mut undo = None;
+                let result = self.execute_flow(operation, environment, &mut undo).await;
+                (result, undo)
+            })
+            .boxed()
+    }
+
+    fn undo_flow(
+        self: Arc<Self>,
+        undo: FlowUndo,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'static, Result<()>> {
+        self.executor
+            .clone()
+            .spawn(async move { undo.restore(&self, environment).await })
             .boxed()
     }
 

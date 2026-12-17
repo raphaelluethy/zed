@@ -1,3 +1,5 @@
+mod git_flow;
+
 use super::*;
 use crate::git_store::fork_undo::{RecordedOperation, RecordedOutcome};
 use git::repository::{OperationOutcome, RestoreMode};

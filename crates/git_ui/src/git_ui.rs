@@ -47,6 +47,7 @@ pub mod commit_view;
 mod conflict_resolution;
 mod conflict_view;
 mod diff_multibuffer;
+mod git_flow;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_settings;
@@ -123,6 +124,7 @@ pub fn init(cx: &mut App) {
         repository_selector::register(workspace);
         git_picker::register(workspace);
         undo::register(workspace);
+        git_flow::register(workspace);
 
         workspace.register_action(
             |workspace, action: &zed_actions::CreateWorktree, window, cx| {

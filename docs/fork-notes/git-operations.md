@@ -2,10 +2,10 @@
 
 ## GO3: Undo a recorded operation
 
-GM2 through GM4 wire the fork's menus to `git_ui::undo::run_recorded`.
-Until those slices land, `git: undo` has nothing to undo. Upstream commands do
-not create entries. The helper shows one Undo toast, even when another view
-later continues a stopped operation. `git: undo` uses the active repository.
+GO5 and the GM2 through GM4 menus use `git_ui::undo::run_recorded`.
+Upstream commands do not create entries. The helper shows one Undo toast, even
+when another view later continues a stopped operation. `git: undo` uses the
+active repository.
 A toast targets its original repository and refuses to undo a newer operation.
 
 `Repository::run_recorded` reads HEAD before and after the command in one
@@ -65,3 +65,55 @@ Upstream files to check during a sync:
 
 Remote projects reject recording and undo. The upstream ref edit RPC cannot
 compare a branch with its expected old commit. GO3 leaves that RPC unchanged.
+
+## GO5: Start and finish Git Flow branches
+
+In a local repository, search the command palette for `git flow` to start or
+finish a feature, release or hotfix. Start asks for the name without the
+prefix. Finish uses the checked-out branch. Nothing pushes to a remote.
+
+- Zed requires `gitflow.branch.master` and `gitflow.branch.develop` instead of
+  guessing from existing branches. Run `git flow init` yourself if needed.
+- Only missing prefixes get defaults: `feature/`, `release/`, `hotfix/` and
+  an empty `gitflow.prefix.versiontag`.
+- Features and releases start from development. Hotfixes start from production.
+  A feature merges into development. A release or hotfix merges into production
+  first and tags that commit with an annotated tag. Development receives the
+  topic branch itself, not the production merge commit, so production-only
+  changes stay out of development.
+
+The local job checks the working tree, branch and tag names, refs and target
+worktrees before switching. Finish also checks the author and committer
+identities. Git 2.38 and later preview each merge with
+`merge-tree --write-tree`. Earlier versions detect conflicts during the merge.
+Finish reads up to 64 KiB of local topic branch configuration for Undo. If
+the configuration exceeds that limit, Zed stops before switching branches.
+
+Finish commits each non-fast-forward merge even when the target branch sets
+`mergeOptions` to `--no-commit`. Zed rechecks the worktrees and
+deletes the local topic branch only if no worktree has it checked out and
+it still points to the merged commit. Zed then removes the branch's local
+configuration. You do not need to push the topic's commits first.
+
+Zed stops and shows the error if tagging, the worktree recheck, branch
+deletion or configuration removal fails. Lathe ignores tag and delete errors.
+After a partial finish, choose **Undo** in the toast or run `git: undo`.
+If a merge stopped, abort it first. Undo checks the checkout, branch tips,
+worktrees and tag object before returning to the original branch. It restores
+the targets and removes the tag in one `update-ref` transaction. Undo recreates
+a deleted branch at its old commit and restores the local branch configuration
+(upstream, description) unless it would overwrite newer settings. If a config
+lock interrupts rollback, retry Undo after Git releases the lock. Zed checks
+the branch tip and the settings it already restored before continuing. Undo
+cannot restore the branch's reflog.
+
+Upstream files to check during a sync:
+
+- `crates/git/src/repository.rs` loads and exports the Git Flow backend.
+- `crates/git_ui/src/git_ui.rs` loads the commands and registers the six
+  `git_flow` actions on the existing workspace observer.
+
+The other hooks are in fork files: GB2a shares its merge result handling and
+GO3 stores a single entry for the whole job. The upstream switch helpers allow
+Git to overwrite ignored files, so Git Flow uses `--no-overwrite-ignore` without
+changing those helpers. GO5 fixes no upstream bug and adds no RPC.
