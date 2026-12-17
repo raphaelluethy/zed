@@ -1,3 +1,5 @@
+mod branch;
+
 use crate::{commit_view::CommitView, create_tag_at_commit};
 use git::Oid;
 use gpui::{
@@ -161,6 +163,7 @@ pub(crate) fn commit_context_menu(
                     );
                 })
             })
+            .map(|menu| branch::add_entries(menu, repository.as_ref(), &workspace, sha, cx))
             .map(|mut menu| {
                 menu = menu.separator().header("Custom Commands");
 

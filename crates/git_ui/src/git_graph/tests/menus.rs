@@ -84,3 +84,27 @@ async fn branch_chips_rename_only_the_current_branch_and_leave_tags_alone(cx: &m
     })
     .expect("checkout");
 }
+
+#[gpui::test]
+async fn commit_menu_checks_out_detached(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let (_project, graph, cx) = open_git_graph_with_history(&fs, &[test_oid(1)], cx).await;
+    let path = Path::new("/project/.git");
+    fs.set_head_and_index_for_repo(path, &[("file.txt", "content".into())]);
+    fs.set_branch_name(path, Some("main"));
+    mount_graph(&graph, cx);
+    graph.update_in(cx, |graph, window, cx| {
+        graph.deploy_entry_context_menu(point(px(20.), px(20.)), 0, None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-Branch from Here…").is_some());
+    let checkout = cx
+        .debug_bounds("MENU_ITEM-Check Out Commit (Detached)")
+        .expect("checkout");
+    cx.simulate_click(checkout.center(), Default::default());
+    fs.with_git_state(path, false, |state| {
+        assert!(state.current_branch_name.is_none())
+    })
+    .expect("detached");
+}

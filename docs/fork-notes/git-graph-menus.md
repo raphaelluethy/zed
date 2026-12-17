@@ -66,3 +66,12 @@ Upstream files to check during a sync:
 - `docs/src/git.md` explains branch actions and what Undo restores.
 
 GM2 fixes no upstream bug.
+
+## GM3: Branch or check out a commit
+
+`crates/git_ui/src/commit_context_menu.rs` calls the fork builder before
+Custom Commands in the Git Graph and Git Panel. Branch from Here uses GM2's
+create-only prompt, including on remote projects. Check Out Commit (Detached)
+records the previous HEAD for Undo and requires a local repository. The
+existing Copy SHA still copies the full commit ID. This is the only upstream
+file GM3 touches. GM3 fixes no upstream bug.
