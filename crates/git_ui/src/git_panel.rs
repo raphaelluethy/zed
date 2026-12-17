@@ -1,4 +1,5 @@
 mod branch_mode;
+mod fork_discard;
 mod git_explorer;
 mod stash_selected;
 
@@ -3414,6 +3415,7 @@ impl GitPanel {
 
         maybe!({
             let active_repo = self.active_repository.clone()?;
+            let backup = self.prepare_discard(targets.iter().cloned(), cx).ok()?;
             let workspace = self.workspace.clone();
             let path_style = self.project.read(cx).path_style(cx);
 
@@ -3522,6 +3524,9 @@ impl GitPanel {
                     }
                 }
 
+                if let Some(backup) = backup {
+                    return backup.run(cx);
+                }
                 if !staged.is_empty() || !tracked.is_empty() {
                     this.update_in(cx, |this, window, cx| {
                         if !staged.is_empty() {
@@ -3669,6 +3674,9 @@ impl GitPanel {
             }
             _ => {}
         }
+        let Ok(backup) = self.prepare_bulk_discard(&entries, cx) else {
+            return;
+        };
         let mut details = entries
             .iter()
             .filter_map(|entry| entry.repo_path.as_ref().file_name())
@@ -3693,6 +3701,10 @@ impl GitPanel {
         );
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
+                if let Some(backup) = backup {
+                    backup.run(cx).log_err();
+                    return;
+                }
                 this.update_in(cx, |this, window, cx| {
                     let targets = entries
                         .into_iter()
@@ -3732,6 +3744,9 @@ impl GitPanel {
             _ => {}
         };
 
+        let Ok(backup) = self.prepare_bulk_discard(&to_delete, cx) else {
+            return;
+        };
         let mut details = to_delete
             .iter()
             .map(|entry| {
@@ -3754,6 +3769,9 @@ impl GitPanel {
             match prompt.await? {
                 TrashCancel::Trash => {}
                 TrashCancel::Cancel => return Ok(()),
+            }
+            if let Some(backup) = backup {
+                return backup.run(cx);
             }
             let tasks = workspace.update(cx, |workspace, cx| {
                 to_delete
@@ -11031,6 +11049,7 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod fork_discard_tests;
     mod git_explorer_tests;
     mod stash_selected_tests;
 
