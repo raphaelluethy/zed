@@ -278,7 +278,7 @@ To open the local merge editor from `git mergetool`, add this to your Git config
 [merge]
     tool = ved
 [mergetool "ved"]
-    cmd = ved --merge \"$REMOTE\" \"$LOCAL\" \"$BASE\" \"$MERGED\"
+    cmd = zed --merge \"$REMOTE\" \"$LOCAL\" \"$BASE\" \"$MERGED\"
     trustExitCode = true
 ```
 
