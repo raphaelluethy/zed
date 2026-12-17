@@ -7507,25 +7507,24 @@ impl GitPanel {
         menu_key_context: Option<KeyContext>,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let branch = self.active_repository.as_ref()?.read(cx).branch.clone();
+        let branch = self.active_repository.as_ref()?.read(cx).branch.clone()?;
         if !self.can_push_and_pull(cx) {
             return None;
         }
+        let button = render_remote_button(
+            "remote-button",
+            &branch,
+            keybinding_target,
+            menu_key_context,
+            self.pending_remote_operation,
+            self.remote_action_menu_handle.clone(),
+        )?;
         Some(
             h_flex()
                 .debug_selector(|| "git-panel-remote-button".into())
                 .gap_1()
                 .flex_shrink_0()
-                .when_some(branch, |this, branch| {
-                    this.child(render_remote_button(
-                        "remote-button",
-                        &branch,
-                        keybinding_target,
-                        menu_key_context,
-                        self.pending_remote_operation,
-                        self.remote_action_menu_handle.clone(),
-                    ))
-                })
+                .child(button)
                 .into_any_element(),
         )
     }
@@ -16353,7 +16352,7 @@ mod tests {
                 Upstream {
                     ref_name: "refs/remotes/origin/main".into(),
                     tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus {
-                        ahead: 0,
+                        ahead: 1,
                         behind: 0,
                     }),
                 },

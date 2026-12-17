@@ -24,7 +24,9 @@ use project::git_store::{
 };
 use project_diff::ProjectDiff;
 use time::OffsetDateTime;
-use ui::{ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, TintColor, prelude::*};
+use ui::{
+    ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, SplitButton, TintColor, prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{
     ModalView, Workspace,
@@ -984,7 +986,7 @@ fn render_remote_button(
     menu_key_context: Option<KeyContext>,
     in_progress_operation: Option<RemoteOperationKind>,
     menu_handle: PopoverMenuHandle<ContextMenu>,
-) -> impl IntoElement {
+) -> Option<SplitButton> {
     let id = id.into();
     let upstream = branch.upstream.as_ref();
     let right = remote_button::render_git_action_menu(
@@ -995,17 +997,12 @@ fn render_remote_button(
     )
     .into_any_element();
 
-    match upstream {
+    let button = match upstream {
         Some(Upstream {
             tracking: UpstreamTracking::Tracked(UpstreamTrackingStatus { ahead, behind }),
             ..
         }) => match (*ahead, *behind) {
-            (0, 0) => remote_button::render_fetch_button(
-                keybinding_target,
-                id,
-                in_progress_operation,
-                right,
-            ),
+            (0, 0) => return None,
             (ahead, 0) => remote_button::render_push_button(
                 keybinding_target,
                 id,
@@ -1037,7 +1034,8 @@ fn render_remote_button(
             in_progress_operation,
             right,
         ),
-    }
+    };
+    Some(button)
 }
 
 mod remote_button {
@@ -1047,35 +1045,6 @@ mod remote_button {
         ButtonLike, CommonAnimationExt, ContextMenu, ElevationIndex, PopoverMenu,
         PopoverMenuHandle, SplitButton, Tooltip, prelude::*,
     };
-
-    pub fn render_fetch_button(
-        keybinding_target: FocusHandle,
-        id: SharedString,
-        in_progress_operation: Option<RemoteOperationKind>,
-        right: AnyElement,
-    ) -> SplitButton {
-        split_button(
-            id,
-            "Fetch",
-            0,
-            0,
-            Some(IconName::ArrowCircle),
-            in_progress_operation,
-            right,
-            move |_, window, cx| {
-                window.dispatch_action(Box::new(git::Fetch), cx);
-            },
-            move |_window, cx| {
-                Tooltip::with_meta_in(
-                    "Fetch updates from remote",
-                    Some(&git::Fetch),
-                    "git fetch",
-                    &keybinding_target,
-                    cx,
-                )
-            },
-        )
-    }
 
     pub fn render_push_button(
         keybinding_target: FocusHandle,
