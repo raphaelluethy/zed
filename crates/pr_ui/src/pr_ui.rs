@@ -385,24 +385,8 @@ impl PullRequestPanel {
                                     .on_click(move |_, window, cx| {
                                         if let Some(workspace) = workspace.upgrade() {
                                             workspace.update(cx, |workspace, cx| {
-                                                let languages = workspace
-                                                    .project()
-                                                    .read(cx)
-                                                    .languages()
-                                                    .clone();
-                                                let view = cx.new(|cx| {
-                                                    view::PullRequestView::new(
-                                                        session.clone(),
-                                                        number,
-                                                        languages,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                });
-                                                workspace.add_item_to_center(
-                                                    Box::new(view),
-                                                    window,
-                                                    cx,
+                                                view::PullRequestView::open(
+                                                    &session, number, workspace, window, cx,
                                                 );
                                             });
                                         }

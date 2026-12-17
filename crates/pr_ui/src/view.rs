@@ -148,6 +148,7 @@ impl Changes {
 pub(super) struct PullRequestView {
     focus: FocusHandle,
     session: Session,
+    number: u32,
     title: SharedString,
     languages: Arc<LanguageRegistry>,
     store: Entity<BlobStore>,
@@ -162,7 +163,32 @@ pub(super) struct PullRequestView {
 }
 
 impl PullRequestView {
-    pub fn new(
+    pub fn open(
+        session: &Session,
+        number: u32,
+        workspace: &mut workspace::Workspace,
+        window: &mut Window,
+        cx: &mut Context<workspace::Workspace>,
+    ) -> Entity<Self> {
+        let existing = workspace.items_of_type::<Self>(cx).find(|item| {
+            let view = item.read(cx);
+            view.number == number
+                && view.session.target.origin == session.target.origin
+                && view.session.target.remote == session.target.remote
+                && view.session.login == session.login
+                && (view.changes.is_some() || view.error.is_none())
+        });
+        if let Some(view) = existing {
+            workspace.activate_item(&view, true, true, window, cx);
+            return view;
+        }
+        let languages = workspace.project().read(cx).languages().clone();
+        let view = cx.new(|cx| Self::new(session.clone(), number, languages, window, cx));
+        workspace.add_item_to_center(Box::new(view.clone()), window, cx);
+        view
+    }
+
+    fn new(
         session: Session,
         number: u32,
         languages: Arc<LanguageRegistry>,
@@ -207,6 +233,7 @@ impl PullRequestView {
         Self {
             focus: cx.focus_handle(),
             session,
+            number,
             title,
             languages,
             store: cx.new(|_| BlobStore::default()),

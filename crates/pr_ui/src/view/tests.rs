@@ -127,9 +127,11 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
     connect(&panel, "sample", cx);
     let view = workspace.update_in(cx, |workspace, window, cx| {
         let session = loader.read(cx).session.clone().expect("connected");
-        let languages = workspace.project().read(cx).languages().clone();
-        let view = cx.new(|cx| PullRequestView::new(session, 5, languages, window, cx));
-        workspace.add_item_to_center(Box::new(view.clone()), window, cx);
+        let view = PullRequestView::open(&session, 5, workspace, window, cx);
+        assert_eq!(
+            PullRequestView::open(&session, 5, workspace, window, cx),
+            view
+        );
         view
     });
     cx.run_until_parked();
