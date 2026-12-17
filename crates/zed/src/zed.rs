@@ -6345,6 +6345,7 @@ mod tests {
                 "feedback",
                 "file_finder",
                 "git",
+                "git_flow",
                 "git_graph",
                 "git_panel",
                 "git_picker",
