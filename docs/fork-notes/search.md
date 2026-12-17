@@ -59,7 +59,9 @@ counts as a result.
 
 The All tab uses one-line rows until it has symbol matches. Then every row
 grows to fit the second line for symbol locations because `uniform_list`
-measures a single row. Single-source tabs use the source's natural row height.
+measures a single row. Symbol names use the buffer font, so that height adds
+`buffer_font_size` to the padding and location line, with 3.25 rems as the
+minimum. Single-source tabs use the source's natural row height.
 
 Check these upstream files when syncing. Counts include tests:
 

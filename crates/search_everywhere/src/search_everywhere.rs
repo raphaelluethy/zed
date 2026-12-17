@@ -600,12 +600,15 @@ impl PickerDelegate for SearchDelegate {
         Some(
             h_flex()
                 .when(self.tab == Tab::All, |row| {
+                    let rem_size = window.rem_size();
                     let height = if self.symbol_results.count > 0 {
-                        3.25
+                        // Symbol names use the buffer font, which doesn't scale with rems.
+                        (rems(2.25).to_pixels(rem_size) + TextSize::Editor.pixels(cx))
+                            .max(rems(3.25).to_pixels(rem_size))
                     } else {
-                        2.
+                        rems(2.).to_pixels(rem_size)
                     };
-                    row.h(rems(height))
+                    row.h(height)
                 })
                 .overflow_hidden()
                 .child(item),
