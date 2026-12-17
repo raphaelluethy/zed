@@ -63,6 +63,18 @@ Support depends on the server’s capabilities. The [LSP coverage notes](./crate
 - Adjust `cursor_bar_thickness` or `cursor_underline_thickness`. Set `"cursor_animation": { "enabled": true, "short_moves_only": true }` to animate small cursor movements while keeping longer jumps immediate.
 - Install the fork as **ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `ved` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
 
+### Inspired by Lathe
+
+These features take their idea from [Lathe](https://github.com/paterschris/lathe) ([feature list](https://github.com/paterschris/lathe/blob/main/docs/features.md)). We rebuilt them on Zed's own panels, editors and Git support instead of copying Lathe's code.
+
+- Browse a GitHub repository's open pull requests in the [Pull Requests panel](./docs/src/git.md#pull-request-panel-pull-request-panel).
+- [Disable an extension](./docs/src/extensions/installing-extensions.md#disabling-extensions-disabling-extensions) without uninstalling it, and turn [auto-update](./docs/src/extensions/installing-extensions.md#automatic-updates-automatic-updates) on or off per extension.
+- Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
+- [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
+- [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
+- Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
+- Review edits that external agents write to disk with **Keep** and **Reject** (off by default; set `agent.review_external_agent_edits`).
+
 ![Zed screenshot](./assets/readme/screenshot.png)
 
 ---
