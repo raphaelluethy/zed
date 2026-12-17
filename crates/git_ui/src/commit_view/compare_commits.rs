@@ -5,13 +5,13 @@ use ui::{ContextMenuEntry, DocumentationSide};
 
 impl CommitContextMenuSource {
     pub(crate) fn add_compare_entry(
-        self,
+        &self,
         menu: ContextMenu,
         repository: Option<&WeakEntity<Repository>>,
         workspace: &WeakEntity<Workspace>,
         cx: &App,
     ) -> ContextMenu {
-        let Self::GitGraph(pair) = self else {
+        let Self::GitGraph(pair, _) = self else {
             return menu;
         };
         let entry = ContextMenuEntry::new("Compare Commits");
@@ -21,7 +21,7 @@ impl CommitContextMenuSource {
                 .and_then(|repository| repository.read(cx).git_store())
                 .is_some_and(|store| store.read(cx).is_local())
         });
-        let Some((repository, pair)) = local_repository.zip(pair) else {
+        let Some((repository, pair)) = local_repository.zip(*pair) else {
             let hint = if local_repository.is_none() {
                 "Comparing commits is only available in local repositories."
             } else if cx.platform_info().is_mac() {
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn remote_comparison_is_not_selectable(cx: &mut TestAppContext) {
+    async fn remote_comparison_and_rebase_are_not_selectable(cx: &mut TestAppContext) {
         use project::git_store::GitStore;
 
         init_test(cx);
@@ -399,18 +399,22 @@ mod tests {
         let pair = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("commit ID"));
         let menu = cx.update(|window, cx| {
             ContextMenu::build(window, cx, |menu, _, cx| {
-                CommitContextMenuSource::GitGraph(Some(pair))
+                let actions = crate::branch_context_menu::GitMenu::new(
+                    Some(&repository.downgrade()),
+                    &workspace,
+                    pair[0],
+                    cx,
+                )
+                .expect("remote actions");
+                CommitContextMenuSource::GitGraph(Some(pair), None)
                     .add_compare_entry(menu, Some(&repository.downgrade()), &workspace, cx)
+                    .item(actions.interactive_rebase())
                     .entry("Copy SHA", None, |_, _| {})
             })
         });
         menu.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx);
-            assert_eq!(
-                menu.selected_index(),
-                Some(1),
-                "skip disabled Compare Commits"
-            );
+            assert_eq!(menu.selected_index(), Some(2), "skip local-only actions");
         });
     }
 

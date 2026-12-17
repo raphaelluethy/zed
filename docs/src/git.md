@@ -139,6 +139,19 @@ In a local project, the commit menu also lets you:
 
 Hard reset and drop ask for confirmation. Choose **Undo** in the notification or run {#action git::Undo} to restore the previous branch tip. Undo cannot recover uncommitted changes lost to a hard reset.
 
+## Interactive rebase {#interactive-rebase}
+
+In a local repository, right-click the commit you want to use as the new base in the Git Graph or Git Panel history. Choose **Interactive Rebase onto This Commit…**. Zed lists the commits to replay, oldest first. The base itself stays out of the list.
+
+Use the arrows to reorder commits. **Pick** keeps a commit, **Reword** changes its subject, **Edit** pauses after applying it, and **Drop** omits it. **Squash** combines a commit with the previous one and keeps both messages. **Fixup** keeps only the previous message. Choose **Start Rebase** when the list looks right.
+
+The Git Graph offers two shortcuts:
+
+- Check out a branch and commit or stash your changes first. Drag a local branch name onto a commit or branch name. Dragging a commit from the current branch moves the **whole branch**, even if you drag an older commit. Review the list, then choose **Rebase** or **Interactive…**. Zed checks out the source branch when you start the rebase. **Undo** and **Abort** leave it checked out.
+- [Mark two or more commits](#compare-commits) on the current branch, right-click and choose **Squash Selected Commits…**. Zed groups them at the oldest marked commit and replays any intervening commits afterward. You can change the order before starting. You can't include the root commit or replay a range containing merges.
+
+At an **Edit** stop, amend the commit if needed, then choose **Continue** or **Abort** in the conflict resolution tab. After a rebase finishes, **Undo** restores the rebased branch's previous tip.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.

@@ -3002,7 +3002,7 @@ impl GitGraph {
                     .map(|tag_name| SharedString::from(tag_name.to_string()))
                     .collect(),
             },
-            CommitContextMenuSource::GitGraph(self.comparison_pair(cx)),
+            CommitContextMenuSource::GitGraph(self.comparison_pair(cx), self.squash_entry(cx)),
             ref_name,
             self.focus_handle.clone(),
             None,

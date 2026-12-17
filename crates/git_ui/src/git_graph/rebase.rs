@@ -27,6 +27,46 @@ impl Render for RebaseDrag {
 }
 
 impl GitGraph {
+    pub(super) fn squash_entry(&self, cx: &App) -> Option<Box<ContextMenuEntry>> {
+        if self.marked_commits.len() < 2 {
+            return None;
+        }
+        let repository = self.get_repository(cx)?;
+        let entry = ContextMenuEntry::new("Squash Selected Commits…");
+        if !repository.read(cx).git_store()?.read(cx).is_local() {
+            return Some(Box::new(GitMenu::disabled_remote_entry(entry)));
+        }
+        let graph = repository
+            .read(cx)
+            .get_graph_data(self.log_source.clone(), self.log_order)?;
+        let indices = self
+            .marked_commits
+            .iter()
+            .filter_map(|sha| graph.commit_oid_to_index.get(sha));
+        let oldest = if self.log_order == LogOrder::ReverseChronological {
+            indices.min()?
+        } else {
+            indices.max()?
+        };
+        let parent = graph.commit_data.get(*oldest)?.parents.first().copied();
+        let selected = self.marked_commits.clone();
+        let workspace = self.workspace.clone();
+        Some(Box::new(entry.handler(move |window, cx| {
+            let load = match parent {
+                Some(parent) => repository.read(cx).rebase_plan(parent.to_string(), cx),
+                None => Task::ready(Err(anyhow::anyhow!("Cannot squash the root commit."))),
+            };
+            interactive_rebase::open(
+                &workspace,
+                &repository,
+                load,
+                Mode::Squash(selected.clone()),
+                window,
+                cx,
+            );
+        })))
+    }
+
     pub(super) fn rebase_target(
         &self,
         graph: WeakEntity<Self>,

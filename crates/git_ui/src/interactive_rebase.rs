@@ -1,5 +1,5 @@
 use super::*;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use git::repository::{OperationOutcome, RebaseAction, RebaseCommit, RebasePlan};
 use gpui::uniform_list;
 use project::git_store::fork_undo::RecordedOperation;
@@ -10,6 +10,7 @@ use ui::{Headline, HeadlineSize, PopoverMenu, Tooltip};
 pub(super) enum Mode {
     Preview,
     Interactive,
+    Squash(HashSet<Oid>),
 }
 
 pub(super) fn open(
@@ -92,12 +93,26 @@ impl InteractiveRebase {
             !plan.commits.iter().any(|commit| commit.is_merge),
             "Interactive rebase would flatten merges. Choose a range without merge commits."
         );
-        self.rows = plan
+        let mut rows: Vec<_> = plan
             .commits
             .iter()
             .cloned()
             .map(|commit| (commit, RebaseAction::Pick))
             .collect();
+        if let Mode::Squash(selected) = &self.mode {
+            rows.sort_by_key(|(commit, _)| !selected.contains(&commit.sha));
+            anyhow::ensure!(
+                rows.get(..selected.len()).is_some_and(|group| group
+                    .iter()
+                    .all(|(commit, _)| selected.contains(&commit.sha))),
+                "Select only commits in the current branch's history."
+            );
+            for (_, action) in rows.iter_mut().take(selected.len()).skip(1) {
+                *action = RebaseAction::Squash;
+            }
+            self.mode = Mode::Interactive;
+        }
+        self.rows = rows;
         self.plan = Some(plan);
         Ok(())
     }

@@ -72,6 +72,7 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
+- Drag a branch in the Git Graph to preview a rebase, or use [interactive rebase](./docs/src/git.md#interactive-rebase-interactive-rebase) to reorder, reword or squash commits.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
 - Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer).
 - Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.

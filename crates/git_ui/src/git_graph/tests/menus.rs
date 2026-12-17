@@ -134,6 +134,50 @@ fn seed_rebase_plan(fs: &FakeFs, base: Oid, commits: &[Oid]) {
 }
 
 #[gpui::test]
+async fn squash_selected_only_groups_commits_in_the_plan(cx: &mut TestAppContext) {
+    use git::repository::RebaseAction::{Pick, Squash};
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [base, first, other, middle, head] = [1, 2, 3, 4, 5].map(test_oid);
+    let (_project, graph, cx) =
+        open_git_graph_with_history(&fs, &[head, middle, other, first, base], cx).await;
+    seed_rebase_plan(&fs, base, &[first, middle, head]);
+    mount_graph(&graph, cx);
+    let secondary = cx.update(|_, cx| gpui::Modifiers::secondary_key(cx));
+    let mark = |selector, cx: &mut gpui::VisualTestContext| {
+        let row = cx.debug_bounds(selector).expect("row");
+        cx.simulate_click(row.center(), secondary);
+    };
+    let start = |cx: &mut gpui::VisualTestContext| {
+        graph.update_in(cx, |graph, window, cx| {
+            graph.deploy_entry_context_menu(point(px(20.), px(20.)), 0, None, window, cx);
+        });
+        cx.run_until_parked();
+        for button in ["MENU_ITEM-Squash Selected Commits…", "start-rebase"] {
+            let bounds = cx.debug_bounds(button).expect(button);
+            cx.simulate_click(bounds.center(), Default::default());
+            cx.run_until_parked();
+        }
+    };
+    mark("rebase-target-0", cx);
+    mark("rebase-target-3", cx);
+    mark("rebase-target-2", cx);
+    start(cx);
+    assert!(cx.debug_bounds("rebase-row-0").is_none());
+    cx.dispatch_action(menu::Cancel);
+    mark("rebase-target-2", cx);
+    start(cx);
+    fs.with_git_state(Path::new("/project/.git"), false, |state| {
+        assert_eq!(state.fork_operations.started.len(), 1);
+        assert_eq!(
+            state.fork_operations.rebase_actions,
+            [(first, Pick), (head, Squash), (middle, Pick)]
+        );
+    })
+    .expect("only the valid selection ran");
+}
+
+#[gpui::test]
 async fn graph_rebase_drag_previews_before_switching_to_interactive(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
