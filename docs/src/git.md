@@ -122,6 +122,23 @@ In a local repository, open the Git Graph with {#action git_graph::Open}. `Cmd`-
 
 The diff uses the older commit as the base. Choose **Swap** to reverse the comparison in the same tab. To unmark a commit, use the same modifier and click it again. A plain click clears all marks and selects one commit.
 
+## Branch and commit menus
+
+In the Git Graph, right-click a branch name or open its submenu under **+N**. **Check Out Branch** sets up tracking for a remote branch. Only the current branch offers **Rename Branch**.
+
+In a local project, you can also merge, rebase or delete a branch. **Undo** restores a deleted branch at its previous commit, including its upstream and other local branch settings. It cannot restore the reflog. Deleting a remote-tracking branch affects only your local copy.
+
+Right-click a commit in the Git Graph or the Git Panel's history. Choose **Copy SHA** to copy its full ID. **Branch from Here** creates a branch at that commit without checking it out. You can also use it from the branch menu.
+
+In a local project, the commit menu also lets you:
+
+- Check out a commit with a detached HEAD, leaving your branch in place.
+- Cherry-pick or revert the commit on your current branch, or rebase your branch onto it.
+- Reset your branch to the commit. **Soft Reset** keeps changes staged. **Mixed Reset** resets the index but keeps your files. **Hard Reset** also discards changes to tracked files.
+- Drop the commit and replay later commits. You can't drop the root commit, a commit outside your branch's history, or a commit if the range includes a merge.
+
+Hard reset and drop ask for confirmation. Choose **Undo** in the notification or run {#action git::Undo} to restore the previous branch tip. Undo cannot recover uncommitted changes lost to a hard reset.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.

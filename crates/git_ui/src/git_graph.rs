@@ -3,6 +3,7 @@ mod reveal;
 
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
+    branch_context_menu::GitMenu,
     commit_context_menu::{
         CUSTOM_GIT_COMMANDS_DOCS_SLUG, CommitContextMenuData, CommitContextMenuSource,
         commit_context_menu, git_context_menu_tasks, git_task_context,
@@ -1460,6 +1461,7 @@ struct GitGraphContextMenu {
 #[derive(Clone)]
 struct RefMenuEntry {
     ref_name: Option<SharedString>,
+    branch_menu: Option<GitMenu>,
     git_tasks: Vec<(TaskSourceKind, ResolvedTask)>,
 }
 
@@ -1470,12 +1472,16 @@ impl RefMenuEntry {
         git_graph: &Entity<GitGraph>,
         window: &mut Window,
     ) -> ContextMenu {
-        if let Some(ref_name) = self.ref_name {
+        if let Some(ref_name) = self.ref_name.clone() {
             menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
             });
         }
 
+        menu = menu.when_some(
+            self.branch_menu.zip(self.ref_name),
+            |menu, (actions, name)| actions.for_ref(menu, &name),
+        );
         menu = menu.separator().header("Custom Commands");
 
         if self.git_tasks.is_empty() {
@@ -2961,6 +2967,8 @@ impl GitGraph {
         );
         RefMenuEntry {
             ref_name,
+            branch_menu: GitMenu::new(repository.as_ref(), &self.workspace, sha, cx)
+                .filter(|_| !name.starts_with("tag: ")),
             git_tasks,
         }
     }
@@ -5606,6 +5614,7 @@ fn generate_parents_from_oids(
 #[cfg(test)]
 mod tests {
     mod marks;
+    mod menus;
 
     use super::*;
     use anyhow::{Context, Result, bail};

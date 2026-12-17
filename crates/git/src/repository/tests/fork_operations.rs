@@ -14,6 +14,88 @@ pub(super) fn setup_repository(cx: &mut TestAppContext) -> (tempfile::TempDir, R
     (directory, repository)
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn recorded_delete_refuses_a_branch_moved_after_preflight(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, mut repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["branch", "--track", "topic", "main"]);
+    let original = git_command_output(path, ["rev-parse", "topic"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "new"]);
+    let wrapper = path.join("git-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in
+    *" -d "*) git update-ref refs/heads/topic HEAD || exit 1 ;;
+esac
+exec git "$@"
+"#,
+    )
+    .expect("write git wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("make executable");
+    repository.any_git_binary_path = wrapper;
+    Arc::new(repository)
+        .delete_branch_recorded(UndoHead {
+            reference: "refs/heads/topic".into(),
+            oid: original.trim().parse().expect("original tip"),
+        })
+        .await
+        .expect_err("tip moved during deletion");
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "topic"]),
+        git_command_output(path, ["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        git_command_output(path, ["config", "branch.topic.merge"]).trim(),
+        "refs/heads/main"
+    );
+}
+
+#[gpui::test]
+async fn recorded_delete_checks_upstream_and_linked_worktrees(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let repository = Arc::new(repository);
+    let path = directory.path();
+    git_command(path, ["branch", "base"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "new"]);
+    git_command(path, ["branch", "topic"]);
+    git_command(path, ["branch", "--set-upstream-to=base", "topic"]);
+    let original = git_command_output(path, ["rev-parse", "topic"]);
+    let delete = || {
+        repository.clone().delete_branch_recorded(UndoHead {
+            reference: "refs/heads/topic".into(),
+            oid: original.trim().parse().expect("tip"),
+        })
+    };
+    delete().await.expect_err("not merged into upstream");
+    git_command(path, ["branch", "--unset-upstream", "topic"]);
+    git_command(path, ["worktree", "add", "other", "topic"]);
+    delete().await.expect_err("checked out elsewhere");
+    assert_eq!(git_command_output(path, ["rev-parse", "topic"]), original);
+
+    git_command(path, ["worktree", "remove", "other"]);
+    git_command(path, ["init", "--separate-git-dir=store.git"]);
+    git_command(path, ["worktree", "add", "other", "topic"]);
+    let linked = RealGitRepository::new(
+        &path.join("other/.git"),
+        None,
+        Some("git".into()),
+        cx.executor(),
+    )
+    .expect("open linked worktree");
+    Arc::new(linked)
+        .delete_branch_recorded(UndoHead {
+            reference: "refs/heads/main".into(),
+            oid: original.trim().parse().expect("tip"),
+        })
+        .await
+        .expect_err("checked out in the main worktree");
+    assert_eq!(git_command_output(path, ["rev-parse", "main"]), original);
+}
+
 #[gpui::test]
 async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);

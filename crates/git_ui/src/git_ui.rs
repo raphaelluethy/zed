@@ -38,6 +38,7 @@ use crate::{
     text_diff_view::TextDiffView,
 };
 
+pub mod branch_context_menu;
 pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;

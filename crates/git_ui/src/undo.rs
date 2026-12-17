@@ -1,6 +1,6 @@
 use anyhow::Result;
 use git::repository::OperationOutcome;
-use gpui::{App, Entity, Task, WeakEntity, actions};
+use gpui::{App, Entity, SharedString, Task, WeakEntity, actions};
 use notifications::status_toast::StatusToast;
 use project::git_store::{
     Repository,
@@ -36,8 +36,21 @@ pub fn run_recorded(
     operation: RecordedOperation,
     cx: &mut App,
 ) -> Task<Result<OperationOutcome>> {
+    run_recorded_on(workspace, repository, operation, None, None, cx)
+}
+
+pub(super) fn run_recorded_on(
+    workspace: WeakEntity<Workspace>,
+    repository: &Entity<Repository>,
+    operation: RecordedOperation,
+    expected_ref: Option<SharedString>,
+    expected_tip: Option<SharedString>,
+    cx: &mut App,
+) -> Task<Result<OperationOutcome>> {
     let label = operation.label();
-    let result = repository.update(cx, |repository, cx| repository.run_recorded(operation, cx));
+    let result = repository.update(cx, |repository, cx| {
+        repository.run_recorded_on(operation, expected_ref, expected_tip, cx)
+    });
     let repository = repository.downgrade();
     cx.spawn(async move |cx| {
         let recorded = result.await??;
