@@ -10,6 +10,7 @@ pub enum FlowKind {
     Hotfix,
 }
 
+#[derive(Clone)]
 pub enum FlowOperation {
     Start(FlowKind, String),
     Finish(FlowKind),
@@ -18,7 +19,8 @@ pub enum FlowOperation {
 #[derive(Clone, Debug)]
 pub struct FlowUndo {
     original: UndoHead,
-    current: UndoHead,
+    // Standalone deletes restore the branch without touching HEAD or the working tree.
+    current: Option<UndoHead>,
     // An absent old OID means the flow created this branch or annotated tag.
     changes: Vec<(UndoHead, Option<Oid>)>,
     deleted: bool,
@@ -28,6 +30,93 @@ pub struct FlowUndo {
 }
 
 impl FlowUndo {
+    pub(super) async fn delete_branch(
+        repository: &RealGitRepository,
+        tip: UndoHead,
+    ) -> Result<Self> {
+        let git = repository.git_binary_in_worktree()?;
+        let (branch, remote) = if let Some(branch) = tip.reference.strip_prefix("refs/heads/") {
+            (branch, false)
+        } else {
+            let branch = tip
+                .reference
+                .strip_prefix("refs/remotes/")
+                .context("Expected a branch ref")?;
+            ensure!(!branch.ends_with("/HEAD"), "Cannot delete a remote HEAD");
+            (branch, true)
+        };
+        git.check_flow_branch(branch).await?;
+        ensure!(
+            git.flow_tip(tip.reference.clone()).await? == tip,
+            "Branch {branch} moved"
+        );
+        let removed_config = if remote {
+            Vec::new()
+        } else {
+            // Like branch -d, prefer a live upstream to HEAD for the merge check.
+            let upstream = git
+                .run_bounded(&[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(upstream)",
+                    &tip.reference,
+                ])
+                .await?;
+            let upstream = upstream.trim_end_matches(['\r', '\n']);
+            let target = if upstream.is_empty() {
+                None
+            } else {
+                repository
+                    .revparse_batch(vec![upstream.into()])
+                    .await?
+                    .pop()
+                    .flatten()
+            };
+            git.run_bounded(&[
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                &tip.oid.to_string(),
+                target.as_deref().unwrap_or("HEAD"),
+            ])
+            .await
+            .with_context(|| format!("Cannot delete {branch}: not fully merged"))?;
+            let config = git.flow_branch_config(branch).await?;
+            // Zed's worktree list can omit the main checkout with --separate-git-dir.
+            let worktree = git
+                .run_bounded(&[
+                    "for-each-ref",
+                    "--format=%(worktreepath)",
+                    "--",
+                    &tip.reference,
+                ])
+                .await?;
+            ensure!(
+                worktree.trim_end_matches(['\r', '\n']).is_empty(),
+                "Cannot delete {branch}: checked out in a worktree"
+            );
+            config
+        };
+        git.delete_flow_branch(&tip).await?;
+        if !removed_config.is_empty()
+            && let Err(error) = git.remove_flow_branch_config(branch, &removed_config).await
+        {
+            repository
+                .create_ref(tip.reference.clone(), tip.oid.to_string())
+                .await
+                .with_context(|| format!("{error:#}. Could not restore {branch} at {}", tip.oid))?;
+            return Err(error);
+        }
+        Ok(Self {
+            original: tip,
+            current: None,
+            changes: Vec::new(),
+            deleted: true,
+            removed_config,
+            restored_config: Default::default(),
+        })
+    }
+
     pub(super) async fn restore(
         self,
         repository: &RealGitRepository,
@@ -40,13 +129,20 @@ impl FlowUndo {
             repository.operation_in_progress().await?.is_none(),
             "Continue or abort the current Git operation before undoing"
         );
-        ensure!(
-            repository.undo_head().await? == self.current,
-            "Cannot undo Git Flow: HEAD changed"
-        );
-        repository
-            .check_undo_tree(self.current.oid, self.original.oid, RestoreMode::Hard)
-            .await?;
+        if self.original.reference.starts_with("refs/remotes/") {
+            return repository
+                .create_ref(self.original.reference, self.original.oid.to_string())
+                .await;
+        }
+        if let Some(current) = &self.current {
+            ensure!(
+                repository.undo_head().await? == *current,
+                "Cannot undo Git Flow: HEAD changed"
+            );
+            repository
+                .check_undo_tree(current.oid, self.original.oid, RestoreMode::Hard)
+                .await?;
+        }
         let worktrees = repository.worktrees().await?;
         for (expected, _) in &self.changes {
             ensure!(
@@ -59,7 +155,7 @@ impl FlowUndo {
                 .filter(|tree| tree.ref_name.as_deref() == Some(&expected.reference))
                 .count();
             ensure!(
-                count <= usize::from(expected == &self.current),
+                count <= usize::from(Some(expected) == self.current.as_ref()),
                 "Cannot undo Git Flow: {} is checked out elsewhere",
                 expected.reference
             );
@@ -72,13 +168,13 @@ impl FlowUndo {
             !worktrees
                 .iter()
                 .any(|tree| tree.ref_name.as_deref() == Some(reference)),
-            "Cannot undo Git Flow: {reference} is checked out elsewhere"
+            "Cannot undo: {reference} is checked out elsewhere"
         );
         let mut restored = self.restored_config.load(Ordering::Relaxed);
         if restored > 0 {
             ensure!(
                 git.flow_tip(reference.clone()).await? == self.original,
-                "Cannot retry Git Flow undo: {reference} moved"
+                "Cannot retry undo: {reference} moved"
             );
             let config = git.flow_branch_config(branch).await?;
             if config.is_empty() {
@@ -86,14 +182,14 @@ impl FlowUndo {
             } else {
                 ensure!(
                     config == self.removed_config[..restored],
-                    "Cannot retry Git Flow undo: {branch} has new configuration"
+                    "Cannot retry undo: {branch} has new configuration"
                 );
             }
         } else if self.deleted {
             git.require_available(reference).await?;
             ensure!(
                 self.removed_config.is_empty() || git.flow_branch_config(branch).await?.is_empty(),
-                "Cannot undo Git Flow: {branch} has new configuration"
+                "Cannot undo: {branch} has new configuration"
             );
             let create = RefEdit::Create {
                 ref_name: reference.clone(),
@@ -111,16 +207,18 @@ impl FlowUndo {
 
         // Move off the targets first so the transaction never rewrites a checked-out tree.
         let result = async {
-            git.switch_flow_branch(&self.original).await?;
-            ensure!(
-                repository.undo_head().await? == self.original,
-                "Cannot undo Git Flow: {reference} changed"
-            );
+            if self.current.is_some() {
+                git.switch_flow_branch(&self.original).await?;
+                ensure!(
+                    repository.undo_head().await? == self.original,
+                    "Cannot undo Git Flow: {reference} changed"
+                );
+            }
             if !self.removed_config.is_empty() {
                 // A post-checkout hook may have written settings since preflight.
                 ensure!(
                     git.flow_branch_config(branch).await? == self.removed_config[..restored],
-                    "Cannot undo Git Flow: {branch} has new configuration"
+                    "Cannot undo: {branch} has new configuration"
                 );
                 for (key, value) in &self.removed_config[restored..] {
                     git.run_mutation_bounded(&["config", "--local", "--add", key, value])
@@ -129,23 +227,28 @@ impl FlowUndo {
                     restored += 1;
                 }
             }
-            self.restore_refs(&git).await
+            if self.current.is_some() {
+                self.restore_refs(&git).await?;
+            }
+            anyhow::Ok(())
         }
         .await;
         if let Err(error) = result {
             let rollback = async {
-                let checkout = if repository.undo_head().await? == self.original {
-                    git.switch_flow_branch(&self.current).await
-                } else {
-                    Ok(())
-                };
-                if repository.undo_head().await? != self.current {
-                    checkout?;
-                    bail!("HEAD changed during undo");
+                if let Some(current) = &self.current {
+                    let checkout = if repository.undo_head().await? == self.original {
+                        git.switch_flow_branch(current).await
+                    } else {
+                        Ok(())
+                    };
+                    if repository.undo_head().await? != *current {
+                        checkout?;
+                        bail!("HEAD changed during undo");
+                    }
+                    // A post-checkout hook can fail on both switches. Once HEAD is back,
+                    // leaving the recreated branch behind would prevent a retry.
+                    checkout.log_err();
                 }
-                // A post-checkout hook can fail on both switches. Once HEAD is back,
-                // leaving the recreated branch behind would prevent a retry.
-                checkout.log_err();
                 if restored > 0 {
                     git.remove_flow_branch_config(branch, &self.removed_config[..restored])
                         .await
@@ -177,7 +280,7 @@ impl FlowUndo {
                 anyhow::Ok(())
             }
             .await;
-            rollback.with_context(|| format!("{error:#}. Failed to roll back Git Flow undo"))?;
+            rollback.with_context(|| format!("{error:#}. Failed to roll back undo"))?;
             return Err(error);
         }
         Ok(())
@@ -297,7 +400,7 @@ impl RealGitRepository {
             git.require_available(&reference).await?;
             tag = Some(tag_name);
         }
-        git.check_flow_tree().await?;
+        git.check_clean_tree("running Git Flow").await?;
         if matches!(operation, FlowOperation::Start(..)) {
             git.check_flow_branch(&branch).await?;
             let reference = format!("refs/heads/{branch}");
@@ -329,7 +432,7 @@ impl RealGitRepository {
             *undo = Some(FlowUndo {
                 original,
                 changes: vec![(current.clone(), None)],
-                current,
+                current: Some(current),
                 deleted: false,
                 removed_config: Vec::new(),
                 restored_config: Default::default(),
@@ -399,13 +502,13 @@ impl RealGitRepository {
             }
             let record = undo.get_or_insert_with(|| FlowUndo {
                 original: original.clone(),
-                current: target.clone(),
+                current: Some(target.clone()),
                 changes: Vec::new(),
                 deleted: false,
                 removed_config: Vec::new(),
                 restored_config: Default::default(),
             });
-            record.current = target.clone();
+            record.current = Some(target.clone());
             checkout?;
             let command = git.build_command(&[
                 "merge",
@@ -441,7 +544,7 @@ impl RealGitRepository {
                     "{destination} moved during merge"
                 );
             }
-            record.current = merged.clone();
+            record.current = Some(merged.clone());
             record.changes.push((merged.clone(), Some(target.oid)));
             if let Some(tag) = tag.take() {
                 git.run_mutation_bounded(&[
@@ -687,7 +790,7 @@ impl GitBinary {
         Ok(())
     }
 
-    async fn check_flow_tree(&self) -> Result<()> {
+    pub(super) async fn check_clean_tree(&self, operation: &str) -> Result<()> {
         let mut child = self
             .build_command(&[
                 "status",
@@ -695,6 +798,7 @@ impl GitBinary {
                 "--untracked-files=normal",
                 "--ignore-submodules=none",
             ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -702,7 +806,7 @@ impl GitBinary {
         let mut stdout = child.stdout.take().context("git status has no stdout")?;
         ensure!(
             stdout.read(&mut [0]).await? == 0,
-            "Commit or stash your changes before running Git Flow"
+            "Commit or stash your changes before {operation}"
         );
         ensure!(child.status().await?.success(), "Cannot check Git status");
         Ok(())

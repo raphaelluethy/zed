@@ -19,12 +19,14 @@ use workspace::{
 };
 
 mod merge_editor;
+mod merge_tool;
 mod render;
 #[cfg(test)]
 mod tests;
 
 pub(super) use merge_editor::MergeControls;
-use merge_editor::{MergeEditor, SidePanes};
+use merge_editor::{MergeEditor, MergeView, SidePanes};
+pub use merge_tool::open_merge_tool;
 
 actions!(
     git,
@@ -148,7 +150,7 @@ fn update_notification(
     }
 }
 
-fn open(
+pub(super) fn open(
     workspace: &mut Workspace,
     repository: Entity<Repository>,
     window: &mut Window,
@@ -167,6 +169,24 @@ fn open(
     }
 }
 
+// ConflictSet only recognizes complete blocks. A lone separator can be a
+// Markdown heading underline.
+fn is_marker(line: &str) -> bool {
+    line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>") || line.starts_with("|||||||")
+}
+
+fn marker_line(text: &language::Rope) -> Option<usize> {
+    let mut lines = text.chunks().lines();
+    let mut number = 0;
+    while let Some(line) = lines.next() {
+        number += 1;
+        if is_marker(line) {
+            return Some(number);
+        }
+    }
+    None
+}
+
 enum Preview {
     Text(SharedString),
     WholeFile(SharedString),
@@ -174,7 +194,9 @@ enum Preview {
 }
 
 impl Preview {
-    fn from_stages(stages: Result<ConflictStages>) -> Result<(SharedString, [Vec<u8>; 2]), Self> {
+    fn from_stages(
+        stages: Result<ConflictStages>,
+    ) -> Result<(SharedString, merge_editor::Stages<Vec<u8>>, bool), Self> {
         let stages = match stages {
             Ok(stages) => stages,
             Err(error) if error.is::<ConflictStagesTooLarge>() => {
@@ -208,7 +230,11 @@ impl Preview {
                 format!("Binary file   ·   {summary}").into(),
             ))
         } else if let (Some(ours), Some(theirs)) = (stages.ours, stages.theirs) {
-            Ok((summary.into(), [ours, theirs]))
+            Ok((
+                summary.into(),
+                ([ours, theirs], stages.base),
+                stages.uses_binary_merge,
+            ))
         } else {
             Err(Self::WholeFile(
                 format!("{summary}. Choosing the absent side deletes the file.").into(),
@@ -233,8 +259,7 @@ struct ConflictResolutionView {
     selected: Option<RepoPath>,
     preview: Option<Preview>,
     load: Option<Task<()>>,
-    editors: HashMap<RepoPath, MergeEditor>,
-    sides: Option<SidePanes>,
+    editors: HashMap<RepoPath, Entity<MergeView>>,
     mutation: Option<Task<()>>,
     error: Option<SharedString>,
     _subscription: Subscription,
@@ -253,19 +278,21 @@ impl ConflictResolutionView {
                 return;
             }
             let snapshot = repository.read(cx);
-            if operation != snapshot.merge.operation || head != snapshot.merge.operation_head {
+            let changed =
+                operation != snapshot.merge.operation || head != snapshot.merge.operation_head;
+            operation = snapshot.merge.operation;
+            head = snapshot.merge.operation_head.clone();
+            if changed {
                 this.clear_selection(cx);
             } else if let Some(path) = &this.selected
                 && !this.unmerged(path, cx)
             {
                 if this.file_dirty(path, cx) {
-                    this.show_retained_editor();
+                    this.show_retained_editor(cx);
                 } else {
                     this.clear_selection(cx);
                 }
             }
-            operation = snapshot.merge.operation;
-            head = snapshot.merge.operation_head.clone();
             this.refresh_files = true;
             cx.notify();
         });
@@ -279,7 +306,6 @@ impl ConflictResolutionView {
             preview: None,
             load: None,
             editors: HashMap::default(),
-            sides: None,
             mutation: None,
             error: None,
             _subscription: subscription,
@@ -308,7 +334,7 @@ impl ConflictResolutionView {
         // Staging or aborting outside Zed must not strand an unsaved editor.
         let unmerged_count = self.files.len();
         for (path, editor) in &self.editors {
-            if editor.result.read(cx).is_dirty(cx) && !self.unmerged(path, cx) {
+            if editor.read(cx).is_dirty(cx) && !self.unmerged(path, cx) {
                 self.files.push(path.clone());
             }
         }
@@ -318,13 +344,23 @@ impl ConflictResolutionView {
     fn file_dirty(&self, path: &RepoPath, cx: &App) -> bool {
         self.editors
             .get(path)
-            .is_some_and(|editor| editor.result.read(cx).is_dirty(cx))
+            .is_some_and(|editor| editor.read(cx).is_dirty(cx))
     }
 
-    fn clear_selection(&mut self, cx: &App) {
+    fn release_sides(&mut self, cx: &mut App) {
         self.load = None;
+        if let Some(merge) = self
+            .selected
+            .as_ref()
+            .and_then(|path| self.editors.get(path))
+        {
+            merge.update(cx, |merge, _| merge.sides = None);
+        }
+    }
+
+    fn clear_selection(&mut self, cx: &mut App) {
+        self.release_sides(cx);
         self.preview = None;
-        self.sides = None;
         if let Some(path) = self.selected.take()
             && !self.file_dirty(&path, cx)
         {
@@ -332,9 +368,8 @@ impl ConflictResolutionView {
         }
     }
 
-    fn show_retained_editor(&mut self) {
-        self.load = None;
-        self.sides = None;
+    fn show_retained_editor(&mut self, cx: &mut App) {
+        self.release_sides(cx);
         self.preview = Some(Preview::Text("No longer conflicted in the index.".into()));
     }
 
@@ -349,17 +384,20 @@ impl ConflictResolutionView {
         self.error = None;
         cx.notify();
         if !self.unmerged(&path, cx) {
-            self.show_retained_editor();
+            self.show_retained_editor(cx);
             return;
         }
         let repository = self.repository.read(cx);
         let stages = repository.load_conflict_stages(path.clone(), cx);
         let project_path = repository.repo_path_to_project_path(&path, cx);
         let project = self.project.clone();
-        let existing = self.editors.get(&path).map(|editor| editor.buffer.clone());
+        let existing = self
+            .editors
+            .get(&path)
+            .map(|merge| merge.read(cx).editor.buffer.clone());
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             let opened = async {
-                let (summary, stages) = Preview::from_stages(stages.await)?;
+                let (summary, stages, uses_binary_merge) = Preview::from_stages(stages.await)?;
                 let buffer = if let Some(buffer) = existing {
                     buffer
                 } else if let Some(project_path) = project_path {
@@ -372,10 +410,12 @@ impl ConflictResolutionView {
                 } else {
                     return Err(Preview::WholeFile("File outside the project.".into()));
                 };
-                let sides = buffer
-                    .read_with(cx, |buffer, cx| MergeEditor::decode(buffer, stages, cx))
+                let (sides, seed) = buffer
+                    .read_with(cx, |buffer, cx| {
+                        MergeEditor::decode(buffer, stages, uses_binary_merge, cx)
+                    })
                     .await;
-                Ok((summary, buffer, sides))
+                Ok((summary, buffer, sides, seed))
             }
             .await;
             this.update_in(cx, |this, window, cx| {
@@ -384,7 +424,7 @@ impl ConflictResolutionView {
                 }
                 this.load = None;
                 cx.notify();
-                let (summary, buffer, sides) = match opened {
+                let (summary, buffer, sides, seed) = match opened {
                     Ok(opened) => opened,
                     Err(preview) => {
                         this.preview = Some(preview);
@@ -393,8 +433,16 @@ impl ConflictResolutionView {
                 };
                 this.preview = Some(Preview::Text(summary));
                 if !this.editors.contains_key(&path) {
-                    let merge = MergeEditor::new(path.clone(), project, buffer, window, cx);
-                    let editor = merge.result.clone();
+                    if let Some(seed) = seed
+                        && this.writable(cx)
+                        && this.unmerged(&path, cx)
+                        && this.mutation.is_none()
+                    {
+                        seed.apply(&buffer, cx);
+                    }
+                    let git = cx.weak_entity();
+                    let merge = cx.new(|cx| MergeView::for_git(git, project, buffer, window, cx));
+                    let editor = merge.read(cx).editor.result.clone();
                     this.editors.insert(path.clone(), merge);
                     cx.emit(ItemEvent::UpdateTab);
                     let path = path.clone();
@@ -418,10 +466,15 @@ impl ConflictResolutionView {
                     })
                     .detach();
                 }
-                this.sides = Some(SidePanes::Pending {
-                    ropes: sides,
-                    queued: false,
-                });
+                if let Some(merge) = this.editors.get(&path) {
+                    merge.update(cx, |merge, cx| {
+                        merge.sides = Some(SidePanes::Pending {
+                            ropes: sides,
+                            queued: false,
+                        });
+                        cx.notify();
+                    });
+                }
             })
             .log_err();
         }));
@@ -434,8 +487,9 @@ impl ConflictResolutionView {
     ) -> Task<Result<()>> {
         let mut tasks = Vec::new();
         for editor in self.editors.values() {
-            if editor.result.read(cx).is_dirty(cx) {
-                tasks.push(editor.result.update(cx, &mut update));
+            if editor.read(cx).is_dirty(cx) {
+                let result = editor.read(cx).editor.result.clone();
+                tasks.push(result.update(cx, &mut update));
             }
         }
         cx.spawn(async move |_, _| {
@@ -461,7 +515,9 @@ impl ConflictResolutionView {
             .as_ref()
             .and_then(|path| self.editors.get(path))
         {
-            App::notify(cx, editor.result.entity_id());
+            let result = editor.read(cx).editor.result.entity_id();
+            App::notify(cx, result);
+            App::notify(cx, editor.entity_id());
         }
         cx.notify();
     }
@@ -495,7 +551,11 @@ impl ConflictResolutionView {
         {
             return;
         }
-        let Some(buffer) = self.editors.get(&path).map(|editor| editor.buffer.clone()) else {
+        let Some(buffer) = self
+            .editors
+            .get(&path)
+            .map(|merge| merge.read(cx).editor.buffer.clone())
+        else {
             return;
         };
         if buffer.read(cx).is_dirty() || buffer.read(cx).has_conflict() {
@@ -509,18 +569,8 @@ impl ConflictResolutionView {
         let absolute_path = self.repository.read(cx).repo_path_to_abs_path(&path);
         let fs = self.project.read(cx).fs().clone();
         let check = cx.background_spawn(async move {
-            // ConflictSet drives the inline controls, but only recognizes complete blocks.
-            // A lone separator can be a Markdown heading underline.
-            let mut lines = snapshot.text_for_range(0..snapshot.len()).lines();
-            let mut line_number = 0usize;
-            while let Some(line) = lines.next() {
-                line_number += 1;
-                ensure!(
-                    !line.starts_with("<<<<<<<")
-                        && !line.starts_with(">>>>>>>")
-                        && !line.starts_with("|||||||"),
-                    "Remove the conflict marker on line {line_number} and save the file, or stage the file from the Git panel if the line is intentional."
-                );
+            if let Some(line_number) = marker_line(snapshot.as_rope()) {
+                anyhow::bail!("Remove the conflict marker on line {line_number} and save the file, or stage the file from the Git panel if the line is intentional.");
             }
             let metadata = fs
                 .metadata(&absolute_path)
@@ -773,7 +823,7 @@ impl Item for ConflictResolutionView {
         visit: &mut dyn FnMut(gpui::EntityId, &dyn ProjectItem),
     ) {
         for editor in self.editors.values() {
-            editor.result.read(cx).for_each_project_item(cx, visit);
+            editor.read(cx).for_each_project_item(cx, visit);
         }
     }
 
@@ -784,13 +834,13 @@ impl Item for ConflictResolutionView {
     fn is_dirty(&self, cx: &App) -> bool {
         self.editors
             .values()
-            .any(|editor| editor.result.read(cx).is_dirty(cx))
+            .any(|editor| editor.read(cx).is_dirty(cx))
     }
 
     fn has_conflict(&self, cx: &App) -> bool {
         self.editors
             .values()
-            .any(|editor| editor.result.read(cx).has_conflict(cx))
+            .any(|editor| editor.read(cx).has_conflict(cx))
     }
 
     fn can_save(&self, _: &App) -> bool {

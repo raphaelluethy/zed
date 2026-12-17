@@ -7148,6 +7148,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "futures 0.3.34",
  "git",
  "gpui",
@@ -14410,6 +14411,8 @@ name = "pr_ui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-lock",
+ "buffer_diff",
  "credentials_provider",
  "db",
  "editor",
@@ -14418,7 +14421,10 @@ dependencies = [
  "git_hosting_providers",
  "gpui",
  "gpui_http_client",
+ "language",
  "menu",
+ "multi_buffer",
+ "picker",
  "project",
  "serde_json",
  "settings",
@@ -16829,6 +16835,32 @@ dependencies = [
  "workspace",
  "zed_actions",
  "ztracing",
+]
+
+[[package]]
+name = "search_everywhere"
+version = "0.1.0"
+dependencies = [
+ "command_palette",
+ "db",
+ "editor",
+ "file_finder",
+ "futures 0.3.34",
+ "gpui",
+ "language",
+ "lsp",
+ "menu",
+ "picker",
+ "picker_preview",
+ "project",
+ "project_symbols",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
 ]
 
 [[package]]
@@ -23395,6 +23427,7 @@ dependencies = [
  "sandbox",
  "sandbox_linux",
  "search",
+ "search_everywhere",
  "semver",
  "serde",
  "serde_json",

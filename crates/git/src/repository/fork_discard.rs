@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use tempfile::{NamedTempFile, TempPath};
 use util::paths::PathExt as _;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DiscardPaths {
     pub all: Vec<RepoPath>,
     pub unstaged: Vec<RepoPath>,

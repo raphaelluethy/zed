@@ -64,6 +64,7 @@ pub struct PullRequestSummary {
 #[derive(Clone, Debug)]
 pub struct PullRequestDetail {
     pub summary: PullRequestSummary,
+    pub node_id: Option<SharedString>,
     pub body: SharedString,
     pub created_at: SharedString,
     pub source_branch: SharedString,
@@ -72,6 +73,8 @@ pub struct PullRequestDetail {
     /// The base commit the host reports. On GitHub this is the target branch
     /// tip, which can differ from the merge base.
     pub base_sha: Option<Oid>,
+    /// GitLab also needs the target tip at the start of this diff version.
+    pub start_sha: Option<Oid>,
     pub mergeable: Option<bool>,
     pub commits: Option<u32>,
     pub changed_files: Option<u32>,
@@ -92,6 +95,35 @@ pub struct PullRequestFile {
 pub enum DiffSide {
     Left,
     Right,
+}
+
+#[derive(Clone, Debug)]
+pub enum ReviewAction {
+    Reply(SharedString),
+    Comment {
+        path: RepoPath,
+        previous_path: Option<RepoPath>,
+        line: u32,
+        /// One-based base line for unchanged context, which GitLab needs alongside the head line.
+        base_line: Option<u32>,
+        side: DiffSide,
+    },
+    Approve,
+    RequestChanges,
+    Retract,
+    Merge {
+        squash: bool,
+    },
+    SetDraft(bool),
+    Close,
+    Reopen,
+    RequestReviewers(Vec<ReviewerCandidate>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReviewerCandidate {
+    pub login: SharedString,
+    pub id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +240,42 @@ pub trait PullRequestHost: Send + Sync {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<PullRequestDetail>;
+
+    async fn reviewer_candidates(
+        &self,
+        remote: &ParsedGitRemote,
+        cursor: Option<&PageCursor>,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<Page<ReviewerCandidate>>;
+
+    async fn submit_review(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        action: &ReviewAction,
+        body: &str,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<()>;
+
+    async fn merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Oid>;
+
+    /// Return the immutable blob ID and UTF-8 contents at the given commit.
+    async fn file_content(
+        &self,
+        remote: &ParsedGitRemote,
+        revision: Oid,
+        path: &RepoPath,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<(Oid, String)>;
 
     async fn pull_request_files(
         &self,

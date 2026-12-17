@@ -1,7 +1,6 @@
 use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
 pub(super) const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_OID_BYTES: u64 = SHA256_HEX_LENGTH as u64 + 2;
 const MAX_SUMMARY_BYTES: u64 = 1024 * 1024;
@@ -39,6 +38,17 @@ pub struct ConflictStages {
     /// Index stage 3 (the replayed commit during a rebase).
     pub theirs: Option<Vec<u8>>,
     pub is_binary: bool,
+    pub uses_binary_merge: bool,
+}
+
+impl ConflictStages {
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub fn is_binary_stage(bytes: &[u8]) -> bool {
+        let (bom, content) = decode_byte_header(bytes);
+        content == ByteContent::Binary
+            || (bom.is_none() && content == ByteContent::Unknown && is_binary_content(bytes))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -142,6 +152,13 @@ impl BlobBudget {
 pub trait ForkGitOperations: ForkRebase + ForkUndo {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
+    fn delete_branch_recorded(
+        self: Arc<Self>,
+        _tip: UndoHead,
+    ) -> BoxFuture<'static, Result<FlowUndo>> {
+        async { bail!("Branch deletion requires a local Git repository") }.boxed()
+    }
+
     /// A failed step can still leave earlier steps to undo.
     fn run_flow(
         self: Arc<Self>,
@@ -236,6 +253,16 @@ impl ForkGitOperations for RealGitRepository {
             .boxed()
     }
 
+    fn delete_branch_recorded(
+        self: Arc<Self>,
+        tip: UndoHead,
+    ) -> BoxFuture<'static, Result<FlowUndo>> {
+        self.executor
+            .clone()
+            .spawn(async move { FlowUndo::delete_branch(&self, tip).await })
+            .boxed()
+    }
+
     fn run_flow(
         self: Arc<Self>,
         operation: FlowOperation,
@@ -308,7 +335,7 @@ impl ForkGitOperations for RealGitRepository {
     }
 
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
-        self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+        self.load_conflict_stages_with_limit(path, ConflictStages::MAX_BYTES)
             .boxed()
     }
 
@@ -465,7 +492,10 @@ impl RealGitRepository {
                     // After a failed or cancelled abort, both Continue and Skip can
                     // accept a rejected todo under Git's default missingCommitsCheck.
                     git.build_command_with_config(
-                        &[("rebase.missingCommitsCheck", "error")],
+                        &[
+                            ("rebase.missingCommitsCheck", "error"),
+                            ("rebase.updateRefs", "false"),
+                        ],
                         &arguments,
                     )
                 } else {
@@ -498,12 +528,16 @@ impl RealGitRepository {
                     operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let mut command = git.build_command(&[operation.command()]);
-                if operation == GitOperation::Rebase {
+                let mut command = if operation == GitOperation::Rebase {
                     git.clear_rebase_files()?;
+                    // Undo restores only the current branch.
+                    git.build_command_with_config(
+                        &[("rebase.updateRefs", "false")],
+                        &[operation.command()],
+                    )
                 } else {
-                    command.arg("--no-edit");
-                }
+                    git.build_command(&[operation.command(), "--no-edit"])
+                };
                 command.args(revisions);
                 git.run_operation(command, None).await
             })
@@ -521,7 +555,16 @@ impl RealGitRepository {
             let mut stages = ConflictStages::default();
             let mut remaining = limit_bytes;
             let path_argument = format!("--path={}", path.as_unix_str());
-            for (stage, object) in git.unmerged_objects(&path).await? {
+            let check_merge = ["check-attr", "-z", "merge", "--", path.as_unix_str()];
+            let (objects, attributes) =
+                futures::join!(git.unmerged_objects(&path), git.run_bounded(&check_merge));
+            stages.uses_binary_merge = attributes
+                .with_context(|| format!("git check-attr merge failed for {path:?}"))
+                .log_err()
+                .is_some_and(|output| {
+                    matches!(output.split('\0').nth(2), Some("unset" | "binary"))
+                });
+            for (stage, object) in objects? {
                 let Some(object) = object else { continue };
                 let slot = match stage {
                     1 => &mut stages.base,
@@ -581,11 +624,7 @@ impl RealGitRepository {
                 );
                 let bytes = output.stdout;
                 remaining -= bytes.len() as u64;
-                let (bom, content) = decode_byte_header(&bytes);
-                stages.is_binary |= content == ByteContent::Binary
-                    || (bom.is_none()
-                        && content == ByteContent::Unknown
-                        && is_binary_content(&bytes));
+                stages.is_binary |= ConflictStages::is_binary_stage(&bytes);
                 *slot = Some(bytes);
             }
             Ok(stages)
@@ -844,14 +883,18 @@ impl GitBinary {
         mut command: util::command::Command,
         previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = Self::output_bounded(
+        let Output {
+            stdout,
+            stderr,
+            status,
+        } = Self::output_bounded(
             command.env("GIT_EDITOR", "true").kill_on_drop(false),
             MAX_RANGE_DIFF_BYTES,
             MAX_DIAGNOSTIC_BYTES,
         )
         .await?;
         let active = operation_in_progress(&self.git_directory)?;
-        if output.status.success() {
+        if status.success() {
             return Ok(if active.is_some() {
                 OperationOutcome::Stopped
             } else {
@@ -859,7 +902,7 @@ impl GitBinary {
             });
         }
         // A failed commit hook can leave the same markers as a conflict.
-        if output.status.code() == Some(1)
+        if status.code() == Some(1)
             && active.is_some()
             // Retrying the same empty pick needs Git's guidance, not another stop.
             && (previous_pick.is_none() || previous_pick != self.operation_oid("CHERRY_PICK_HEAD")?)
@@ -875,9 +918,9 @@ impl GitBinary {
             }
         }
         Err(GitBinaryCommandError {
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            status: output.status,
+            stdout: decode_git_output(stdout),
+            stderr: decode_git_output(stderr),
+            status,
         }
         .into())
     }

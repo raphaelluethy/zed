@@ -33,6 +33,8 @@ use workspace::PathList;
 use workspace::item::ItemHandle;
 use workspace::{AppState, MultiWorkspace, OpenOptions, OpenResult, SerializedWorkspaceLocation};
 
+mod merge_tool;
+
 #[derive(Default, Debug)]
 pub struct OpenRequest {
     pub kind: Option<OpenRequestKind>,
@@ -607,6 +609,10 @@ pub async fn handle_cli_request(
     cx: &mut AsyncApp,
 ) {
     match request {
+        CliRequest::Merge {
+            paths,
+            open_behavior,
+        } => merge_tool::open(*paths, open_behavior, responses.as_ref(), app_state, cx).await,
         CliRequest::Open {
             urls,
             paths,
@@ -1183,6 +1189,8 @@ mod tests {
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
     use workspace::{AppState, MultiWorkspace, Workspace};
+
+    mod merge_requests;
 
     struct DiscardResponseSink;
 

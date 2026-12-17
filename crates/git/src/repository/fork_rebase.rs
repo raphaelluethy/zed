@@ -28,6 +28,8 @@ pub struct RebasePlan {
     pub head: Oid,
     /// The full branch ref, or `HEAD` when detached.
     pub head_ref: String,
+    /// A graph preview may replay a different branch without checking it out first.
+    pub checkout: Option<UndoHead>,
     /// Oldest first, including merges so callers can warn before editing.
     pub commits: Arc<[RebaseCommit]>,
 }
@@ -43,10 +45,25 @@ pub struct RebaseCommit {
 pub enum RebaseAction {
     Pick,
     Reword(String),
+    RewordSubject(String),
     Edit,
     Squash,
     Fixup,
     Drop,
+}
+
+fn reword_too_large(sha: Oid) -> anyhow::Error {
+    anyhow::anyhow!("Reword message for {sha} exceeds {MAX_REWORD_MESSAGE_BYTES} bytes")
+}
+
+fn validate_reword_size(sha: Oid, bytes: usize, total: &mut usize) -> Result<()> {
+    anyhow::ensure!(bytes <= MAX_REWORD_MESSAGE_BYTES, reword_too_large(sha));
+    *total += bytes;
+    anyhow::ensure!(
+        *total <= MAX_TOTAL_REWORD_BYTES,
+        "Combined reword messages exceed {MAX_TOTAL_REWORD_BYTES} bytes at {sha}"
+    );
+    Ok(())
 }
 
 impl RebasePlan {
@@ -72,16 +89,8 @@ impl RebasePlan {
                         "Cannot squash or fix up without a previous commit"
                     );
                 }
-                RebaseAction::Reword(message) => {
-                    anyhow::ensure!(
-                        message.len() <= MAX_REWORD_MESSAGE_BYTES,
-                        "Reword message for {sha} exceeds {MAX_REWORD_MESSAGE_BYTES} bytes"
-                    );
-                    total_bytes += message.len();
-                    anyhow::ensure!(
-                        total_bytes <= MAX_TOTAL_REWORD_BYTES,
-                        "Combined reword messages exceed {MAX_TOTAL_REWORD_BYTES} bytes at {sha}"
-                    );
+                RebaseAction::Reword(message) | RebaseAction::RewordSubject(message) => {
+                    validate_reword_size(*sha, message.len(), &mut total_bytes)?;
                     anyhow::ensure!(
                         !message.trim().is_empty() && !message.contains('\0'),
                         "Invalid reword message for {sha}"
@@ -116,6 +125,19 @@ pub trait ForkRebase {
 
     fn rebase_plan(&self, upstream: String) -> BoxFuture<'_, Result<RebasePlan>>;
 
+    fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        dragged: Oid,
+        branch: Option<String>,
+    ) -> BoxFuture<'_, Result<RebasePlan>>;
+
+    fn rebase_previewed(
+        &self,
+        plan: RebasePlan,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// `actions` lists every commit from `plan` once, in the desired replay order.
     fn rebase_interactive(
         &self,
@@ -149,6 +171,7 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move {
                 git?.rebase_plan_with_limits(
                     upstream,
+                    None,
                     MAX_REBASE_PLAN_COMMITS,
                     MAX_REBASE_PLAN_BYTES,
                 )
@@ -157,10 +180,79 @@ impl ForkRebase for RealGitRepository {
             .boxed()
     }
 
+    fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        dragged: Oid,
+        branch: Option<String>,
+    ) -> BoxFuture<'_, Result<RebasePlan>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let checkout = git.undo_head().await?;
+                anyhow::ensure!(
+                    branch.is_none() || checkout.reference != "HEAD",
+                    "Check out a branch before rebasing another branch"
+                );
+                let source = branch.as_deref().unwrap_or(&checkout.reference);
+                let mut plan = git
+                    .rebase_plan_with_limits(
+                        target.to_string(),
+                        Some(source),
+                        MAX_REBASE_PLAN_COMMITS,
+                        MAX_REBASE_PLAN_BYTES,
+                    )
+                    .await?;
+                if branch.is_some() {
+                    anyhow::ensure!(dragged == plan.head, STALE_REBASE_PLAN);
+                } else {
+                    anyhow::ensure!(
+                        git.is_ancestor(dragged, plan.head).await?,
+                        "Drag a commit on the current branch"
+                    );
+                }
+                anyhow::ensure!(
+                    !git.is_ancestor(target, plan.head).await?,
+                    "The branch already contains this commit"
+                );
+                plan.checkout = Some(checkout);
+                Ok(plan)
+            })
+            .boxed()
+    }
+
+    fn rebase_previewed(
+        &self,
+        plan: RebasePlan,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        let checked = self.executor.spawn(async move {
+            git?.check_rebase_plan(&plan).await?;
+            Ok::<_, anyhow::Error>(plan)
+        });
+        async move {
+            let plan = checked.await?;
+            let source = plan
+                .head_ref
+                .strip_prefix("refs/heads/")
+                .context("Expected a local branch")?;
+            anyhow::ensure!(source != "HEAD", "Cannot rebase a branch named HEAD");
+            self.rebase_branch(
+                plan.upstream_oid.to_string(),
+                source.to_owned(),
+                environment,
+            )
+            .await
+        }
+        .boxed()
+    }
+
     fn rebase_interactive(
         &self,
         plan: RebasePlan,
-        actions: Vec<(Oid, RebaseAction)>,
+        mut actions: Vec<(Oid, RebaseAction)>,
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         let git = self.git_binary_in_worktree();
@@ -168,6 +260,44 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 plan.validate_actions(&actions)?;
+                let mut total_bytes = 0;
+                for (sha, action) in &mut actions {
+                    if let RebaseAction::RewordSubject(subject) = action {
+                        let revision = sha.to_string();
+                        ensure_revision_is_not_an_option(&revision)?;
+                        let output = git
+                            .read_rev_list(
+                                &[
+                                    "--max-count=1",
+                                    "--format=%b%x00",
+                                    "--encoding=UTF-8",
+                                    &revision,
+                                    "--",
+                                ],
+                                MAX_REWORD_MESSAGE_BYTES as u64,
+                            )
+                            .await
+                            .map_err(|error| match error.downcast_ref::<RebasePlanTooLarge>() {
+                                Some(RebasePlanTooLarge::Bytes { .. }) => reword_too_large(*sha),
+                                _ => error
+                                    .context(format!("Cannot read the body of {sha} for reword")),
+                            })?;
+                        let body = output
+                            .strip_suffix(b"\0\n")
+                            .context("Missing commit body")?;
+                        subject.push('\n');
+                        if !body.is_empty() {
+                            subject.push('\n');
+                            subject.push_str(std::str::from_utf8(body).with_context(|| {
+                                format!("Commit body of {sha} is not valid UTF-8")
+                            })?);
+                        }
+                        *action = RebaseAction::Reword(std::mem::take(subject));
+                    }
+                    if let RebaseAction::Reword(message) = action {
+                        validate_reword_size(*sha, message.len(), &mut total_bytes)?;
+                    }
+                }
                 let merge_state = git.git_directory.join(crate::REBASE_MERGE_DIR);
                 let apply_state = git.git_directory.join(crate::REBASE_APPLY_DIR);
                 anyhow::ensure!(
@@ -176,13 +306,7 @@ impl ForkRebase for RealGitRepository {
                         && operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let (head, upstream_oid, head_ref) = git.rebase_tips(&plan.upstream).await?;
-                anyhow::ensure!(
-                    head == plan.head
-                        && upstream_oid == plan.upstream_oid
-                        && head_ref == plan.head_ref,
-                    STALE_REBASE_PLAN
-                );
+                git.check_rebase_plan(&plan).await?;
                 let upstream = plan.upstream_oid.to_string();
                 ensure_revision_is_not_an_option(&upstream)?;
 
@@ -221,6 +345,14 @@ impl ForkRebase for RealGitRepository {
                         &upstream,
                     ],
                 );
+                if plan.checkout.is_some() {
+                    let source = plan
+                        .head_ref
+                        .strip_prefix("refs/heads/")
+                        .context("Expected a local branch")?;
+                    ensure_revision_is_not_an_option(source)?;
+                    command.arg(source);
+                }
                 command.env("ZED_REBASE_TODO", &todo).env(
                     "GIT_SEQUENCE_EDITOR",
                     r#": > "$ZED_REBASE_TODO.started" && cp -- "$ZED_REBASE_TODO""#,
@@ -260,6 +392,7 @@ fn write_todo(directory: &Path, run: Uuid, actions: Vec<(Oid, RebaseAction)>) ->
             RebaseAction::Squash => "squash",
             RebaseAction::Fixup => "fixup",
             RebaseAction::Drop => "drop",
+            RebaseAction::RewordSubject(_) => bail!("Missing reword message for {sha}"),
             RebaseAction::Reword(message) => {
                 fs::write(directory.join(sha.to_string()), message)?;
                 // Skip and empty picks still run the next exec. Never amend their predecessor.
@@ -322,17 +455,66 @@ impl GitBinary {
         Ok(())
     }
 
-    async fn rebase_tips(&self, upstream: &str) -> Result<(Oid, Oid, String)> {
+    async fn is_ancestor(&self, ancestor: Oid, tip: Oid) -> Result<bool> {
+        let ancestor = ancestor.to_string();
+        let tip = tip.to_string();
+        ensure_revision_is_not_an_option(&ancestor)?;
+        ensure_revision_is_not_an_option(&tip)?;
+        let status = self
+            .build_command(&["merge-base", "--is-ancestor", &ancestor, &tip])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("Cannot check commit ancestry: {status}"),
+        }
+    }
+
+    async fn check_rebase_plan(&self, plan: &RebasePlan) -> Result<()> {
+        let source = if let Some(checkout) = &plan.checkout {
+            self.check_clean_tree("rebasing").await?;
+            anyhow::ensure!(self.undo_head().await? == *checkout, STALE_REBASE_PLAN);
+            Some(plan.head_ref.as_str())
+        } else {
+            None
+        };
+        let (head, upstream_oid, head_ref) = self.rebase_tips(&plan.upstream, source).await?;
+        anyhow::ensure!(
+            head == plan.head && upstream_oid == plan.upstream_oid && head_ref == plan.head_ref,
+            STALE_REBASE_PLAN
+        );
+        Ok(())
+    }
+
+    async fn rebase_tips(
+        &self,
+        upstream: &str,
+        source: Option<&str>,
+    ) -> Result<(Oid, Oid, String)> {
         ensure_revision_is_not_an_option(upstream)?;
+        if let Some(reference) = source {
+            let name = reference
+                .strip_prefix("refs/heads/")
+                .context("Drag a local branch or check one out first")?;
+            anyhow::ensure!(name != "HEAD", "Cannot rebase a branch named HEAD");
+            ensure_revision_is_not_an_option(name)?;
+            self.run_bounded(&["check-ref-format", reference]).await?;
+        }
+        let revision = source.unwrap_or("HEAD");
+        ensure_revision_is_not_an_option(revision)?;
         // A branch switch or an upstream advance can leave the commit list unchanged.
         let tips = self
             .run_bounded(&[
                 "rev-parse",
                 "--revs-only",
-                "HEAD",
+                revision,
                 &format!("{upstream}^{{commit}}"),
                 "--symbolic-full-name",
-                "HEAD",
+                revision,
                 "--",
             ])
             .await?;
@@ -342,48 +524,37 @@ impl GitBinary {
         else {
             bail!("Cannot resolve HEAD and upstream {upstream:?} for rebase");
         };
+        anyhow::ensure!(
+            source.is_none_or(|reference| reference == head_ref),
+            STALE_REBASE_PLAN
+        );
         Ok((head.parse()?, target.parse()?, head_ref.into()))
     }
 
     pub(super) async fn rebase_plan_with_limits(
         &self,
         upstream: String,
+        source: Option<&str>,
         max_commits: usize,
         max_bytes: u64,
     ) -> Result<RebasePlan> {
-        let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream).await?;
+        let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream, source).await?;
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
-        let output = Self::output_bounded(
-            self.build_command(&[
-                "rev-list",
-                "--reverse",
-                "--topo-order",
-                &format!("--max-count={}", max_commits + 1),
-                "--no-commit-header",
-                "--format=%H%x00%P%x00%s%x00",
-                &range,
-                "--",
-            ])
-            .kill_on_drop(true),
-            max_bytes,
-            MAX_DIAGNOSTIC_BYTES,
-        )
-        .await
-        .map_err(|error| {
-            if error.is::<OutputTooLarge>() {
-                RebasePlanTooLarge::Bytes { limit: max_bytes }.into()
-            } else {
-                error
-            }
-        })?;
-        anyhow::ensure!(
-            output.status.success(),
-            "git rev-list failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let output = decode_git_output(output.stdout);
+        let bytes = self
+            .read_rev_list(
+                &[
+                    "--reverse",
+                    "--topo-order",
+                    &format!("--max-count={}", max_commits + 1),
+                    "--format=%H%x00%P%x00%s%x00",
+                    &range,
+                    "--",
+                ],
+                max_bytes,
+            )
+            .await?;
+        let output = decode_git_output(bytes);
         let mut commits = Vec::new();
         for record in output.split_terminator("\0\n") {
             anyhow::ensure!(
@@ -403,7 +574,33 @@ impl GitBinary {
             upstream_oid,
             head,
             head_ref,
+            checkout: None,
             commits: commits.into(),
         })
+    }
+
+    async fn read_rev_list(&self, arguments: &[&str], max_bytes: u64) -> Result<Vec<u8>> {
+        let output = Self::output_bounded(
+            self.build_command(&["rev-list", "--no-commit-header"])
+                .args(arguments)
+                .kill_on_drop(true),
+            max_bytes,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await
+        .map_err(|error| {
+            if error.is::<OutputTooLarge>() {
+                RebasePlanTooLarge::Bytes { limit: max_bytes }.into()
+            } else {
+                error
+            }
+        })?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git rev-list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(output.stdout)
     }
 }

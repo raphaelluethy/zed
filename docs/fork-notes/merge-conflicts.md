@@ -91,6 +91,64 @@ Upstream files to check during a sync:
 
 MC3a fixes no upstream bug. It leaves the inline actions and remote protocol unchanged.
 
+## MC3b: Navigate conflicts
+
+Use the arrows in the file header to move between conflicts, or click the
+counter to cycle back to the first. The gutter stripe follows the selected
+conflict in every pane. Other conflicts appear dimmer in the side panes.
+Vertical scrolling follows the corresponding lines, accounting for the
+marker and control rows. Each editor keeps its own horizontal position.
+
+MC3b changes no upstream files and fixes no upstream bug.
+
+## MC3c: Compare stages with Result
+
+**Show Base** opens a fourth read-only pane when Git has a common ancestor.
+Each visible stage highlights changes from Result outside conflict regions.
+The editor compares snapshots after the first draw and waits 150 ms after
+an edit before comparing again. Switching files or reloading drops the task.
+
+An inverted `BufferDiff` on a singleton multibuffer preserved the stage text,
+but the spike returned no changed words for replacements with unequal line
+counts and empty stage ranges for marker lines. The panes use
+`language::line_diff` instead. For replacements of at most eight lines and
+512 bytes on each side, `language::word_diff_ranges` adds word highlights.
+Larger changes keep the line highlight.
+
+MC3c changes no upstream files and fixes no upstream bug.
+
+## MC4: Merge text without conflict markers
+
+Git can leave a text file marked `-merge` or `merge=binary` unchanged in the working tree.
+The stage loader checks the `merge` attribute alongside `ls-files`. On other
+paths, the tab leaves `git checkout --ours` resolutions alone.
+When Result has no unsaved changes or conflict markers and matches Ours,
+the merge editor applies clean changes and inserts markers where both sides
+changed the same lines differently. Undo reverses the entire merge in one
+step. Nothing is saved or staged automatically. A manual resolution stays
+intact, even if it differs from Ours by just one character.
+
+MC4 changes no upstream files and fixes no upstream bug.
+
+## MC5: External merges
+
+`--merge` uses its own IPC request because bincode accepts trailing bytes.
+An older app would silently drop an extra field on `Open` and could report
+success without opening the merge editor. It rejects the unknown `Merge`
+variant instead. The CLI exits with status 1 if the connection closes
+without a result. Ordinary requests keep their existing wire format.
+
+### Upstream files
+
+- `crates/cli/src/main.rs` parses the four paths and delegates the merge to the CLI's merge module.
+- `crates/cli/src/cli.rs` appends `CliRequest::Merge` after `DebugState`.
+- `crates/zed/src/zed/open_listener.rs` routes merge requests to a separate wait loop.
+- `crates/git_ui/src/git_ui.rs` exports the merge tool entry point. `crates/git_ui/Cargo.toml` makes the filesystem dependency available outside tests.
+- `docs/src/git.md` explains how to configure and use the merge tool. `README.md` links to those instructions.
+
+The fork's `fork_operations.rs` shares the stage size limit and binary check
+with the tool. MC5 fixes no upstream bug and changes no remote protocol.
+
 ## `git_store` follow-up: Consecutive conflicts in the same file
 
 If a rebase or cherry-pick stops on the same file in two consecutive commits,

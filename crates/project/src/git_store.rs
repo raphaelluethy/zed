@@ -1,5 +1,6 @@
 mod conflict_set;
 pub mod diff_buffer_list;
+mod fork_branches;
 mod fork_operations;
 mod fork_rebase;
 pub mod fork_undo;
@@ -10821,6 +10822,10 @@ impl Repository {
     /// currently running git command and when it started
     pub fn current_job(&self) -> Option<JobInfo> {
         self.active_jobs.values().next().cloned()
+    }
+
+    pub fn active_jobs(&self) -> impl Iterator<Item = &JobInfo> {
+        self.active_jobs.values()
     }
 
     pub fn job_debug_queue(&self) -> &job_debug_queue::GitJobDebugQueue {

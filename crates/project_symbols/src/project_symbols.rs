@@ -1,3 +1,5 @@
+mod detached;
+
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -46,6 +48,7 @@ pub struct ProjectSymbolsDelegate {
     external_match_candidates: Arc<Vec<StringMatchCandidate>>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
+    detached_query: Option<std::rc::Weak<()>>,
 }
 
 impl ProjectSymbolsDelegate {
@@ -59,6 +62,7 @@ impl ProjectSymbolsDelegate {
             external_match_candidates: Default::default(),
             matches: Default::default(),
             show_worktree_root_name: false,
+            detached_query: None,
         }
     }
 
@@ -219,6 +223,9 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .rsplit_once("::")
             .map_or(&*query, |(_, suffix)| suffix)
             .to_owned();
+        if self.detached_query.is_some() {
+            return self.stream_matches(&query, query_filter, cx);
+        }
         self.filter(&query_filter, window, cx);
         self.show_worktree_root_name = self.project.read(cx).visible_worktrees(cx).count() > 1;
         let symbols = self

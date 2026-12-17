@@ -38,6 +38,7 @@ use crate::{
     text_diff_view::TextDiffView,
 };
 
+pub mod branch_context_menu;
 pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;
@@ -45,6 +46,7 @@ mod commit_modal;
 pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_resolution;
+pub use conflict_resolution::open_merge_tool;
 mod conflict_view;
 mod diff_multibuffer;
 mod git_flow;
@@ -54,6 +56,7 @@ mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
+mod interactive_rebase;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;

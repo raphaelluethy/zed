@@ -9,6 +9,7 @@ mod github;
 mod github_pull_requests;
 mod gitiles;
 mod gitlab;
+mod gitlab_pull_requests;
 mod sourcehut;
 mod tangled;
 

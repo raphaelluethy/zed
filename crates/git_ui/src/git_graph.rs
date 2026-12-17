@@ -1,8 +1,10 @@
 mod marks;
+mod rebase;
 mod reveal;
 
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
+    branch_context_menu::GitMenu,
     commit_context_menu::{
         CUSTOM_GIT_COMMANDS_DOCS_SLUG, CommitContextMenuData, CommitContextMenuSource,
         commit_context_menu, git_context_menu_tasks, git_task_context,
@@ -1460,6 +1462,7 @@ struct GitGraphContextMenu {
 #[derive(Clone)]
 struct RefMenuEntry {
     ref_name: Option<SharedString>,
+    branch_menu: Option<GitMenu>,
     git_tasks: Vec<(TaskSourceKind, ResolvedTask)>,
 }
 
@@ -1470,12 +1473,16 @@ impl RefMenuEntry {
         git_graph: &Entity<GitGraph>,
         window: &mut Window,
     ) -> ContextMenu {
-        if let Some(ref_name) = self.ref_name {
+        if let Some(ref_name) = self.ref_name.clone() {
             menu = menu.entry("Copy Ref Name", None, move |_window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(ref_name.to_string()));
             });
         }
 
+        menu = menu.when_some(
+            self.branch_menu.zip(self.ref_name),
+            |menu, (actions, name)| actions.for_ref(menu, &name),
+        );
         menu = menu.separator().header("Custom Commands");
 
         if self.git_tasks.is_empty() {
@@ -2125,6 +2132,10 @@ impl GitGraph {
             .id(chip_id)
             .min_w_0()
             .overflow_hidden()
+            .map(|chip| {
+                let graph = cx.weak_entity();
+                self.rebase_target(graph, chip, Some(commit_idx), Some(name.clone()), cx)
+            })
             .child(Self::ref_chip(
                 name.clone(),
                 accent_color,
@@ -2961,6 +2972,8 @@ impl GitGraph {
         );
         RefMenuEntry {
             ref_name,
+            branch_menu: GitMenu::new(repository.as_ref(), &self.workspace, sha, cx)
+                .filter(|_| !name.starts_with("tag: ")),
             git_tasks,
         }
     }
@@ -2989,7 +3002,7 @@ impl GitGraph {
                     .map(|tag_name| SharedString::from(tag_name.to_string()))
                     .collect(),
             },
-            CommitContextMenuSource::GitGraph(self.comparison_pair(cx)),
+            CommitContextMenuSource::GitGraph(self.comparison_pair(cx), self.squash_entry(cx)),
             ref_name,
             self.focus_handle.clone(),
             None,
@@ -4356,7 +4369,7 @@ impl GitGraph {
         column: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        column
+        self.rebase_target(cx.weak_entity(), column, None, None, cx)
             .cursor_pointer()
             .on_scroll(cx.listener(Self::handle_graph_scroll))
             .on_mouse_move(cx.listener(Self::handle_graph_mouse_move))
@@ -4763,6 +4776,9 @@ impl Render for GitGraph {
                                     };
 
                                     row.h(row_height)
+                                        .when_some(weak_self.upgrade(), |row, graph| {
+                                            graph.read(cx).rebase_target(weak_self.clone(), row, Some(index), None, cx)
+                                        })
                                         .cursor_pointer()
                                         .when(is_selected || is_context_menu_target, |row| {
                                             row.bg(selected_bg)
@@ -5606,6 +5622,7 @@ fn generate_parents_from_oids(
 #[cfg(test)]
 mod tests {
     mod marks;
+    mod menus;
 
     use super::*;
     use anyhow::{Context, Result, bail};

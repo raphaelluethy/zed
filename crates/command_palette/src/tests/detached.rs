@@ -2,6 +2,23 @@ use super::*;
 use std::{cell::Cell, rc::Rc};
 
 #[gpui::test]
+async fn standalone_palette_shows_a_result_before_parking(cx: &mut TestAppContext) {
+    let state = init_test(cx);
+    let project = Project::test(state.fs.clone(), [], cx).await;
+    let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    cx.dispatch_action(workspace::NewFile);
+    cx.update(|window, cx| window.dispatch_action(Box::new(Toggle), cx));
+    workspace.read_with(cx, |workspace, cx| {
+        let palette = workspace
+            .active_modal::<CommandPalette>(cx)
+            .expect("palette open");
+        let picker = palette.read(cx).picker.read(cx);
+        assert!(picker.delegate.selected_command().is_some());
+    });
+}
+
+#[gpui::test]
 async fn confirm_dispatches_to_original_editor(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));

@@ -1,6 +1,10 @@
+mod activity;
 mod branch_mode;
+mod branch_status;
 mod fork_discard;
 mod git_explorer;
+mod inline_hunks;
+mod repositories;
 mod stash_selected;
 
 use git_ui_core::askpass_modal::AskPassModal;
@@ -561,6 +565,7 @@ pub(crate) enum RemoteOperationKind {
 }
 
 pub fn register(workspace: &mut Workspace) {
+    repositories::register(workspace);
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<GitPanel>(window, cx);
     });
@@ -846,6 +851,7 @@ enum GitListEntry {
     Directory(GitTreeDirEntry),
     Header(GitHeaderEntry),
     EmptySection(Section),
+    Hunk(Rc<inline_hunks::Row>),
 }
 
 impl GitListEntry {
@@ -886,6 +892,7 @@ impl GitListEntry {
             GitListEntry::TreeStatus(entry) => Some(&entry.entry.repo_path),
             GitListEntry::Directory(entry) => Some(&entry.key.path),
             GitListEntry::Header(_) | GitListEntry::EmptySection(_) => None,
+            GitListEntry::Hunk(_) => None,
         }
     }
 }
@@ -944,6 +951,7 @@ impl MarkedDirectoryCoverage {
             GitListEntry::Status(_) => return false,
             GitListEntry::TreeStatus(status) => status.depth,
             GitListEntry::EmptySection(_) => return false,
+            GitListEntry::Hunk(_) => return false,
         };
         if self.covers(depth) {
             true
@@ -1365,6 +1373,9 @@ pub struct GitPanel {
     stash_entries: GitStash,
     active_tab: GitPanelTab,
     explorer: Option<Entity<git_explorer::GitExplorer>>,
+    repositories: repositories::Section,
+    inline_hunks: HashMap<TreeKey, inline_hunks::Expansion>,
+    hovered_change: Option<usize>,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
@@ -1511,6 +1522,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
+        activity::register(workspace, window, cx);
         let project = workspace.project().clone();
         let app_state = workspace.app_state().clone();
         let fs = app_state.fs.clone();
@@ -1695,6 +1707,8 @@ impl GitPanel {
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
+                        this.repositories.invalidate(event);
+                        this.invalidate_hunks(event);
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
@@ -1715,7 +1729,9 @@ impl GitPanel {
                     ) => {
                         this.default_branch_may_have_changed(window, cx);
                     }
-                    GitStoreEvent::RepositoryUpdated(_, _, _) => {}
+                    GitStoreEvent::RepositoryUpdated(_, event, _) => {
+                        this.repositories.updated(event, cx)
+                    }
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
                     | GitStoreEvent::DiffBaseChanged(_) => {}
@@ -1817,6 +1833,9 @@ impl GitPanel {
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
                 explorer: None,
+                repositories: Default::default(),
+                inline_hunks: Default::default(),
+                hovered_change: None,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
@@ -1838,6 +1857,7 @@ impl GitPanel {
                 change_entry_indices: HashMap::default(),
             };
 
+            branch_status::register(workspace, window, cx);
             this.schedule_update(window, cx);
             this
         })
@@ -1909,6 +1929,7 @@ impl GitPanel {
             GitListEntry::Directory(directory) => Some(RowMark::Directory(directory.key.clone())),
             GitListEntry::Header(_) => None,
             GitListEntry::EmptySection(_) => None,
+            GitListEntry::Hunk(_) => None,
         }
     }
 
@@ -3996,6 +4017,7 @@ impl GitPanel {
                     (goal_stage, entries)
                 }
                 GitListEntry::EmptySection(_) => return,
+                GitListEntry::Hunk(_) => return,
             }
         };
         if let Some(anchor) = clear_anchor {
@@ -6309,12 +6331,13 @@ impl GitPanel {
             sort_entries(&mut branch_entries);
         }
 
+        let mut expansions = std::mem::take(&mut self.inline_hunks);
         let mut push_entry =
             |this: &mut Self,
              entry: GitListEntry,
              section: Section,
              is_visible: bool,
-             logical_indices: Option<&mut Vec<usize>>| {
+             mut logical_indices: Option<&mut Vec<usize>>| {
                 if let Some(estimate) =
                     this.width_estimate_for_list_entry(is_tree_view, &entry, path_style)
                 {
@@ -6335,11 +6358,14 @@ impl GitPanel {
                         });
                 }
 
-                if let (Some(indices), true) = (logical_indices, is_visible) {
+                if let (Some(indices), true) = (logical_indices.as_deref_mut(), is_visible) {
                     indices.push(this.entries.len());
                 }
 
                 this.entries.push(entry);
+                if is_visible && !expansions.is_empty() {
+                    this.append_hunks(&mut expansions, section, logical_indices);
+                }
             };
 
         let section_entries = if group_by_staging_state {
@@ -6971,6 +6997,7 @@ impl GitPanel {
                 Some(Self::item_width_estimate(0, dir.name.len(), dir.depth))
             }
             GitListEntry::Header(_) | GitListEntry::EmptySection(_) => None,
+            GitListEntry::Hunk(_) => None,
         }
     }
 
@@ -8184,6 +8211,7 @@ impl GitPanel {
             return;
         }
         self.hide_explorer(cx);
+        self.collapse_hunks(window, cx);
         self.active_tab = tab;
         self.activation_focus_handle(cx).focus(window, cx);
         match tab {
@@ -8916,6 +8944,8 @@ impl GitPanel {
                                     (matches!(this.view_mode, GitPanelViewMode::Flat)
                                         && !this.collapsed_sections.is_empty())
                                     .then(|| this.visible_flat_entry_indices());
+                                this.hovered_change = this
+                                    .hovered_change(window, visible_flat_entry_indices.as_deref());
                                 for ix in range.into_iter().filter_map(|ix| match &this.view_mode {
                                     GitPanelViewMode::Tree(state) => {
                                         state.logical_indices.get(ix).copied()
@@ -8971,6 +9001,9 @@ impl GitPanel {
                                         }
                                         Some(GitListEntry::EmptySection(section)) => {
                                             items.push(this.render_empty_section(*section));
+                                        }
+                                        Some(GitListEntry::Hunk(row)) => {
+                                            items.push(this.render_hunk(ix, row, cx));
                                         }
                                         None => {}
                                     }
@@ -9602,6 +9635,7 @@ impl GitPanel {
                     .overflow_hidden()
                     .child(name_row),
             )
+            .children(self.hunk_toggle(ix, cx))
             .when(GitPanelSettings::get_global(cx).diff_stats, |el| {
                 el.when_some(entry.diff_stat, move |this, stat| {
                     let id = format!("diff-stat-{}", id_for_diff_stat);
@@ -10307,6 +10341,10 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::collapse_selected_entry))
             .on_action(cx.listener(Self::expand_selected_entry))
+            .when(
+                self.active_tab == GitPanelTab::Changes && !self.is_branch_mode(),
+                |this| this.on_action(cx.listener(Self::toggle_selected_hunks)),
+            )
             .on_action(cx.listener(Self::select_first))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::select_previous))
@@ -10349,6 +10387,7 @@ impl Render for GitPanel {
             .child(
                 v_flex()
                     .size_full()
+                    .children(self.render_repositories(cx))
                     .child(self.render_tab_bar(cx))
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
@@ -10438,9 +10477,10 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !active {
             self.hide_explorer(cx);
+            self.collapse_hunks(window, cx);
         }
     }
 
@@ -11049,8 +11089,12 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod activity_tests;
+    mod branch_status_tests;
     mod fork_discard_tests;
     mod git_explorer_tests;
+    mod inline_hunks_tests;
+    mod repositories_tests;
     mod stash_selected_tests;
 
     use editor::SplittableEditor;

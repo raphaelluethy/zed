@@ -207,7 +207,10 @@ impl GitBinary {
         let output = self
             .run_bounded(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
             .await?;
-        let (sha, reference) = output.split_once('\n').context("Cannot identify HEAD")?;
+        let (sha, reference) = output
+            .trim_end_matches(['\r', '\n'])
+            .split_once('\n')
+            .context("Cannot identify HEAD")?;
         anyhow::ensure!(
             reference == "HEAD" || reference.starts_with("refs/heads/"),
             "Unexpected HEAD: {reference}"

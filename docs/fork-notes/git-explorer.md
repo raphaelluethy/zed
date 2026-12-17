@@ -71,3 +71,76 @@ Upstream files to check during a sync:
 The view reuses the worktree picker's `SwitchWorktree` action and the stash
 picker's `CommitView`. Guests can browse the replicated snapshot but cannot
 switch worktrees. Explorer makes no separate Git requests.
+
+## GE3: Repositories {#ge3-repositories}
+
+- `crates/git_ui/src/git_panel.rs` registers the batch actions, forwards store
+  events and shows a collapsed section above the tabs for projects with at
+  least two repositories. Both actions share the panel's remote operation guard.
+- `crates/fs/src/fake_git_repo.rs` (+16/−3) lets a test request credentials
+  during a fetch. With no prompt set, the fake fetch succeeds as before.
+- `docs/src/git.md` explains list order, cancellation and failure reporting.
+
+## GE4: Inline hunks {#ge4-inline-hunks}
+
+The trailing chevron keeps filenames aligned and leaves file icons visible.
+While scrolling Changes, the median frame took 3.4225 ms before GE3–7,
+3.8380 ms with a chevron on every file (+12.14%), 3.5505 ms with a chevron
+in the icon slot on hover or selection (+3.74%) and 3.4886 ms with the same
+control on the right (+1.93%). The headless GPUI test used 512 changed files
+and 10,000 branches in `release-fast` on Linux. Each median covers 16
+interleaved runs of 200 draws after 20 warmup frames.
+
+- `crates/git_ui/src/git_panel.rs` adds a nonselectable hunk row to the existing
+  list, projects it below its file in flat and tree views, and delegates the
+  toggle and row rendering to `inline_hunks.rs`. The list maps the pointer to
+  one visible row so only hovered and selected files build a toggle. A status
+  refresh cancels pending loads. Loaded rows stay open until their buffer or
+  diff changes, their file leaves the section, or the user leaves Changes.
+  Opening a ninth expansion evicts the oldest. Each shows up to 200 hunks
+  across both diffs and a count of any remaining hunks.
+- `assets/keymaps/default-linux.json`, `assets/keymaps/default-macos.json` and
+  `assets/keymaps/default-windows.json` bind `git_panel::ToggleHunks` to Alt-H
+  only in `GitPanel && ChangesList`. Option-H can type `˙` on macOS, so keep
+  the binding out of text inputs. Left and Right still navigate the list.
+- `crates/git_ui/src/solo_diff_view.rs` exposes `buffer_diff_for_diff_base`
+  within the crate so both views use the same HEAD-to-index and
+  index-to-worktree diffs. The panel uses the project's hunk actions.
+- `docs/src/git.md` explains how to stage and unstage one line range.
+
+## GE5: Branch status {#ge5-branch-status}
+
+`crates/git_ui/src/git_panel.rs` registers the status item when it creates the
+panel and loads the tests. The item reads the active branch and pending
+operation during rendering. It uses the same remote button as the panel, with
+its own menu handle so the two popovers open independently. `docs/src/git.md`
+explains the counts and actions.
+
+## GE6: Git Activity {#ge6-git-activity}
+
+The fork registers `git_panel::ToggleActivityFocus` in upstream's `git_panel`
+namespace. Check for a name collision if upstream adds an action with that name.
+
+- `crates/project/src/git_store.rs` exposes `Repository::active_jobs()` as a
+  borrowed iterator without changing `current_job`.
+- `crates/git_ui/src/git_panel.rs` registers the panel and its tests. The panel
+  observes repositories while visible because job updates notify the repository
+  without emitting `JobsUpdated`. Its one-second timer stops when the list is
+  empty or the panel is hidden.
+- `crates/settings_content/src/settings_content.rs` registers the separate
+  `git_activity_panel` settings and includes them in deserialization. The dock
+  observes settings changes to move the panel.
+- `crates/settings/src/vscode_import.rs` leaves these settings at their defaults
+  when importing a VS Code configuration.
+- `docs/src/git.md` describes the panel, dock and initial size.
+
+## GE7: Explorer context menus {#ge7-explorer-context-menus}
+
+Explorer builds the menu on right-click. It passes the exact local or remote
+branch to `GitMenu::branch_entries` in `branch_context_menu.rs`, dispatches the
+worktree picker's actions and uses the existing stash operations. It looks up
+the stash by object ID again after confirmation because new stashes change the
+indices. Guests can copy names, paths and messages and view stash diffs.
+
+The only upstream files touched are `docs/src/git.md` for the menu actions
+and `README.md` for the Git Panel credits. All Rust changes are in Explorer.

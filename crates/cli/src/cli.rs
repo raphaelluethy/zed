@@ -74,6 +74,10 @@ pub enum CliRequest {
     },
     /// Print a diagnostic snapshot of the app's GPUI and platform state.
     DebugState,
+    Merge {
+        paths: Box<[PathBuf; 4]>,
+        open_behavior: OpenBehavior,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

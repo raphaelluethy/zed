@@ -6,11 +6,12 @@ only registers a module.
 
 ## Scope
 
-The `[fork]` section of [dylint.toml](../../dylint.toml) selects the `dynamic_ui`
-and `pr_ui` crates, files and directories whose names start with `fork_`, and
-individual workspace-relative paths. **Add new unprefixed fork modules to
-`fork_paths`** unless their crate or directory is already in scope. Test
-functions, `#[cfg(test)]` modules and macro expansions are excluded.
+The `[fork]` section of [dylint.toml](../../dylint.toml) selects the
+`dynamic_ui`, `pr_ui` and `search_everywhere` crates, files and directories
+whose names start with `fork_`, and individual workspace-relative paths. **Add
+new unprefixed fork modules to `fork_paths`** unless their crate or directory is
+already in scope. Test functions, `#[cfg(test)]` modules and macro expansions
+are excluded.
 
 ## LN1: `fork_unbounded_read`
 

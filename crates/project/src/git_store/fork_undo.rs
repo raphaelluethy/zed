@@ -4,15 +4,21 @@ use super::*;
 pub use discard::DiscardRefusal;
 use git::repository::{
     DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
-    RestoreMode, UndoHead,
+    RebaseAction, RebasePlan, RestoreMode, UndoHead,
 };
 
 const MAX_ENTRIES: usize = 50;
 
+#[derive(Clone)]
 pub enum RecordedOperation {
     Reset { commit: String, mode: RestoreMode },
     CheckoutDetached(String),
+    DeleteBranch(UndoHead),
     Merge(String),
+    Rebase(String),
+    RebasePreview(RebasePlan),
+    InteractiveRebase(RebasePlan, Vec<(Oid, RebaseAction)>),
+    DropCommit(Oid),
     CherryPick(Vec<String>),
     Revert(Vec<String>),
     Flow(FlowOperation),
@@ -24,7 +30,11 @@ impl RecordedOperation {
         match self {
             Self::Reset { .. } => "Reset",
             Self::CheckoutDetached(_) => "Detached checkout",
+            Self::DeleteBranch(_) => "Delete branch",
             Self::Merge(_) => "Merge",
+            Self::Rebase(_) | Self::RebasePreview(_) => "Rebase",
+            Self::InteractiveRebase(..) => "Interactive rebase",
+            Self::DropCommit(_) => "Drop commit",
             Self::CherryPick(_) => "Cherry-pick",
             Self::Revert(_) => "Revert",
             Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
@@ -33,7 +43,11 @@ impl RecordedOperation {
         }
     }
 
-    async fn run_single_tip(self, local: LocalRepositoryState) -> Result<OperationOutcome> {
+    async fn run_single_tip(
+        self,
+        local: LocalRepositoryState,
+        before: &UndoHead,
+    ) -> Result<OperationOutcome> {
         let LocalRepositoryState {
             backend,
             environment,
@@ -49,9 +63,42 @@ impl RecordedOperation {
                 backend.checkout_detached(commit, environment).await?
             }
             Self::Merge(branch) => return backend.merge(branch, environment).await,
+            Self::Rebase(target) => return backend.rebase(target, environment).await,
+            Self::RebasePreview(plan) => return backend.rebase_previewed(plan, environment).await,
+            Self::InteractiveRebase(plan, actions) => {
+                return backend.rebase_interactive(plan, actions, environment).await;
+            }
+            Self::DropCommit(sha) => {
+                let plan = backend
+                    .rebase_plan(format!("{sha}^"))
+                    .await
+                    .context("Cannot plan the drop. A root commit has no parent to rebase onto")?;
+                anyhow::ensure!(
+                    plan.head == before.oid && plan.head_ref == before.reference,
+                    "HEAD changed while planning the drop"
+                );
+                // The parent can be in HEAD's history even when the selected commit isn't.
+                anyhow::ensure!(
+                    plan.commits.first().is_some_and(|commit| commit.sha == sha),
+                    "Can only drop a commit in the linear history of HEAD"
+                );
+                let actions = plan
+                    .commits
+                    .iter()
+                    .map(|commit| {
+                        let action = if commit.sha == sha {
+                            RebaseAction::Drop
+                        } else {
+                            RebaseAction::Pick
+                        };
+                        (commit.sha, action)
+                    })
+                    .collect();
+                return backend.rebase_interactive(plan, actions, environment).await;
+            }
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
-            Self::Flow(_) => bail!("Git Flow requires multi-ref undo"),
+            Self::Flow(_) | Self::DeleteBranch(_) => bail!("Operation requires branch undo"),
             Self::Discard(_) => bail!("Discard requires a file backup"),
         }
         Ok(OperationOutcome::Completed)
@@ -248,11 +295,12 @@ impl UndoEntry {
         id: UndoId,
         restore: Restore,
         backend: &dyn GitRepository,
-        outcome: &Result<OperationOutcome>,
+        mut outcome: Result<OperationOutcome>,
         ready: Option<oneshot::Sender<UndoId>>,
-    ) -> Result<()> {
+        rebase_error_is_stop: bool,
+    ) -> Result<OperationOutcome> {
         let unchanged = matches!(&restore, Restore::Tip(tip) if tip.before == tip.after);
-        let (stop, pending) = match outcome {
+        let (stop, pending) = match &outcome {
             Ok(OperationOutcome::Stopped) => {
                 let stop = Stop::read(backend)
                     .await?
@@ -260,14 +308,19 @@ impl UndoEntry {
                 (Some(stop), ready)
             }
             Err(_) if matches!(restore, Restore::Flow(_)) => (None, None),
-            Err(_) => {
-                let stop = Stop::read(backend).await.log_err().flatten();
-                if stop.is_none() && unchanged {
-                    return Ok(());
+            Err(error) => match Stop::read(backend).await.log_err().flatten() {
+                // Git can reschedule a pick without leaving unmerged index entries.
+                Some(stop) if stop.operation == GitOperation::Rebase => {
+                    log::warn!("Rebase stopped: {error:#}");
+                    if rebase_error_is_stop {
+                        outcome = Ok(OperationOutcome::Stopped);
+                    }
+                    (Some(stop), ready)
                 }
-                (stop, None)
-            }
-            Ok(OperationOutcome::Completed) if unchanged => return Ok(()),
+                None if unchanged => return outcome,
+                stop => (stop, None),
+            },
+            Ok(OperationOutcome::Completed) if unchanged => return outcome,
             Ok(OperationOutcome::Completed) => {
                 if let Some(ready) = ready
                     && ready.send(id).is_err()
@@ -294,7 +347,7 @@ impl UndoEntry {
                 pending,
             },
         );
-        Ok(())
+        outcome
     }
 }
 
@@ -302,6 +355,17 @@ impl Repository {
     pub fn run_recorded(
         &mut self,
         operation: RecordedOperation,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<RecordedOutcome>> {
+        self.run_recorded_on(operation, None, None, cx)
+    }
+
+    /// A queued checkout or commit can change HEAD after the user confirms a menu action.
+    pub fn run_recorded_on(
+        &mut self,
+        operation: RecordedOperation,
+        expected_ref: Option<SharedString>,
+        expected_tip: Option<SharedString>,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<RecordedOutcome>> {
         if let Some(rejection) = self.reject_remote_mutation() {
@@ -328,58 +392,107 @@ impl Repository {
                 let (ready, undo) = oneshot::channel();
                 if let RecordedOperation::Discard(paths) = operation {
                     let backup = discard::run(local, paths, repository, &mut async_cx).await?;
-                    let outcome = Ok(OperationOutcome::Completed);
-                    UndoEntry::record(
+                    let outcome = UndoEntry::record(
                         &log,
                         id,
                         Restore::Discard(Arc::new(backup)),
                         &*backend,
-                        &outcome,
+                        Ok(OperationOutcome::Completed),
                         Some(ready),
+                        false,
                     )
                     .await?;
-                    return Ok(RecordedOutcome {
-                        outcome: outcome?,
-                        undo,
-                    });
+                    return Ok(RecordedOutcome { outcome, undo });
                 }
                 if let RecordedOperation::Flow(operation) = operation {
                     let (result, flow) = local.backend.run_flow(operation, local.environment).await;
                     let outcome = result.map(|()| OperationOutcome::Completed);
-                    if let Some(flow) = flow {
+                    let outcome = if let Some(flow) = flow {
                         UndoEntry::record(
                             &log,
                             id,
                             Restore::Flow(Box::new(flow)),
                             &*backend,
-                            &outcome,
+                            outcome,
                             Some(ready),
+                            false,
                         )
-                        .await?;
-                        if let Err(error) = outcome {
-                            return Err(PartialFlowError { id, error }.into());
-                        }
-                    }
-                    return Ok(RecordedOutcome {
-                        outcome: outcome?,
-                        undo,
-                    });
+                        .await
+                        .map_err(|error| PartialFlowError { id, error })?
+                    } else {
+                        outcome?
+                    };
+                    return Ok(RecordedOutcome { outcome, undo });
+                }
+                if let RecordedOperation::DeleteBranch(tip) = operation {
+                    let deleted = local.backend.delete_branch_recorded(tip).await?;
+                    let restore = Restore::Flow(Box::new(deleted));
+                    let outcome = UndoEntry::record(
+                        &log,
+                        id,
+                        restore,
+                        &*backend,
+                        Ok(OperationOutcome::Completed),
+                        Some(ready),
+                        false,
+                    )
+                    .await?;
+                    return Ok(RecordedOutcome { outcome, undo });
                 }
                 let before = backend
                     .undo_head()
                     .await
                     .context("Cannot record undo without an existing HEAD")?;
+                anyhow::ensure!(
+                    expected_ref
+                        .as_deref()
+                        .is_none_or(|expected| expected == before.reference)
+                        && expected_tip
+                            .as_deref()
+                            .is_none_or(|tip| tip == before.oid.to_string()),
+                    "The current branch changed. Reopen the menu."
+                );
                 let mode = match operation {
                     RecordedOperation::Reset { mode, .. } => mode,
                     _ => RestoreMode::Hard,
                 };
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
-                let outcome = operation.run_single_tip(local).await;
+                let rebase = matches!(
+                    operation,
+                    RecordedOperation::Rebase(_)
+                        | RecordedOperation::RebasePreview(_)
+                        | RecordedOperation::InteractiveRebase(..)
+                        | RecordedOperation::DropCommit(_)
+                );
+                let source = match &operation {
+                    RecordedOperation::RebasePreview(plan)
+                    | RecordedOperation::InteractiveRebase(plan, _)
+                        if plan.checkout.is_some() =>
+                    {
+                        Some(UndoHead {
+                            reference: plan.head_ref.clone(),
+                            oid: plan.head,
+                        })
+                    }
+                    _ => None,
+                };
+                let outcome = operation.run_single_tip(local, &before).await;
                 let after = backend
                     .undo_head()
                     .await
                     .context("Operation ran but Git could not read the resulting HEAD for undo")?;
-                let expected_ref = if detach && outcome.is_ok() {
+                if source.is_some()
+                    && before == after
+                    && let Err(error) = outcome
+                {
+                    return Err(error);
+                }
+                let before = source.unwrap_or(before);
+                let expected_ref = if (detach && outcome.is_ok())
+                    || (rebase
+                        && !matches!(outcome, Ok(OperationOutcome::Completed))
+                        && after.reference == "HEAD")
+                {
                     "HEAD"
                 } else {
                     &before.reference
@@ -393,11 +506,10 @@ impl Repository {
                     after,
                     mode,
                 });
-                UndoEntry::record(&log, id, tip, &*backend, &outcome, Some(ready)).await?;
-                Ok(RecordedOutcome {
-                    outcome: outcome?,
-                    undo,
-                })
+                let outcome =
+                    UndoEntry::record(&log, id, tip, &*backend, outcome, Some(ready), rebase)
+                        .await?;
+                Ok(RecordedOutcome { outcome, undo })
             },
         )
     }
@@ -435,7 +547,12 @@ impl Repository {
                 && current.as_ref().is_some_and(|current| {
                     current.operation == stop.operation && current.marker.is_none()
                 });
-            if !sequencer_resume && (current != Some(stop) || head != recorded_head) {
+            // Amending an edit changes detached HEAD while the same rebase step is paused.
+            let amended = stop.operation == GitOperation::Rebase
+                && stop.marker.is_some()
+                && head.reference == "HEAD"
+                && recorded_head.reference == "HEAD";
+            if !sequencer_resume && (current != Some(stop) || (!amended && head != recorded_head)) {
                 log.borrow_mut().pop_back();
                 return job(local).await;
             }
@@ -450,8 +567,13 @@ impl Repository {
                 .pop_back()
                 .context("Missing undo for stopped operation")?;
             if !abort || outcome.is_err() {
+                let expected = if matches!(outcome, Ok(OperationOutcome::Completed)) {
+                    &tip.before.reference
+                } else {
+                    &head.reference
+                };
                 anyhow::ensure!(
-                    after.reference == head.reference,
+                    after.reference == *expected,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
                 let before = if manual_commit { head } else { tip.before };
@@ -460,7 +582,16 @@ impl Repository {
                     after,
                     mode: tip.mode,
                 });
-                UndoEntry::record(&log, entry.id, tip, &*backend, &outcome, entry.pending).await?;
+                return UndoEntry::record(
+                    &log,
+                    entry.id,
+                    tip,
+                    &*backend,
+                    outcome,
+                    entry.pending,
+                    false,
+                )
+                .await;
             }
             outcome
         })
