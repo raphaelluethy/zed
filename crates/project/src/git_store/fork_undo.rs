@@ -4,7 +4,7 @@ use super::*;
 pub use discard::DiscardRefusal;
 use git::repository::{
     DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
-    RestoreMode, UndoHead,
+    RebaseAction, RestoreMode, UndoHead,
 };
 
 const MAX_ENTRIES: usize = 50;
@@ -16,6 +16,7 @@ pub enum RecordedOperation {
     DeleteBranch(UndoHead),
     Merge(String),
     Rebase(String),
+    DropCommit(Oid),
     CherryPick(Vec<String>),
     Revert(Vec<String>),
     Flow(FlowOperation),
@@ -30,6 +31,7 @@ impl RecordedOperation {
             Self::DeleteBranch(_) => "Delete branch",
             Self::Merge(_) => "Merge",
             Self::Rebase(_) => "Rebase",
+            Self::DropCommit(_) => "Drop commit",
             Self::CherryPick(_) => "Cherry-pick",
             Self::Revert(_) => "Revert",
             Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
@@ -38,7 +40,11 @@ impl RecordedOperation {
         }
     }
 
-    async fn run_single_tip(self, local: LocalRepositoryState) -> Result<OperationOutcome> {
+    async fn run_single_tip(
+        self,
+        local: LocalRepositoryState,
+        before: &UndoHead,
+    ) -> Result<OperationOutcome> {
         let LocalRepositoryState {
             backend,
             environment,
@@ -55,6 +61,34 @@ impl RecordedOperation {
             }
             Self::Merge(branch) => return backend.merge(branch, environment).await,
             Self::Rebase(target) => return backend.rebase(target, environment).await,
+            Self::DropCommit(sha) => {
+                let plan = backend
+                    .rebase_plan(format!("{sha}^"))
+                    .await
+                    .context("Cannot plan the drop. A root commit has no parent to rebase onto")?;
+                anyhow::ensure!(
+                    plan.head == before.oid && plan.head_ref == before.reference,
+                    "HEAD changed while planning the drop"
+                );
+                // The parent can be in HEAD's history even when the selected commit isn't.
+                anyhow::ensure!(
+                    plan.commits.first().is_some_and(|commit| commit.sha == sha),
+                    "Can only drop a commit in the linear history of HEAD"
+                );
+                let actions = plan
+                    .commits
+                    .iter()
+                    .map(|commit| {
+                        let action = if commit.sha == sha {
+                            RebaseAction::Drop
+                        } else {
+                            RebaseAction::Pick
+                        };
+                        (commit.sha, action)
+                    })
+                    .collect();
+                return backend.rebase_interactive(plan, actions, environment).await;
+            }
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
             Self::Flow(_) | Self::DeleteBranch(_) => bail!("Operation requires branch undo"),
@@ -313,6 +347,17 @@ impl Repository {
         operation: RecordedOperation,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<RecordedOutcome>> {
+        self.run_recorded_on(operation, None, None, cx)
+    }
+
+    /// A queued checkout or commit can change HEAD after the user confirms a menu action.
+    pub fn run_recorded_on(
+        &mut self,
+        operation: RecordedOperation,
+        expected_ref: Option<SharedString>,
+        expected_tip: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<RecordedOutcome>> {
         if let Some(rejection) = self.reject_remote_mutation() {
             return rejection;
         }
@@ -385,13 +430,25 @@ impl Repository {
                     .undo_head()
                     .await
                     .context("Cannot record undo without an existing HEAD")?;
+                anyhow::ensure!(
+                    expected_ref
+                        .as_deref()
+                        .is_none_or(|expected| expected == before.reference)
+                        && expected_tip
+                            .as_deref()
+                            .is_none_or(|tip| tip == before.oid.to_string()),
+                    "The current branch changed. Reopen the menu."
+                );
                 let mode = match operation {
                     RecordedOperation::Reset { mode, .. } => mode,
                     _ => RestoreMode::Hard,
                 };
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
-                let rebase = matches!(operation, RecordedOperation::Rebase(_));
-                let outcome = operation.run_single_tip(local).await;
+                let rebase = matches!(
+                    operation,
+                    RecordedOperation::Rebase(_) | RecordedOperation::DropCommit(_)
+                );
+                let outcome = operation.run_single_tip(local, &before).await;
                 let after = backend
                     .undo_head()
                     .await

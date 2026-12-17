@@ -71,6 +71,7 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - [Disable an extension](./docs/src/extensions/installing-extensions.md#disabling-extensions-disabling-extensions) without uninstalling it, and turn [auto-update](./docs/src/extensions/installing-extensions.md#automatic-updates-automatic-updates) on or off per extension.
 - Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
+- Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
 - Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer).
 - Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.

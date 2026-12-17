@@ -19,6 +19,7 @@ pub(super) fn add_entries(
                     RecordedOperation::CheckoutDetached(sha.to_string()),
                     None,
                 ))
+                .map(|menu| super::operations::add_entries(menu, &actions))
         },
     )
 }

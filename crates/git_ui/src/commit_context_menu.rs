@@ -1,4 +1,5 @@
 mod branch;
+mod operations;
 
 use crate::{commit_view::CommitView, create_tag_at_commit};
 use git::Oid;

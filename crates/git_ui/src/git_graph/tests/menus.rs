@@ -108,3 +108,33 @@ async fn commit_menu_checks_out_detached(cx: &mut TestAppContext) {
     })
     .expect("detached");
 }
+
+#[gpui::test]
+async fn hard_reset_and_drop_name_the_branch_and_require_confirmation(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let head = test_oid(2);
+    let (_project, graph, cx) = open_git_graph_with_history(&fs, &[head, test_oid(1)], cx).await;
+    let path = Path::new("/project/.git");
+    fs.set_branch_name(path, Some("topic"));
+    mount_graph(&graph, cx);
+    for label in [
+        "MENU_ITEM-Hard Reset topic…",
+        "MENU_ITEM-Drop Commit from topic…",
+    ] {
+        graph.update_in(cx, |graph, window, cx| {
+            graph.deploy_entry_context_menu(point(px(20.), px(20.)), 1, None, window, cx);
+        });
+        cx.run_until_parked();
+        let entry = cx.debug_bounds(label).expect("commit operation");
+        cx.simulate_click(entry.center(), Default::default());
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        fs.with_git_state(path, false, |state| {
+            assert_eq!(state.refs.get("HEAD"), Some(&head.to_string()));
+            assert_eq!(state.current_branch_name.as_deref(), Some("topic"));
+        })
+        .expect("repository");
+    }
+}

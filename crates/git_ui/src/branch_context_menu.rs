@@ -11,6 +11,7 @@ pub struct GitMenu {
     workspace: WeakEntity<Workspace>,
     local: bool,
     branches: Arc<[Branch]>,
+    head_sha: Option<SharedString>,
     pub(crate) current: Option<Branch>,
     pub(crate) sha: Oid,
 }
@@ -28,6 +29,10 @@ impl GitMenu {
             workspace: workspace.clone(),
             local: snapshot.git_store()?.read(cx).is_local(),
             branches: snapshot.branch_list.clone(),
+            head_sha: snapshot
+                .head_commit
+                .as_ref()
+                .map(|commit| commit.sha.clone()),
             current: snapshot.branch.clone(),
             repository,
             sha,
@@ -161,15 +166,19 @@ impl GitMenu {
                 {
                     return Ok(());
                 }
-                anyhow::ensure!(
-                    actions
-                        .repository
-                        .read_with(cx, |repository, _| repository.branch == actions.current),
-                    "The current branch changed. Reopen the menu."
-                );
+                let reference = actions
+                    .current
+                    .map_or_else(|| "HEAD".into(), |branch| branch.ref_name);
                 let outcome = cx
                     .update(|cx| {
-                        undo::run_recorded(actions.workspace, &actions.repository, operation, cx)
+                        undo::run_recorded_on(
+                            actions.workspace,
+                            &actions.repository,
+                            operation,
+                            Some(reference),
+                            actions.head_sha,
+                            cx,
+                        )
                     })
                     .await?;
                 if outcome == OperationOutcome::Stopped {

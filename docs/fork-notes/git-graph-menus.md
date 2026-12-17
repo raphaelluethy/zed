@@ -75,3 +75,26 @@ create-only prompt, including on remote projects. Check Out Commit (Detached)
 records the previous HEAD for Undo and requires a local repository. The
 existing Copy SHA still copies the full commit ID. This is the only upstream
 file GM3 touches. GM3 fixes no upstream bug.
+
+## GM4: Change history from the commit menu
+
+The menu names the checked-out branch, or HEAD for a detached checkout.
+Cherry-pick, revert, rebase, soft, mixed and hard reset, and drop all use
+the local undo log. Hard reset and drop ask for confirmation. Undo moves
+the branch back but cannot recover uncommitted edits lost to a hard reset.
+
+Lathe can rewrite a branch when the selected commit is outside its history.
+The fork builds a complete rebase plan starting at the commit's parent.
+The selected commit must be first, and the rebase backend rejects merges.
+Root commits have no parent. The plan drops only the selected commit and
+picks every later one. A stopped rebase keeps its undo record until it
+finishes or the user aborts it.
+
+Upstream files to check during a sync:
+
+- `crates/git_ui/src/commit_context_menu.rs` declares the `operations`
+  module. The menu reuses GM3's builder and repository snapshot.
+- `docs/src/git.md` explains the commit menu, reset modes and limits on Undo.
+- `README.md` lists the branch and commit menus under Inspired by Lathe.
+
+GM4 fixes no upstream bug.
