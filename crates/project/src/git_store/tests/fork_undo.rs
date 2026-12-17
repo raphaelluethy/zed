@@ -574,6 +574,60 @@ async fn undo_branch_delete_restores_tracking_and_local_settings(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn graph_rebase_previews_the_dragged_branch_and_undo_restores_its_tip(
+    cx: &mut TestAppContext,
+) {
+    use git::repository::RebaseAction;
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let main = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["checkout", "-b", "topic", "HEAD^"]).await;
+    git(path, &["commit", "--allow-empty", "-m", "topic"]).await;
+    let topic = git(path, &["rev-parse", "HEAD"]).await;
+    for interactive in [false, true] {
+        git(path, &["checkout", "main"]).await;
+        let plan = repository
+            .read_with(cx, |repo, cx| {
+                repo.graph_rebase_plan(
+                    main.parse().expect("main"),
+                    topic.parse().expect("topic"),
+                    Some("refs/heads/topic".into()),
+                    cx,
+                )
+            })
+            .await
+            .expect("preview");
+        assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+        assert_eq!(plan.commits.len(), 1);
+        assert_eq!(plan.head.to_string(), topic);
+        let operation = if interactive {
+            let actions = vec![(plan.head, RebaseAction::Reword("new".into()))];
+            RecordedOperation::InteractiveRebase(plan, actions)
+        } else {
+            RecordedOperation::RebasePreview(plan)
+        };
+        let file = path.join("untracked");
+        std::fs::write(&file, "dirty").expect("dirty");
+        let error = repository
+            .update(cx, |repo, cx| repo.run_recorded(operation.clone(), cx))
+            .await
+            .expect("job")
+            .err()
+            .expect("dirty tree");
+        assert!(error.to_string().contains("stash"));
+        assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+        std::fs::remove_file(file).expect("clean");
+        let recorded = record(&repository, operation, cx).await;
+        assert_eq!(recorded.outcome, OperationOutcome::Completed);
+        assert_eq!(git(path, &["branch", "--show-current"]).await, "topic");
+        assert_eq!(git(path, &["rev-parse", "HEAD^"]).await, main);
+        undo(&repository, cx).await.expect("undo topic");
+        assert_eq!(git(path, &["rev-parse", "topic"]).await, topic);
+        assert_eq!(git(path, &["rev-parse", "main"]).await, main);
+    }
+}
+
+#[gpui::test]
 async fn undo_interactive_rebase_after_amending_an_edit(cx: &mut TestAppContext) {
     use git::repository::RebaseAction;
     let (directory, _project, repository) = real_repository(cx).await;

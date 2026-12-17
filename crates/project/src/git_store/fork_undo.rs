@@ -16,6 +16,7 @@ pub enum RecordedOperation {
     DeleteBranch(UndoHead),
     Merge(String),
     Rebase(String),
+    RebasePreview(RebasePlan),
     InteractiveRebase(RebasePlan, Vec<(Oid, RebaseAction)>),
     DropCommit(Oid),
     CherryPick(Vec<String>),
@@ -31,7 +32,7 @@ impl RecordedOperation {
             Self::CheckoutDetached(_) => "Detached checkout",
             Self::DeleteBranch(_) => "Delete branch",
             Self::Merge(_) => "Merge",
-            Self::Rebase(_) => "Rebase",
+            Self::Rebase(_) | Self::RebasePreview(_) => "Rebase",
             Self::InteractiveRebase(..) => "Interactive rebase",
             Self::DropCommit(_) => "Drop commit",
             Self::CherryPick(_) => "Cherry-pick",
@@ -63,6 +64,7 @@ impl RecordedOperation {
             }
             Self::Merge(branch) => return backend.merge(branch, environment).await,
             Self::Rebase(target) => return backend.rebase(target, environment).await,
+            Self::RebasePreview(plan) => return backend.rebase_previewed(plan, environment).await,
             Self::InteractiveRebase(plan, actions) => {
                 return backend.rebase_interactive(plan, actions, environment).await;
             }
@@ -452,14 +454,34 @@ impl Repository {
                 let rebase = matches!(
                     operation,
                     RecordedOperation::Rebase(_)
+                        | RecordedOperation::RebasePreview(_)
                         | RecordedOperation::InteractiveRebase(..)
                         | RecordedOperation::DropCommit(_)
                 );
+                let source = match &operation {
+                    RecordedOperation::RebasePreview(plan)
+                    | RecordedOperation::InteractiveRebase(plan, _)
+                        if plan.checkout.is_some() =>
+                    {
+                        Some(UndoHead {
+                            reference: plan.head_ref.clone(),
+                            oid: plan.head,
+                        })
+                    }
+                    _ => None,
+                };
                 let outcome = operation.run_single_tip(local, &before).await;
                 let after = backend
                     .undo_head()
                     .await
                     .context("Operation ran but Git could not read the resulting HEAD for undo")?;
+                if source.is_some()
+                    && before == after
+                    && let Err(error) = outcome
+                {
+                    return Err(error);
+                }
+                let before = source.unwrap_or(before);
                 let expected_ref = if (detach && outcome.is_ok())
                     || (rebase
                         && !matches!(outcome, Ok(OperationOutcome::Completed))

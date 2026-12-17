@@ -36,6 +36,26 @@ impl Repository {
     }
 
     pub fn rebase_plan(&self, upstream: String, cx: &App) -> Task<Result<RebasePlan>> {
+        self.load_rebase_plan(cx, async move |backend| backend.rebase_plan(upstream).await)
+    }
+
+    pub fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        dragged: Oid,
+        branch: Option<String>,
+        cx: &App,
+    ) -> Task<Result<RebasePlan>> {
+        self.load_rebase_plan(cx, async move |backend| {
+            backend.graph_rebase_plan(target, dragged, branch).await
+        })
+    }
+
+    fn load_rebase_plan<F: Future<Output = Result<RebasePlan>> + Send>(
+        &self,
+        cx: &App,
+        load: impl FnOnce(Arc<dyn GitRepository>) -> F + Send + 'static,
+    ) -> Task<Result<RebasePlan>> {
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
         cx.background_spawn(async move {
@@ -44,7 +64,7 @@ impl Repository {
                 .map_err(|error| anyhow!(error))?
                 .into_local()?;
             let _permit = object_read_limiter.acquire_arc().await;
-            local.backend.rebase_plan(upstream).await
+            load(local.backend).await
         })
     }
 

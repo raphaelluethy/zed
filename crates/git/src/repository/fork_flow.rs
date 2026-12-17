@@ -404,7 +404,7 @@ impl RealGitRepository {
             git.require_available(&reference).await?;
             tag = Some(tag_name);
         }
-        git.check_flow_tree().await?;
+        git.check_clean_tree("running Git Flow").await?;
         if matches!(operation, FlowOperation::Start(..)) {
             git.check_flow_branch(&branch).await?;
             let reference = format!("refs/heads/{branch}");
@@ -803,7 +803,7 @@ impl GitBinary {
         Ok(())
     }
 
-    async fn check_flow_tree(&self) -> Result<()> {
+    pub(super) async fn check_clean_tree(&self, operation: &str) -> Result<()> {
         let mut child = self
             .build_command(&[
                 "status",
@@ -811,6 +811,7 @@ impl GitBinary {
                 "--untracked-files=normal",
                 "--ignore-submodules=none",
             ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -818,7 +819,7 @@ impl GitBinary {
         let mut stdout = child.stdout.take().context("git status has no stdout")?;
         ensure!(
             stdout.read(&mut [0]).await? == 0,
-            "Commit or stash your changes before running Git Flow"
+            "Commit or stash your changes before {operation}"
         );
         ensure!(child.status().await?.success(), "Cannot check Git status");
         Ok(())

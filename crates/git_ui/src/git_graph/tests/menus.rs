@@ -109,34 +109,72 @@ async fn commit_menu_checks_out_detached(cx: &mut TestAppContext) {
     .expect("detached");
 }
 
-#[gpui::test]
-async fn interactive_rebase_validates_the_plan_and_keeps_rewords_with_commits(
-    cx: &mut TestAppContext,
-) {
-    use git::repository::{RebaseAction, RebaseCommit, RebasePlan};
-    init_test(cx);
-    let fs = FakeFs::new(cx.executor());
-    let [base, first, other, head] = [1, 2, 3, 4].map(test_oid);
-    let (_project, graph, cx) =
-        open_git_graph_with_history(&fs, &[head, other, first, base], cx).await;
+fn seed_rebase_plan(fs: &FakeFs, base: Oid, commits: &[Oid]) {
+    use git::repository::{RebaseCommit, RebasePlan};
     let path = Path::new("/project/.git");
     fs.set_branch_name(path, Some("main"));
     fs.with_git_state(path, false, |state| {
         state.fork_operations.rebase_plan = Some(RebasePlan {
             upstream: base.to_string(),
             upstream_oid: base,
-            head,
+            head: *commits.last().expect("non-empty plan"),
             head_ref: "refs/heads/main".into(),
-            commits: [first, head]
-                .map(|sha| RebaseCommit {
+            checkout: None,
+            commits: commits
+                .iter()
+                .map(|&sha| RebaseCommit {
                     sha,
                     subject: "Old".into(),
                     is_merge: false,
                 })
-                .into(),
+                .collect(),
         });
     })
     .expect("plan");
+}
+
+#[gpui::test]
+async fn graph_rebase_drag_previews_before_switching_to_interactive(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [base, head] = [1, 2].map(test_oid);
+    let (_project, graph, cx) = open_git_graph_with_history(&fs, &[head, base], cx).await;
+    seed_rebase_plan(&fs, base, &[head]);
+    mount_graph(&graph, cx);
+    let start = cx.debug_bounds("rebase-target-0").expect("head").center();
+    let end = cx.debug_bounds("rebase-target-1").expect("target").center();
+    let drag = |to, cx: &mut gpui::VisualTestContext| {
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    };
+    drag(start + point(px(3.), px(0.)), cx);
+    assert!(cx.debug_bounds("start-rebase").is_none());
+    drag(end, cx);
+    let edit = cx.debug_bounds("edit-plan").expect("preview");
+    cx.simulate_click(edit.center(), Default::default());
+    assert!(cx.debug_bounds("edit-plan").is_none());
+    assert!(cx.debug_bounds("rebase-row-0").is_some());
+    cx.dispatch_action(menu::Cancel);
+    fs.with_git_state(Path::new("/project/.git"), false, |state| {
+        assert!(state.fork_operations.started.is_empty())
+    })
+    .expect("no writes");
+}
+
+#[gpui::test]
+async fn interactive_rebase_validates_the_plan_and_keeps_rewords_with_commits(
+    cx: &mut TestAppContext,
+) {
+    use git::repository::RebaseAction;
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [base, first, other, head] = [1, 2, 3, 4].map(test_oid);
+    let (_project, graph, cx) =
+        open_git_graph_with_history(&fs, &[head, other, first, base], cx).await;
+    let path = Path::new("/project/.git");
+    seed_rebase_plan(&fs, base, &[first, head]);
     mount_graph(&graph, cx);
     graph.update_in(cx, |graph, window, cx| {
         graph.deploy_entry_context_menu(point(px(20.), px(20.)), 3, None, window, cx);

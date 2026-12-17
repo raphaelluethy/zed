@@ -1,4 +1,5 @@
 mod marks;
+mod rebase;
 mod reveal;
 
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
@@ -2131,6 +2132,10 @@ impl GitGraph {
             .id(chip_id)
             .min_w_0()
             .overflow_hidden()
+            .map(|chip| {
+                let graph = cx.weak_entity();
+                self.rebase_target(graph, chip, Some(commit_idx), Some(name.clone()), cx)
+            })
             .child(Self::ref_chip(
                 name.clone(),
                 accent_color,
@@ -4364,7 +4369,7 @@ impl GitGraph {
         column: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        column
+        self.rebase_target(cx.weak_entity(), column, None, None, cx)
             .cursor_pointer()
             .on_scroll(cx.listener(Self::handle_graph_scroll))
             .on_mouse_move(cx.listener(Self::handle_graph_mouse_move))
@@ -4771,6 +4776,9 @@ impl Render for GitGraph {
                                     };
 
                                     row.h(row_height)
+                                        .when_some(weak_self.upgrade(), |row, graph| {
+                                            graph.read(cx).rebase_target(weak_self.clone(), row, Some(index), None, cx)
+                                        })
                                         .cursor_pointer()
                                         .when(is_selected || is_context_menu_target, |row| {
                                             row.bg(selected_bg)

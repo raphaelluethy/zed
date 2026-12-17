@@ -204,9 +204,12 @@ impl GitBinary {
     pub(super) async fn undo_head(&self) -> Result<UndoHead> {
         // `branches` loads metadata for every local and remote branch.
         let output = self
-            .run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+            .run_cancellable(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
             .await?;
-        let (sha, reference) = output.split_once('\n').context("Cannot identify HEAD")?;
+        let (sha, reference) = output
+            .trim_end_matches(['\r', '\n'])
+            .split_once('\n')
+            .context("Cannot identify HEAD")?;
         anyhow::ensure!(
             reference == "HEAD" || reference.starts_with("refs/heads/"),
             "Unexpected HEAD: {reference}"

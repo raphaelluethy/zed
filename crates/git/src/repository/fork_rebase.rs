@@ -25,6 +25,8 @@ pub struct RebasePlan {
     pub head: Oid,
     /// The full branch ref, or `HEAD` when detached.
     pub head_ref: String,
+    /// A graph preview may replay a different branch without checking it out first.
+    pub checkout: Option<UndoHead>,
     /// Oldest first, including merges so callers can warn before editing.
     pub commits: Arc<[RebaseCommit]>,
 }
@@ -120,6 +122,19 @@ pub trait ForkRebase {
 
     fn rebase_plan(&self, upstream: String) -> BoxFuture<'_, Result<RebasePlan>>;
 
+    fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        dragged: Oid,
+        branch: Option<String>,
+    ) -> BoxFuture<'_, Result<RebasePlan>>;
+
+    fn rebase_previewed(
+        &self,
+        plan: RebasePlan,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>>;
+
     /// `actions` lists every commit from `plan` once, in the desired replay order.
     fn rebase_interactive(
         &self,
@@ -153,12 +168,81 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move {
                 git?.rebase_plan_with_limits(
                     upstream,
+                    None,
                     MAX_REBASE_PLAN_COMMITS,
                     MAX_REBASE_PLAN_BYTES,
                 )
                 .await
             })
             .boxed()
+    }
+
+    fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        dragged: Oid,
+        branch: Option<String>,
+    ) -> BoxFuture<'_, Result<RebasePlan>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                let checkout = git.undo_head().await?;
+                anyhow::ensure!(
+                    branch.is_none() || checkout.reference != "HEAD",
+                    "Check out a branch before rebasing another branch"
+                );
+                let source = branch.as_deref().unwrap_or(&checkout.reference);
+                let mut plan = git
+                    .rebase_plan_with_limits(
+                        target.to_string(),
+                        Some(source),
+                        MAX_REBASE_PLAN_COMMITS,
+                        MAX_REBASE_PLAN_BYTES,
+                    )
+                    .await?;
+                if branch.is_some() {
+                    anyhow::ensure!(dragged == plan.head, STALE_REBASE_PLAN);
+                } else {
+                    anyhow::ensure!(
+                        git.is_ancestor(dragged, plan.head).await?,
+                        "Drag a commit on the current branch"
+                    );
+                }
+                anyhow::ensure!(
+                    !git.is_ancestor(target, plan.head).await?,
+                    "The branch already contains this commit"
+                );
+                plan.checkout = Some(checkout);
+                Ok(plan)
+            })
+            .boxed()
+    }
+
+    fn rebase_previewed(
+        &self,
+        plan: RebasePlan,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        let git = self.git_binary_in_worktree();
+        let checked = self.executor.spawn(async move {
+            git?.check_rebase_plan(&plan).await?;
+            Ok::<_, anyhow::Error>(plan)
+        });
+        async move {
+            let plan = checked.await?;
+            let source = plan
+                .head_ref
+                .strip_prefix("refs/heads/")
+                .context("Expected a local branch")?;
+            self.rebase_branch(
+                plan.upstream_oid.to_string(),
+                source.to_owned(),
+                environment,
+            )
+            .await
+        }
+        .boxed()
     }
 
     fn rebase_interactive(
@@ -216,13 +300,7 @@ impl ForkRebase for RealGitRepository {
                         && operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let (head, upstream_oid, head_ref) = git.rebase_tips(&plan.upstream).await?;
-                anyhow::ensure!(
-                    head == plan.head
-                        && upstream_oid == plan.upstream_oid
-                        && head_ref == plan.head_ref,
-                    STALE_REBASE_PLAN
-                );
+                git.check_rebase_plan(&plan).await?;
                 let upstream = plan.upstream_oid.to_string();
                 ensure_revision_is_not_an_option(&upstream)?;
 
@@ -261,6 +339,14 @@ impl ForkRebase for RealGitRepository {
                         &upstream,
                     ],
                 );
+                if plan.checkout.is_some() {
+                    let source = plan
+                        .head_ref
+                        .strip_prefix("refs/heads/")
+                        .context("Expected a local branch")?;
+                    ensure_revision_is_not_an_option(source)?;
+                    command.arg(source);
+                }
                 command.env("ZED_REBASE_TODO", &todo).env(
                     "GIT_SEQUENCE_EDITOR",
                     r#": > "$ZED_REBASE_TODO.started" && cp -- "$ZED_REBASE_TODO""#,
@@ -363,17 +449,66 @@ impl GitBinary {
         Ok(())
     }
 
-    async fn rebase_tips(&self, upstream: &str) -> Result<(Oid, Oid, String)> {
+    async fn is_ancestor(&self, ancestor: Oid, tip: Oid) -> Result<bool> {
+        let ancestor = ancestor.to_string();
+        let tip = tip.to_string();
+        ensure_revision_is_not_an_option(&ancestor)?;
+        ensure_revision_is_not_an_option(&tip)?;
+        let status = self
+            .build_command(&["merge-base", "--is-ancestor", &ancestor, &tip])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status()
+            .await?;
+        match status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => bail!("Cannot check commit ancestry: {status}"),
+        }
+    }
+
+    async fn check_rebase_plan(&self, plan: &RebasePlan) -> Result<()> {
+        let source = if let Some(checkout) = &plan.checkout {
+            self.check_clean_tree("rebasing").await?;
+            anyhow::ensure!(self.undo_head().await? == *checkout, STALE_REBASE_PLAN);
+            Some(plan.head_ref.as_str())
+        } else {
+            None
+        };
+        let (head, upstream_oid, head_ref) = self.rebase_tips(&plan.upstream, source).await?;
+        anyhow::ensure!(
+            head == plan.head && upstream_oid == plan.upstream_oid && head_ref == plan.head_ref,
+            STALE_REBASE_PLAN
+        );
+        Ok(())
+    }
+
+    async fn rebase_tips(
+        &self,
+        upstream: &str,
+        source: Option<&str>,
+    ) -> Result<(Oid, Oid, String)> {
         ensure_revision_is_not_an_option(upstream)?;
+        if let Some(reference) = source {
+            let name = reference
+                .strip_prefix("refs/heads/")
+                .context("Drag a local branch or check one out first")?;
+            ensure_revision_is_not_an_option(name)?;
+            self.run_cancellable(&["check-ref-format", reference])
+                .await?;
+        }
+        let revision = source.unwrap_or("HEAD");
+        ensure_revision_is_not_an_option(revision)?;
         // A branch switch or an upstream advance can leave the commit list unchanged.
         let tips = self
             .run_cancellable(&[
                 "rev-parse",
                 "--revs-only",
-                "HEAD",
+                revision,
                 &format!("{upstream}^{{commit}}"),
                 "--symbolic-full-name",
-                "HEAD",
+                revision,
                 "--",
             ])
             .await?;
@@ -383,16 +518,21 @@ impl GitBinary {
         else {
             bail!("Cannot resolve HEAD and upstream {upstream:?} for rebase");
         };
+        anyhow::ensure!(
+            source.is_none_or(|reference| reference == head_ref),
+            STALE_REBASE_PLAN
+        );
         Ok((head.parse()?, target.parse()?, head_ref.into()))
     }
 
     pub(super) async fn rebase_plan_with_limits(
         &self,
         upstream: String,
+        source: Option<&str>,
         max_commits: usize,
         max_bytes: u64,
     ) -> Result<RebasePlan> {
-        let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream).await?;
+        let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream, source).await?;
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
         let bytes = self
@@ -428,6 +568,7 @@ impl GitBinary {
             upstream_oid,
             head,
             head_ref,
+            checkout: None,
             commits: commits.into(),
         })
     }

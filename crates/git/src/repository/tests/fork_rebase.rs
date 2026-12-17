@@ -144,6 +144,74 @@ async fn rebase_branch_passes_both_revisions_to_one_command(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn graph_rebase_checks_row_ancestry_and_rejects_stale_sources(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let oid = |name| {
+        git_command_output(path, ["rev-parse", name])
+            .parse::<Oid>()
+            .expect("revision")
+    };
+    let (main, topic, base) = (oid("main"), oid("topic"), oid("main^"));
+    let plan = repository
+        .graph_rebase_plan(topic, base, None)
+        .await
+        .expect("older row");
+    assert_eq!(plan.head, main);
+    assert_eq!(plan.commits.first().map(|commit| commit.sha), Some(main));
+    for (target, dragged, branch) in [
+        (main, main, None),
+        (base, main, None),
+        (main, topic, None),
+        (main, topic, Some("refs/remotes/origin/topic".into())),
+        (main, topic, Some("refs/heads/--abort".into())),
+    ] {
+        repository
+            .graph_rebase_plan(target, dragged, branch)
+            .await
+            .expect_err("invalid drop");
+    }
+    let plan = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/topic".into()))
+        .await
+        .expect("topic");
+    git_command(path, ["branch", "-f", "topic", "main^"]);
+    let error = repository
+        .rebase_previewed(plan, operation_environment())
+        .await
+        .expect_err("moved source");
+    assert!(error.to_string().contains("stale"));
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(oid("topic"), base);
+}
+
+#[gpui::test]
+async fn graph_rebase_refuses_to_leave_detached_commits(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    git_command(path, ["checkout", "--detach"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "detached"]);
+    let detached = git_command_output(path, ["rev-parse", "HEAD"]);
+    let main = git_command_output(path, ["rev-parse", "main"])
+        .parse()
+        .expect("main");
+    let topic = git_command_output(path, ["rev-parse", "topic"])
+        .parse()
+        .expect("topic");
+    let error = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/topic".into()))
+        .await
+        .expect_err("detached HEAD");
+    assert!(error.to_string().contains("Check out a branch"));
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), detached);
+}
+
+#[gpui::test]
 async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
@@ -158,7 +226,7 @@ async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppCon
     // Each record has two IDs, one subject byte, three NULs and a newline.
     let bytes = 2 * (2 * oid_length + 5);
     let plan = git
-        .rebase_plan_with_limits("HEAD~2".into(), 2, bytes)
+        .rebase_plan_with_limits("HEAD~2".into(), None, 2, bytes)
         .await
         .expect("exact limits");
     assert_eq!(plan.commits.len(), 2);
@@ -167,7 +235,7 @@ async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppCon
         (2, bytes - 1, RebasePlanTooLarge::Bytes { limit: bytes - 1 }),
     ] {
         let error = git
-            .rebase_plan_with_limits("HEAD~2".into(), count, size)
+            .rebase_plan_with_limits("HEAD~2".into(), None, count, size)
             .await
             .expect_err("oversized plan");
         assert_eq!(error.downcast_ref::<RebasePlanTooLarge>(), Some(&expected));

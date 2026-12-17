@@ -648,11 +648,14 @@ pub(super) fn decode_git_output(stdout: Vec<u8>) -> String {
 
 impl GitBinary {
     pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
-        let output = self
+        let child = self
             .build_command(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await?;
+            .spawn()?;
+        let output = Self::bounded_output(child).await?;
         anyhow::ensure!(
             output.status.success(),
             GitBinaryCommandError {
@@ -660,6 +663,10 @@ impl GitBinary {
                 stderr: decode_git_output(output.stderr),
                 status: output.status,
             }
+        );
+        anyhow::ensure!(
+            output.stdout.len() < MAX_DIAGNOSTIC_BYTES as usize,
+            "Git output too large"
         );
         Ok(decode_git_output(output.stdout))
     }
@@ -751,13 +758,17 @@ impl GitBinary {
 
     async fn run_write(mut command: util::command::Command) -> Result<std::process::Output> {
         // Hooks can produce unbounded output. Let Git release its locks even if the view closes.
-        let mut child = command
+        let child = command
             .env("GIT_EDITOR", "true")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(false)
             .spawn()?;
+        Self::bounded_output(child).await
+    }
+
+    async fn bounded_output(mut child: util::command::Child) -> Result<std::process::Output> {
         let stdout = child.stdout.take().context("Git has no stdout")?;
         let stderr = child.stderr.take().context("Git has no stderr")?;
         let (stdout, stderr, status) =

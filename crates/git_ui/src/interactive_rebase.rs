@@ -6,10 +6,17 @@ use project::git_store::fork_undo::RecordedOperation;
 use std::ops::Range;
 use ui::{Headline, HeadlineSize, PopoverMenu, Tooltip};
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Mode {
+    Preview,
+    Interactive,
+}
+
 pub(super) fn open(
     workspace: &WeakEntity<Workspace>,
     repository: &Entity<Repository>,
     load: Task<anyhow::Result<RebasePlan>>,
+    mode: Mode,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -29,6 +36,7 @@ pub(super) fn open(
                     .log_err();
                 });
                 InteractiveRebase {
+                    mode,
                     workspace: handle,
                     repository: repository.clone(),
                     focus: cx.focus_handle(),
@@ -44,6 +52,7 @@ pub(super) fn open(
 }
 
 struct InteractiveRebase {
+    mode: Mode,
     workspace: WeakEntity<Workspace>,
     repository: Entity<Repository>,
     focus: FocusHandle,
@@ -75,7 +84,10 @@ fn action_label(action: &RebaseAction) -> &'static str {
 
 impl InteractiveRebase {
     fn set_plan(&mut self, plan: RebasePlan) -> anyhow::Result<()> {
-        anyhow::ensure!(!plan.commits.is_empty(), "There are no commits to replay.");
+        anyhow::ensure!(
+            self.mode == Mode::Preview || !plan.commits.is_empty(),
+            "There are no commits to replay."
+        );
         anyhow::ensure!(
             !plan.commits.iter().any(|commit| commit.is_merge),
             "Interactive rebase would flatten merges. Choose a range without merge commits."
@@ -118,6 +130,9 @@ impl InteractiveRebase {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(plan) = &self.plan else { return };
+        if self.mode == Mode::Preview {
+            return self.run(RecordedOperation::RebasePreview(plan.clone()), window, cx);
+        }
         let actions = self
             .rows
             .iter()
@@ -139,7 +154,14 @@ impl InteractiveRebase {
             cx.notify();
             return;
         }
-        let operation = RecordedOperation::InteractiveRebase(plan.clone(), actions);
+        self.run(
+            RecordedOperation::InteractiveRebase(plan.clone(), actions),
+            window,
+            cx,
+        );
+    }
+
+    fn run(&self, operation: RecordedOperation, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         let repository = self.repository.clone();
         let result = undo::run_recorded(workspace.clone(), &repository, operation, cx);
@@ -162,6 +184,21 @@ impl InteractiveRebase {
 
     fn row(&self, index: usize, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let (commit, action) = self.rows.get(index)?;
+        let row = h_flex()
+            .id(("rebase-row", index))
+            .debug_selector(move || format!("rebase-row-{index}"))
+            .w_full()
+            .h(rems(2.25))
+            .px_2()
+            .gap_2();
+        let sha = Label::new(commit.sha.display_short())
+            .buffer_font(cx)
+            .size(LabelSize::Small)
+            .color(Color::Muted);
+        let subject = Label::new(commit.subject.clone()).truncate();
+        if self.mode == Mode::Preview {
+            return Some(row.child(sha).child(subject));
+        }
         let modal = cx.weak_entity();
         let selector = PopoverMenu::new(("action", index))
             .trigger(
@@ -214,33 +251,23 @@ impl InteractiveRebase {
                 })
         };
         Some(
-            h_flex()
-                .id(("rebase-row", index))
-                .debug_selector(move || format!("rebase-row-{index}"))
-                .w_full()
-                .h(rems(2.25))
-                .px_2()
-                .gap_2()
-                .hover(|style| style.bg(cx.theme().colors().element_hover))
+            row.hover(|style| style.bg(cx.theme().colors().element_hover))
                 .child(div().w(rems(6.)).child(selector))
+                .child(sha)
                 .child(
-                    Label::new(commit.sha.display_short())
-                        .buffer_font(cx)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .child(div().flex_1().min_w_0().overflow_hidden().map(|cell| {
-                    match editor {
-                        Some(editor) => cell.child(editor.clone()),
-                        None => cell.child(
-                            Label::new(commit.subject.clone())
-                                .truncate()
-                                .when(*action == RebaseAction::Drop, |label| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .map(|cell| match editor {
+                            Some(editor) => cell.child(editor.clone()),
+                            None => {
+                                cell.child(subject.when(*action == RebaseAction::Drop, |label| {
                                     label.strikethrough().color(Color::Muted)
-                                }),
-                        ),
-                    }
-                }))
+                                }))
+                            }
+                        }),
+                )
                 .child(arrow(
                     IconName::ArrowUp,
                     "Move Earlier",
@@ -257,6 +284,7 @@ impl InteractiveRebase {
 
 impl Render for InteractiveRebase {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview = self.mode == Mode::Preview;
         let height = (window.viewport_size().height * 0.5)
             .min(window.rem_size() * (2.25 * self.rows.len() as f32));
         v_flex()
@@ -269,20 +297,48 @@ impl Render for InteractiveRebase {
                 v_flex()
                     .p_3()
                     .gap_1()
-                    .child(Headline::new("Interactive Rebase").size(HeadlineSize::XSmall))
+                    .child(
+                        Headline::new(if preview {
+                            "Rebase Branch"
+                        } else {
+                            "Interactive Rebase"
+                        })
+                        .size(HeadlineSize::XSmall),
+                    )
                     .when_some(self.plan.as_ref(), |header, plan| {
-                        let branch = plan.head_ref.trim_start_matches("refs/heads/");
-                        header.child(
-                            Label::new(format!(
-                                "Replay {branch} onto {} · Oldest first",
-                                plan.upstream_oid.display_short()
-                            ))
-                            .truncate()
-                            .color(Color::Muted),
-                        )
+                        let branch = plan
+                            .head_ref
+                            .strip_prefix("refs/heads/")
+                            .unwrap_or(&plan.head_ref);
+                        let switch = plan
+                            .checkout
+                            .as_ref()
+                            .is_some_and(|head| head.reference != plan.head_ref);
+                        let order = if self.rows.is_empty() {
+                            "Fast-forward"
+                        } else {
+                            "Oldest first"
+                        };
+                        header
+                            .child(
+                                Label::new(format!(
+                                    "Rebase {branch} onto {} · {order}",
+                                    plan.upstream_oid.display_short()
+                                ))
+                                .truncate()
+                                .color(Color::Muted),
+                            )
+                            .when(switch, |header| {
+                                header.child(
+                                    Label::new(format!(
+                                        "Zed will check out {branch}. Undo and Abort leave it checked out."
+                                    ))
+                                    .size(LabelSize::Small),
+                                )
+                            })
                     }),
             )
-            .when(self.plan.is_some(), |modal| {
+            .when(!self.rows.is_empty(), |modal| {
                 modal.child(
                     uniform_list(
                         "rebase-plan",
@@ -312,14 +368,25 @@ impl Render for InteractiveRebase {
                         Button::new("cancel", "Cancel")
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
                     )
+                    .when(preview && !self.rows.is_empty(), |footer| {
+                        footer.child(div().debug_selector(|| "edit-plan".into()).child(
+                            Button::new("interactive", "Interactive…").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.mode = Mode::Interactive;
+                                    cx.notify();
+                                },
+                            )),
+                        ))
+                    })
                     .child(
                         div().debug_selector(|| "start-rebase".into()).child(
-                            Button::new("start-rebase", "Start Rebase")
-                                .style(ButtonStyle::Tinted(TintColor::Accent))
-                                .disabled(self.plan.is_none())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.start(window, cx)),
-                                ),
+                            Button::new(
+                                "start-rebase",
+                                if preview { "Rebase" } else { "Start Rebase" },
+                            )
+                            .style(ButtonStyle::Tinted(TintColor::Accent))
+                            .disabled(self.plan.is_none())
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
                         ),
                     ),
             )
