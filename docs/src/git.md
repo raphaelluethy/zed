@@ -174,6 +174,8 @@ This matches Git's standard behavior, so if you've configured `pushRemote` or `p
 
 ## Remotes
 
+The status bar shows the current branch and how many commits it is ahead (↑) or behind (↓) its upstream. Click **Push** when ahead, **Pull** when behind, or **Fetch** when up to date. If the branch has no upstream, click **Publish** to push it for the first time.
+
 When your repository has multiple remotes, Zed shows a remote selector in the Git Panel. Click the remote button next to push/pull to choose which remote to use for that operation.
 
 ## Staging Workflow

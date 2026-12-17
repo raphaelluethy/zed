@@ -107,3 +107,11 @@ interleaved runs of 200 draws after 20 warmup frames.
   within the crate so both views use the same HEAD-to-index and
   index-to-worktree diffs. The panel uses the project's hunk actions.
 - `docs/src/git.md` explains how to stage and unstage one line range.
+
+## GE5: Branch status {#ge5-branch-status}
+
+`crates/git_ui/src/git_panel.rs` registers the status item when it creates the
+panel and loads the tests. The item reads the active branch and pending
+operation during rendering. It uses the same remote button as the panel, with
+its own menu handle so the two popovers open independently. `docs/src/git.md`
+explains the counts and actions.

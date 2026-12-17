@@ -1,4 +1,5 @@
 mod branch_mode;
+mod branch_status;
 mod fork_discard;
 mod git_explorer;
 mod inline_hunks;
@@ -1854,6 +1855,7 @@ impl GitPanel {
                 change_entry_indices: HashMap::default(),
             };
 
+            branch_status::register(workspace, window, cx);
             this.schedule_update(window, cx);
             this
         })
@@ -11085,6 +11087,7 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod branch_status_tests;
     mod fork_discard_tests;
     mod git_explorer_tests;
     mod inline_hunks_tests;
