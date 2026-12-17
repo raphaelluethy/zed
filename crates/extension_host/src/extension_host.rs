@@ -1,4 +1,5 @@
 mod capability_granter;
+mod extension_activation;
 pub mod extension_settings;
 pub mod headless_host;
 pub mod wasm_host;
@@ -19,6 +20,7 @@ use extension::{
     ExtensionGrammarProxy, ExtensionHostProxy, ExtensionLanguageProxy,
     ExtensionLanguageServerProxy, ExtensionSnippetProxy, ExtensionThemeProxy,
 };
+use extension_activation::DisplacedResources;
 use fs::{Fs, RemoveOptions, RenameOptions};
 use futures::future::{Shared, join_all};
 use futures::{
@@ -224,6 +226,8 @@ pub struct ExtensionIndex {
     #[serde(default)]
     pub icon_themes: BTreeMap<Arc<str>, ExtensionIndexIconThemeEntry>,
     pub languages: BTreeMap<LanguageName, ExtensionIndexLanguageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced: Option<DisplacedResources>,
 }
 
 impl ExtensionIndex {
@@ -253,7 +257,7 @@ impl RemoteSyncExtensions {
             return;
         }
 
-        let Some(entry) = index.extensions.get(id) else {
+        let Some(entry) = index.active_extension(id) else {
             return;
         };
 
@@ -283,6 +287,8 @@ impl RemoteSyncExtensions {
 pub struct ExtensionIndexEntry {
     pub manifest: Arc<ExtensionManifest>,
     pub dev: bool,
+    #[serde(skip)]
+    pub disabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
@@ -411,6 +417,7 @@ impl ExtensionStore {
             remote_clients: HashMap::default(),
             initial_index_load: Task::ready(()).shared(),
         };
+        let should_reload = Self::observe_disabled_extensions(cx);
 
         // The extensions store maintains an index file, which contains a complete
         // list of the installed extensions and the resources that they provide.
@@ -476,7 +483,7 @@ impl ExtensionStore {
                 load_initial_extensions.await;
 
                 let mut index_changed = false;
-                let mut debounce_timer = cx.background_spawn(futures::future::pending()).fuse();
+                let mut debounce_timer = futures::future::Fuse::terminated();
 
                 loop {
                     select_biased! {
@@ -525,6 +532,7 @@ impl ExtensionStore {
                         if let Some(path::Component::Normal(extension_dir_name)) =
                             event_path.components().next()
                             && let Some(extension_id) = extension_dir_name.to_str()
+                            && should_reload(extension_id, event_path)
                         {
                             reload_tx.unbounded_send(Some(extension_id.into())).ok();
                         }
@@ -698,6 +706,9 @@ impl ExtensionStore {
             .map(|(id, _)| id.as_ref())
             .collect::<Vec<_>>()
             .join(",");
+        if extension_ids.is_empty() {
+            return Task::ready(Ok(Vec::new()));
+        }
         let task = self.fetch_extensions_from_api(
             "/extensions/updates",
             &[
@@ -972,6 +983,15 @@ impl ExtensionStore {
     }
 
     pub fn install_latest_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
+        self.install_latest_extension_task(extension_id, cx)
+            .detach_and_log_err(cx);
+    }
+
+    pub fn install_latest_extension_task(
+        &mut self,
+        extension_id: Arc<str>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         log::info!("installing extension {extension_id} latest version");
 
         let schema_versions = schema_version_range();
@@ -993,7 +1013,7 @@ impl ExtensionStore {
             )
             .log_err()
         else {
-            return;
+            return Task::ready(Err(anyhow!("failed to build extension download URL")));
         };
 
         self.install_or_upgrade_extension_at_endpoint(
@@ -1002,7 +1022,6 @@ impl ExtensionStore {
             ExtensionOperation::Install,
             cx,
         )
-        .detach_and_log_err(cx);
     }
 
     pub fn upgrade_extension(
@@ -1264,8 +1283,6 @@ impl ExtensionStore {
         mut new_index: ExtensionIndex,
         cx: &mut Context<Self>,
     ) -> Task<()> {
-        let old_index = &self.extension_index;
-
         let suppressed_extensions_to_remove = new_index
             .extensions
             .extract_if(.., |extension_id, _| {
@@ -1273,14 +1290,17 @@ impl ExtensionStore {
             })
             .collect::<Vec<_>>();
 
+        let metadata_changed = self.prepare_activation(&mut new_index, cx);
+        let old_index = &self.extension_index;
+
         // Determine which extensions need to be loaded and unloaded, based
         // on the changes to the manifest and the extensions that we know have been
         // modified.
         let mut extensions_to_unload = Vec::default();
         let mut extensions_to_load = Vec::default();
         {
-            let mut old_keys = old_index.extensions.iter().peekable();
-            let mut new_keys = new_index.extensions.iter().peekable();
+            let mut old_keys = old_index.active_extensions().peekable();
+            let mut new_keys = new_index.active_extensions().peekable();
             loop {
                 match (old_keys.peek(), new_keys.peek()) {
                     (None, None) => break,
@@ -1320,6 +1340,7 @@ impl ExtensionStore {
             };
 
         if extensions_to_load.is_empty() && extensions_to_unload.is_empty() {
+            self.apply_inactive_index_update(new_index, metadata_changed, cx);
             self.reload_complete_senders.clear();
             trigger_suppressed_extension_removal(self, cx);
             return Task::ready(());
@@ -1394,15 +1415,24 @@ impl ExtensionStore {
             }
         }
         let mut grammars_to_remove = Vec::new();
+        let mut snippets_to_remove = Vec::new();
         let mut server_removal_tasks = Vec::with_capacity(extensions_to_unload.len());
         for extension_id in &extensions_to_unload {
             let Some(extension) = old_index.extensions.get(extension_id) else {
                 continue;
             };
+            snippets_to_remove.extend(extension.snippet_paths(&self.installed_dir));
             grammars_to_remove.extend(extension.manifest.grammars.keys().cloned());
+            let remove = match new_index.extensions.get(extension_id) {
+                Some(entry) if entry.disabled => {
+                    ExtensionHostProxy::remove_disabled_language_server
+                }
+                _ => ExtensionHostProxy::remove_language_server,
+            };
             for (language_server_name, config) in &extension.manifest.language_servers {
                 for language in config.languages() {
-                    server_removal_tasks.push(self.proxy.remove_language_server(
+                    server_removal_tasks.push(remove(
+                        &self.proxy,
                         &language,
                         language_server_name,
                         cx,
@@ -1471,6 +1501,7 @@ impl ExtensionStore {
                 })
             }));
         }
+        snippets_to_remove.retain(|path| !snippets_to_add.contains(path));
 
         for (name, entry) in &languages_to_readd {
             let Some(grammar_name) = entry.grammar.clone() else {
@@ -1482,12 +1513,9 @@ impl ExtensionStore {
             let owner = std::iter::once(&entry.extension)
                 .chain(new_index.extensions.keys())
                 .find(|id| {
-                    new_index
-                        .extensions
-                        .get(id.as_ref())
-                        .is_some_and(|extension| {
-                            extension.manifest.grammars.contains_key(&grammar_name)
-                        })
+                    new_index.active_extension(id).is_some_and(|extension| {
+                        extension.manifest.grammars.contains_key(&grammar_name)
+                    })
                 });
             let Some(owner) = owner else {
                 log::warn!(
@@ -1502,6 +1530,7 @@ impl ExtensionStore {
             grammars_to_add.push((grammar_name, grammar_path));
         }
 
+        self.restore_shared_grammars(&new_index, &grammars_to_remove, &mut grammars_to_add, cx);
         self.proxy.register_grammars(grammars_to_add);
         let languages_to_add = new_index
             .languages
@@ -1610,6 +1639,9 @@ impl ExtensionStore {
                                 .log_err();
                         }
 
+                        for path in snippets_to_remove {
+                            proxy.unregister_snippet(&path);
+                        }
                         for snippets_path in &snippets_to_add {
                             match fs
                                 .load(snippets_path)
@@ -1756,6 +1788,7 @@ impl ExtensionStore {
         let extensions_dir = self.installed_dir.clone();
         let index_path = self.index_path.clone();
         let proxy = self.proxy.clone();
+        let mut displaced = DisplacedResources::new(cx);
         cx.background_spawn(async move {
             let start_time = Instant::now();
             let mut index = ExtensionIndex::default();
@@ -1781,6 +1814,7 @@ impl ExtensionStore {
                         fs.clone(),
                         extension_dir,
                         &mut index,
+                        &mut displaced,
                         proxy.clone(),
                     )
                     .await
@@ -1788,6 +1822,7 @@ impl ExtensionStore {
                 }
             }
 
+            index.displaced = (!displaced.is_empty()).then_some(displaced);
             if let Ok(index_json) = serde_json::to_string_pretty(&index) {
                 fs.save(&index_path, &index_json.as_str().into(), Default::default())
                     .await
@@ -1804,6 +1839,7 @@ impl ExtensionStore {
         fs: Arc<dyn Fs>,
         extension_dir: PathBuf,
         index: &mut ExtensionIndex,
+        displaced: &mut DisplacedResources,
         proxy: Arc<ExtensionHostProxy>,
     ) -> Result<()> {
         let mut extension_manifest = ExtensionManifest::load(fs.clone(), &extension_dir).await?;
@@ -1853,8 +1889,9 @@ impl ExtensionStore {
                     extension_manifest.languages.push(relative_path.clone());
                 }
 
-                index.languages.insert(
-                    config.name.clone(),
+                displaced.insert_language(
+                    index,
+                    config.name,
                     ExtensionIndexLanguageEntry {
                         extension: extension_id.clone(),
                         path: relative_path.as_std_path().to_path_buf(),
@@ -1888,7 +1925,8 @@ impl ExtensionStore {
                 }
 
                 for theme_name in theme_families {
-                    index.themes.insert(
+                    displaced.insert_theme(
+                        index,
                         theme_name.into(),
                         ExtensionIndexThemeEntry {
                             extension: extension_id.clone(),
@@ -1920,7 +1958,8 @@ impl ExtensionStore {
                 }
 
                 for icon_theme_name in icon_theme_families {
-                    index.icon_themes.insert(
+                    displaced.insert_icon_theme(
+                        index,
                         icon_theme_name.into(),
                         ExtensionIndexIconThemeEntry {
                             extension: extension_id.clone(),
@@ -1943,6 +1982,7 @@ impl ExtensionStore {
             extension_id.clone(),
             ExtensionIndexEntry {
                 dev: is_dev,
+                disabled: false,
                 manifest: Arc::new(extension_manifest),
             },
         );

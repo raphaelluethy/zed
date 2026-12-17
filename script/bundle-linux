@@ -88,6 +88,11 @@ fi
 export ZED_BUNDLE=true
 
 channel=$(<crates/zed/RELEASE_CHANNEL)
+# The fork bundles a dev checkout as Preview so it installs beside upstream Nightly.
+if [[ "$channel" == dev ]]; then
+    channel=preview
+fi
+export ZED_RELEASE_CHANNEL="${channel}"
 target_dir="${CARGO_TARGET_DIR:-target}"
 
 version="$(script/get-crate-version zed)"
@@ -222,7 +227,7 @@ export APP_CLI="zed"
 export APP_ICON="zed"
 export APP_ARGS="%U"
 if [[ "$channel" == "preview" ]]; then
-  export APP_NAME="Zed Preview"
+  export APP_NAME="ved"
   APP_ID="dev.zed.Zed-Preview"
 elif [[ "$channel" == "nightly" ]]; then
   export APP_NAME="Zed Nightly"

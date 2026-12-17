@@ -2227,19 +2227,12 @@ async fn test_lsp_inline_values_and_refresh(executor: BackgroundExecutor, cx: &m
         ]))
     });
     server
-        .request::<lsp::request::RegisterCapability>(
-            lsp::RegistrationParams {
-                registrations: vec![lsp::Registration {
-                    id: "values".into(),
-                    method: "textDocument/inlineValue".into(),
-                    register_options: Some(json!({"documentSelector": [{"scheme": "file"}]})),
-                }],
-            },
-            lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+        .register_capability(
+            "values",
+            "textDocument/inlineValue",
+            Some(json!({"documentSelector": [{"scheme": "file"}]})),
         )
-        .await
-        .into_response()
-        .expect("register inline values");
+        .await;
     cx.run_until_parked();
     assert_eq!(
         text(&mut cx),
@@ -2260,18 +2253,8 @@ async fn test_lsp_inline_values_and_refresh(executor: BackgroundExecutor, cx: &m
     assert_eq!(text(&mut cx), before);
 
     server
-        .request::<lsp::request::UnregisterCapability>(
-            lsp::UnregistrationParams {
-                unregisterations: vec![lsp::Unregistration {
-                    id: "values".into(),
-                    method: "textDocument/inlineValue".into(),
-                }],
-            },
-            lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
-        )
-        .await
-        .into_response()
-        .expect("unregister inline values");
+        .unregister_capability("values", "textDocument/inlineValue")
+        .await;
     cx.run_until_parked();
     assert_eq!(text(&mut cx), fallback);
 }

@@ -3,19 +3,18 @@ use std::ops::Range;
 use anyhow::Result;
 use dap::inline_value::{InlineValue, InlineValueLocation, VariableScope};
 use gpui::{AppContext as _, Context, Entity, Task};
-use language::{Buffer, BufferSnapshot, File as _, ToPointUtf16, point_to_lsp, range_from_lsp};
+use language::{Buffer, BufferSnapshot, ToPointUtf16, point_to_lsp, range_from_lsp};
 use lsp::{OneOf, request::InlineValueRequest};
 use settings::Settings as _;
 use text::{Anchor, Bias, Point, ToPoint as _};
 use util::ResultExt as _;
-use worktree::File;
 
 use crate::{
     debugger::breakpoint_store::ActiveStackFrame, lsp_command::make_text_document_identifier,
     project_settings::ProjectSettings,
 };
 
-use super::{LspStore, text_document_capabilities_for_buffer};
+use super::LspStore;
 
 impl LspStore {
     pub(crate) fn inline_values(
@@ -26,39 +25,20 @@ impl LspStore {
         range: Range<Anchor>,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<Vec<InlineValueLocation>>>> {
-        let local = self.as_local()?;
         let frame_id = i32::try_from(frame.stack_frame_id).ok()?;
-        let opened = local.buffers_opened_in_servers.get(&snapshot.remote_id())?;
         let stopped = frame.position.to_point_utf16(snapshot);
-        let scope = snapshot.language_scope_at(stopped);
-        let server = buffer.update(cx, |buffer, cx| {
-            local
-                .language_servers_for_buffer(buffer, cx)
-                .find(|(adapter, server)| {
-                    opened.contains(&server.server_id())
-                        && scope
-                            .as_ref()
-                            .is_none_or(|scope| scope.language_allowed(&adapter.name))
-                        && text_document_capabilities_for_buffer(
-                            local,
-                            "textDocument/inlineValue",
-                            buffer,
-                            adapter,
-                            server,
-                            cx,
-                        )
-                        .any(|capabilities| {
-                            matches!(
-                                capabilities.server_capabilities.inline_value_provider,
-                                Some(OneOf::Left(true) | OneOf::Right(_))
-                            )
-                        })
-                })
-                .map(|(_, server)| server.clone())
-        })?;
-
-        let file = File::from_dyn(buffer.read(cx).file())?.as_local()?;
-        let text_document = make_text_document_identifier(&file.abs_path(cx)).log_err()?;
+        let (server, path) = self.local_server_for_request::<InlineValueRequest>(
+            buffer,
+            stopped,
+            |capabilities| {
+                matches!(
+                    capabilities.inline_value_provider,
+                    Some(OneOf::Left(true) | OneOf::Right(_))
+                )
+            },
+            cx,
+        )?;
+        let text_document = make_text_document_identifier(&path).log_err()?;
         let line_end = Point::new(stopped.row, snapshot.line_len(stopped.row));
         let range = language::range_to_lsp(
             range.start.to_point_utf16(snapshot)..range.end.to_point_utf16(snapshot),

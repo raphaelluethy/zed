@@ -1,3 +1,5 @@
+mod extension_adapter;
+
 use super::breakpoint_store::{
     BreakpointStore, BreakpointStoreEvent, BreakpointUpdatedReason, SourceBreakpoint,
 };
@@ -698,6 +700,7 @@ pub struct Session {
     id: SessionId,
     label: Option<SharedString>,
     adapter: DebugAdapterName,
+    extension_subscription: Option<gpui::Subscription>,
     pub(super) capabilities: Capabilities,
     child_session_ids: HashSet<SessionId>,
     parent_session: Option<Entity<Session>>,
@@ -893,6 +896,7 @@ impl Session {
                 exception_breakpoints: Default::default(),
                 label,
                 adapter,
+                extension_subscription: None,
                 task_context,
                 memory: memory::Memory::new(),
                 quirks,
@@ -926,6 +930,8 @@ impl Session {
             .try_global::<DapRegistry>()
             .and_then(|registry| registry.adapter(&self.adapter.0))
             .is_some_and(|adapter| {
+                self.extension_subscription =
+                    extension_adapter::observe(adapter.as_ref(), &worktree, cx);
                 adapter.keep_session_on_last_child_exit(&binary.request_args.configuration)
             });
         let (message_tx, mut message_rx) = futures::channel::mpsc::unbounded();
@@ -975,6 +981,12 @@ impl Session {
                 cx,
             )
             .await?;
+            #[cfg(any(test, feature = "test-support"))]
+            mode.wait_for_boot_gate(cx).await?;
+            if this.read_with(cx, |session, _| session.is_terminated())? {
+                mode.client.kill();
+                return Ok(());
+            }
             this.update(cx, |this, cx| {
                 match &mut this.state {
                     SessionState::Booting(task) if task.is_some() => {
@@ -2270,6 +2282,7 @@ impl Session {
             return Task::ready(());
         }
 
+        self.extension_subscription.take();
         self.is_session_terminated = true;
         self.active_snapshot.thread_states.exit_all_threads();
         cx.notify();
@@ -2395,8 +2408,6 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        let supports_single_thread_execution_requests =
-            self.capabilities.supports_single_thread_execution_requests;
         let supports_stepping_granularity = self
             .capabilities
             .supports_stepping_granularity
@@ -2406,7 +2417,7 @@ impl Session {
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
-                single_thread: supports_single_thread_execution_requests,
+                single_thread: None,
             },
         };
 
@@ -2427,8 +2438,6 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        let supports_single_thread_execution_requests =
-            self.capabilities.supports_single_thread_execution_requests;
         let supports_stepping_granularity = self
             .capabilities
             .supports_stepping_granularity
@@ -2438,7 +2447,7 @@ impl Session {
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
-                single_thread: supports_single_thread_execution_requests,
+                single_thread: None,
             },
         };
 
@@ -2459,8 +2468,6 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        let supports_single_thread_execution_requests =
-            self.capabilities.supports_single_thread_execution_requests;
         let supports_stepping_granularity = self
             .capabilities
             .supports_stepping_granularity
@@ -2470,7 +2477,7 @@ impl Session {
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
-                single_thread: supports_single_thread_execution_requests,
+                single_thread: None,
             },
         };
 
@@ -2491,8 +2498,6 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        let supports_single_thread_execution_requests =
-            self.capabilities.supports_single_thread_execution_requests;
         let supports_stepping_granularity = self
             .capabilities
             .supports_stepping_granularity
@@ -2502,7 +2507,7 @@ impl Session {
             inner: StepCommand {
                 thread_id: thread_id.0,
                 granularity: supports_stepping_granularity.then(|| granularity),
-                single_thread: supports_single_thread_execution_requests,
+                single_thread: None,
             },
         };
 

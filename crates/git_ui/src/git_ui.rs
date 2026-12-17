@@ -38,20 +38,25 @@ use crate::{
     text_diff_view::TextDiffView,
 };
 
+pub mod branch_context_menu;
 pub mod branch_diff;
 pub mod branch_picker;
 mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
 pub mod commit_view;
+mod conflict_resolution;
+pub use conflict_resolution::open_merge_tool;
 mod conflict_view;
 mod diff_multibuffer;
+mod git_flow;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
+mod interactive_rebase;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -61,6 +66,7 @@ pub mod solo_diff_view;
 pub mod staged_diff;
 pub mod stash_picker;
 pub mod text_diff_view;
+pub mod undo;
 pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
@@ -115,10 +121,13 @@ pub fn init(cx: &mut App) {
         staged_diff::StagedDiff::register(workspace, cx);
         unstaged_diff::UnstagedDiff::register(workspace, cx);
         branch_diff::BranchDiff::register(workspace, cx);
+        conflict_resolution::register(workspace, cx);
         CommitModal::register(workspace);
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
+        undo::register(workspace);
+        git_flow::register(workspace);
 
         workspace.register_action(
             |workspace, action: &zed_actions::CreateWorktree, window, cx| {

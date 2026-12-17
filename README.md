@@ -39,13 +39,52 @@ Language server extensions can use the same LSP features as built-in servers. In
 - Open read-only library sources such as `jar:` and `jrt:` documents, resolve workspace symbols on demand, and undo edits made by completion commands.
 - Use local servers for notebook synchronization, debugger inline values and inline completions. To enable inline completions, set `"edit_predictions": { "provider": "lsp" }`.
 
+Go to Supertype, Go to Subtype and Copy Symbol ID have no default key binding. To try them, add this to your `keymap.json` (on Linux and Windows, use `ctrl-k` instead of `cmd-k`). Expand and shrink selection use the server’s selection ranges when it provides them, and the syntax tree otherwise, so their default bindings already use them.
+
+```json
+[
+  {
+    "context": "Editor",
+    "bindings": {
+      "cmd-k [": "editor::GoToSupertype",
+      "cmd-k ]": "editor::GoToSubtype",
+      "cmd-k y": "editor::CopySymbolId",
+      "cmd-k =": "editor::SelectLargerSyntaxNode",
+      "cmd-k -": "editor::SelectSmallerSyntaxNode"
+    }
+  }
+]
+```
+
 Support depends on the server’s capabilities. The [LSP coverage notes](./crates/lsp/README.md) describe registration, save and file operations, partial results and remaining limits.
 
 ### Editor and installation
 
 - Adjust `cursor_bar_thickness` or `cursor_underline_thickness`. Set `"cursor_animation": { "enabled": true, "short_moves_only": true }` to animate small cursor movements while keeping longer jumps immediate.
-- Triple-click a line in a rendered Markdown code block to select just that line.
-- Install the Dev build alongside Nightly with a distinct icon and the `zed-fork` command on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
+- Install the fork as **ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `zed` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
+
+### Inspired by Lathe
+
+These features take their idea from [Lathe](https://github.com/paterschris/lathe) ([feature list](https://github.com/paterschris/lathe/blob/main/docs/features.md)). We rebuilt them on Zed's own panels, editors and Git support instead of copying Lathe's code.
+
+- Review GitHub pull requests and GitLab merge requests in the [Pull Requests panel](./docs/src/git.md#pull-request-panel-pull-request-panel). Switch accounts per workspace.
+- Read diffs and comment threads, reply, approve changes or request revisions.
+- [Disable an extension](./docs/src/extensions/installing-extensions.md#disabling-extensions-disabling-extensions) without uninstalling it, and turn [auto-update](./docs/src/extensions/installing-extensions.md#automatic-updates-automatic-updates) on or off per extension.
+- Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
+- Use [Search Everywhere](./docs/src/finding-navigating.md#search-everywhere-search-everywhere) to find files, symbols and actions, and preview files and symbol definitions before opening them.
+- [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
+- Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
+- Drag a branch in the Git Graph to preview a rebase, or use [interactive rebase](./docs/src/git.md#interactive-rebase-interactive-rebase) to reorder, reword or squash commits.
+- [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
+- Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer). Right-click a row for actions.
+- Switch repositories, fetch or pull them all, and stage or unstage individual hunks in the [Git Panel](./docs/src/git.md#git-panel).
+- Check the current branch and sync it from the status bar. Track running operations in the [Git Activity panel](./docs/src/git.md#git-activity-git-activity).
+- Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.
+- Back up files you discard in the Git Panel and restore them with **Undo** (off by default; turn on **Stash Before Discard** in the Settings Editor).
+- Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
+- Jump between conflicts and pick a side for each one. Compare both versions with the result using word-level diffs and an optional base pane.
+- Merge text files marked `-merge` even when Git leaves no conflict markers, or [use ved as Git's external merge tool](./docs/src/git.md#use-ved-as-gits-merge-tool-external-merge-tool).
+- [Review edits that external agents write to disk](./docs/src/ai/agent-panel.md#review-external-agent-edits-review-external-agent-edits) with **Keep** and **Reject** (off by default; turn on **Review External Agent Edits** in the Settings Editor).
 
 ![Zed screenshot](./assets/readme/screenshot.png)
 

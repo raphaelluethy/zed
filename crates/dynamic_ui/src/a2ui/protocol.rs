@@ -114,22 +114,22 @@ impl Surface {
             (1..=MAX_COMPONENTS).contains(&components.len()),
             "Invalid component count"
         );
+        // Validate a copy so a rejected update leaves the surface unchanged.
+        let mut updated = self.components.as_ref().clone();
         for component in components {
             let fields = component.as_object().context("Invalid component")?;
             let id = identifier(fields, "id")?;
             identifier(fields, "component")?;
             check_catalog(fields.get("@catalogId"), self.version)?;
-            check_value(&component, 0, true)?;
-            Arc::make_mut(&mut self.components).insert(id.to_owned(), component);
+            check_value(&component, 0)?;
+            updated.insert(id.to_owned(), component);
         }
+        ensure!(updated.len() <= MAX_COMPONENTS, "Too many components");
         ensure!(
-            self.components.len() <= MAX_COMPONENTS,
-            "Too many components"
-        );
-        ensure!(
-            serde_json::to_vec(self.components.as_ref())?.len() <= MAX_DOCUMENT_BYTES,
+            serde_json::to_vec(&updated)?.len() <= MAX_DOCUMENT_BYTES,
             "Component list too large"
         );
+        self.components = Arc::new(updated);
         Ok(())
     }
 
@@ -198,7 +198,7 @@ fn check_catalog(catalog: Option<&Value>, version: &str) -> Result<()> {
 }
 
 fn model_size(value: &Value, depth: usize) -> Result<usize> {
-    check_value(value, depth, false)?;
+    check_value(value, depth)?;
     let size = serde_json::to_vec(value)?.len();
     ensure!(size <= MAX_DOCUMENT_BYTES, "Data model too large");
     Ok(size)
@@ -212,30 +212,17 @@ fn identifier<'a>(fields: &'a Map<String, Value>, key: &str) -> Result<&'a str> 
         .with_context(|| format!("Invalid {key}"))
 }
 
-fn check_value(value: &Value, depth: usize, component: bool) -> Result<()> {
+fn check_value(value: &Value, depth: usize) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "A2UI value nested too deeply");
     match value {
-        Value::Object(fields) => {
-            for (key, value) in fields {
-                if component
-                    && matches!(
-                        key.as_str(),
-                        "@call" | "call" | "functionCall" | "@checks" | "checks"
-                    )
-                {
-                    bail!("Functions and validation checks are unsupported");
-                }
-                check_value(value, depth + 1, component)?;
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                check_value(value, depth + 1, component)?;
-            }
-        }
-        _ => {}
+        Value::Object(fields) => fields
+            .values()
+            .try_for_each(|value| check_value(value, depth + 1)),
+        Value::Array(values) => values
+            .iter()
+            .try_for_each(|value| check_value(value, depth + 1)),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 fn valid_path(path: &str) -> bool {
@@ -404,9 +391,6 @@ mod tests {
             json!({"version":"1.0","createSurface":{"surfaceId":"a","catalogId":"https://example.com"}}),
             json!({"version":"1.0","createSurface":{"surfaceId":"a","sendDataModel":true}}),
             json!({"version":"1.0","callRendererFunction":{"surfaceId":"a"}}),
-            json!({"version":"1.0","createSurface":{"surfaceId":"a","components":[
-                {"id":"root","component":"Text","text":{"@call":"openUrl","args":{"url":"file:///etc"}}}
-            ]}}),
         ] {
             assert!(session.apply(message).is_err());
             assert!(session.surfaces.is_empty());

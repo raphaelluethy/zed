@@ -24,7 +24,7 @@ pub mod wsl;
 
 // Keep this aligned with the upstream revision merged into the fork. A floating
 // Nightly can introduce incompatible RPCs even when the package version is unchanged.
-const UPSTREAM_NIGHTLY: &str = "1.34.0+nightly.3581.7d0c075aec33f8adcf0dd800eaf02e3ab7d1a586";
+const UPSTREAM_NIGHTLY: &str = "1.34.0+nightly.3590.94963a084a8d8af389f44932d9ae0f967212548b";
 
 struct ServerRelease {
     channel: ReleaseChannel,
@@ -34,12 +34,8 @@ struct ServerRelease {
 
 impl ServerRelease {
     fn for_client(channel: ReleaseChannel, version: Version) -> Result<Self> {
-        if channel == ReleaseChannel::Dev
-            && !cfg!(any(
-                debug_assertions,
-                feature = "build-remote-server-binary"
-            ))
-        {
+        // The fork ships as Preview, but upstream has no Preview server for its version.
+        if channel == ReleaseChannel::Preview && !cfg!(feature = "build-remote-server-binary") {
             return Ok(Self {
                 channel: ReleaseChannel::Nightly,
                 cache_version: UPSTREAM_NIGHTLY.to_owned(),

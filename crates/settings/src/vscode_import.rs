@@ -203,6 +203,7 @@ impl VsCodeSettings {
             call_hierarchy: None,
             file_finder: None,
             git: self.git_settings_content(),
+            git_activity_panel: None,
             git_panel: self.git_panel_settings_content(),
             git_graph: None,
             global_lsp_settings: skip_default(GlobalLspSettingsContent {
@@ -223,6 +224,7 @@ impl VsCodeSettings {
             preview_tabs: self.preview_tabs_settings_content(),
             project: self.project_settings_content(),
             project_panel: self.project_panel_settings_content(),
+            pull_request_panel: None,
             proxy: self.read_string("http.proxy"),
             reduce_motion: self.read_enum("workbench.reduceMotion", |s| match s {
                 "on" => Some(ReduceMotionMode::On),
@@ -551,6 +553,7 @@ impl VsCodeSettings {
             context_server_timeout: None,
             load_direnv: None,
             git_hosting_providers: None,
+            recommended_extensions: None,
             disable_ai: None,
         }
     }

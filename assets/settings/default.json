@@ -1102,6 +1102,14 @@
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
   },
+  "pull_request_panel": {
+    // Show the Pull Requests button in the status bar.
+    "button": true,
+    // Dock the panel on the left or right.
+    "dock": "right",
+    // Default width of the panel in pixels.
+    "default_width": 360,
+  },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.
     "date_style": "relative",
@@ -1147,6 +1155,10 @@
     //
     // Default: false
     "collapse_untracked_diff": false,
+    // Back up files before discarding changes in the Git Panel so Git Undo
+    // can restore them. Local repositories only. During a merge or rebase,
+    // you can discard files without conflicts. Resolve conflicts in selected files first.
+    "stash_before_discard": false,
     // Whether to show entries with tree or flat view in the panel
     //
     // Default: false
@@ -1303,6 +1315,8 @@
     },
     // When enabled, agent edits will be displayed in single-file editors for review
     "single_file_review": false,
+    // Review edits external agents report writing directly to disk in local projects.
+    "review_external_agent_edits": false,
     // Settings for automatic agent context compaction, which summarizes earlier
     // messages to free up room in the model's context window once it grows too
     // large.

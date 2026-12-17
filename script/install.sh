@@ -9,10 +9,6 @@ main() {
     platform="$(uname -s)"
     arch="$(uname -m)"
     channel="${ZED_CHANNEL:-stable}"
-    cli_name="zed"
-    if [ "$channel" = "dev" ]; then
-        cli_name="zed-fork"
-    fi
     ZED_VERSION="${ZED_VERSION:-latest}"
     # Use TMPDIR if available (for environments with non-standard temp directories)
     if [ -n "${TMPDIR:-}" ] && [ -d "${TMPDIR}" ]; then
@@ -58,8 +54,8 @@ main() {
 
     "$platform" "$@"
 
-    if [ "$(command -v "$cli_name")" = "$HOME/.local/bin/$cli_name" ]; then
-        echo "Zed has been installed. Run with '$cli_name'"
+    if [ "$(command -v zed)" = "$HOME/.local/bin/zed" ]; then
+        echo "Zed has been installed. Run with 'zed'"
     else
         echo "To run Zed from your terminal, you must add ~/.local/bin to your PATH"
         echo "Run:"
@@ -78,7 +74,7 @@ main() {
                 ;;
         esac
 
-        echo "To run Zed now, '~/.local/bin/$cli_name'"
+        echo "To run Zed now, '~/.local/bin/zed'"
     fi
 }
 
@@ -140,7 +136,7 @@ linux() {
         # support for versions before 0.139.x.
         cli_path="$HOME/.local/zed$suffix.app/bin/cli"
     fi
-    ln -sf "$cli_path" "$HOME/.local/bin/$cli_name"
+    ln -sf "$cli_path" "$HOME/.local/bin/zed"
 
     # Copy .desktop file
     desktop_file_path="$HOME/.local/share/applications/${appid}.desktop"
@@ -153,7 +149,7 @@ linux() {
     fi
     sed -i "s|Icon=zed|Icon=$HOME/.local/zed$suffix.app/share/icons/hicolor/512x512/apps/zed.png|g" "${desktop_file_path}"
     sed -i "s|Exec=zed|Exec=$cli_path|g" "${desktop_file_path}"
-    if [ "$channel" = "dev" ]; then
+    if [ "$channel" = "preview" ]; then
         sed -i '/^MimeType=/s|x-scheme-handler/zed;||' "${desktop_file_path}"
     fi
 }
@@ -173,7 +169,7 @@ macos() {
 
     mkdir -p "$HOME/.local/bin"
     # Link the binary
-    ln -sf "/Applications/$app/Contents/MacOS/cli" "$HOME/.local/bin/$cli_name"
+    ln -sf "/Applications/$app/Contents/MacOS/cli" "$HOME/.local/bin/zed"
 }
 
 main "$@"

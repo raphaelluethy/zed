@@ -61,6 +61,7 @@ ztracing.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 ctor.workspace = true
+debug_adapter_extension.workspace = true
 fs = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 language = { workspace = true, features = ["test-support"] }

@@ -1,3 +1,5 @@
+mod activation;
+
 use crate::{
     Event, ExtensionIndex, ExtensionIndexEntry, ExtensionIndexLanguageEntry,
     ExtensionIndexThemeEntry, ExtensionManifest, ExtensionStore, GrammarManifestEntry,
@@ -110,6 +112,7 @@ fn remote_sync_entry(id: &str, manifest_body: &str) -> ExtensionIndexEntry {
     ExtensionIndexEntry {
         manifest: Arc::new(toml::from_str(&manifest).unwrap()),
         dev: false,
+        disabled: false,
     }
 }
 
@@ -139,6 +142,7 @@ fn remote_sync_extension_ids(index: &ExtensionIndex) -> Vec<String> {
 #[test]
 fn remote_sync_includes_language_dependencies() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "bar-language".into(),
@@ -186,6 +190,7 @@ fn remote_sync_includes_language_dependencies() {
 #[test]
 fn remote_sync_keeps_shared_language_dependency_once() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "aaa-lsp".into(),
@@ -233,6 +238,7 @@ fn remote_sync_keeps_shared_language_dependency_once() {
 #[test]
 fn remote_sync_keeps_remote_loadable_extensions_without_language_dependency() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [(
             "foo".into(),
             remote_sync_entry(
@@ -256,6 +262,7 @@ fn remote_sync_keeps_remote_loadable_extensions_without_language_dependency() {
 #[test]
 fn remote_sync_keeps_debug_adapters() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [(
             "foo".into(),
             remote_sync_entry(
@@ -377,6 +384,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
     .await;
 
     let mut expected_index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "zed-ruby".into(),
@@ -412,6 +420,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                     }),
                     dev: false,
+                    disabled: false,
                 },
             ),
             (
@@ -443,6 +452,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                     }),
                     dev: false,
+                    disabled: false,
                 },
             ),
         ]
@@ -628,6 +638,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 language_model_providers: BTreeMap::default(),
             }),
             dev: false,
+            disabled: false,
         },
     );
     expected_index.themes.insert(
@@ -811,7 +822,8 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         "work": {}
     }));
     let project_dir = TempTree::new(json!({
-        "test.gleam": ""
+        "test.gleam": "",
+        "new.gleam": ""
     }));
 
     let extensions_dir = extensions_tree.path().canonicalize().unwrap();
@@ -1013,7 +1025,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
 
     let mut project_events = cx.events(&project);
     let buffer_path = project_dir.join("test.gleam");
-    let (buffer, _handle) = await_or_timeout(
+    let (buffer, handle) = await_or_timeout(
         &executor,
         "awaiting open_local_buffer_with_lsp",
         5,
@@ -1286,6 +1298,8 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    activation::check_language_server_reenable(&project, buffer, handle, &project_dir, cx).await;
 }
 
 fn init_test(cx: &mut TestAppContext) {
@@ -2981,7 +2995,7 @@ async fn test_headless_dev_reload_replaces_registrations(cx: &mut TestAppContext
         )],
         debug_adapters: Vec::new(),
         debug_locators: Vec::new(),
-        wasm_extension: Some(Arc::new(FakeExtension)),
+        wasm_extension: Some(Arc::new(FakeExtension("fake-extension"))),
         content_fingerprint: None,
     };
     let foo = LanguageName::new("Foo");
@@ -4174,13 +4188,13 @@ async fn insert_language_extension(fs: &Arc<FakeFs>, id: &str, language: &str, s
     .await;
 }
 
-struct FakeExtension;
+struct FakeExtension(&'static str);
 
 #[async_trait]
 impl Extension for FakeExtension {
     fn manifest(&self) -> Arc<ExtensionManifest> {
         Arc::new(ExtensionManifest {
-            id: "fake-extension".into(),
+            id: self.0.into(),
             name: "Fake Extension".to_string(),
             version: "1.0.0".into(),
             schema_version: SchemaVersion(1),

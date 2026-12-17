@@ -238,6 +238,7 @@ pub struct AgentSettings {
     pub play_sound_when_agent_done: PlaySoundWhenAgentDone,
     pub prevent_idle_sleep: bool,
     pub single_file_review: bool,
+    pub review_external_agent_edits: bool,
     pub model_parameters: Vec<LanguageModelParameters>,
     pub auto_compact: AutoCompactSettings,
     pub enable_feedback: bool,
@@ -813,6 +814,7 @@ impl Settings for AgentSettings {
             play_sound_when_agent_done: agent.play_sound_when_agent_done.unwrap_or_default(),
             prevent_idle_sleep: agent.prevent_idle_sleep.unwrap(),
             single_file_review: agent.single_file_review.unwrap(),
+            review_external_agent_edits: agent.review_external_agent_edits.unwrap_or_default(),
             model_parameters: agent.model_parameters,
             auto_compact: {
                 let auto_compact = agent.auto_compact.unwrap();

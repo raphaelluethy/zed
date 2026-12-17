@@ -58,40 +58,18 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
                     },
                 );
             }
-            if editor.type_hierarchy_enabled(cx) {
-                let handle = cx.weak_entity();
-                window.on_action(
-                    TypeId::of::<GoToSubtype>(),
-                    move |action, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && let Some(action) = action.downcast_ref::<GoToSubtype>()
-                        {
-                            handle_nav_action(
-                                action.open_results_in,
-                                LspPickerKind::Subtype,
-                                &handle,
-                                window,
-                                cx,
-                            );
-                        }
-                    },
+            if editor.local_lsp_features_enabled(cx) {
+                on_hierarchy_action::<GoToSubtype>(
+                    window,
+                    cx.weak_entity(),
+                    LspPickerKind::Subtype,
+                    |action| action.open_results_in,
                 );
-                let handle = cx.weak_entity();
-                window.on_action(
-                    TypeId::of::<GoToSupertype>(),
-                    move |action, phase, window, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && let Some(action) = action.downcast_ref::<GoToSupertype>()
-                        {
-                            handle_nav_action(
-                                action.open_results_in,
-                                LspPickerKind::Supertype,
-                                &handle,
-                                window,
-                                cx,
-                            );
-                        }
-                    },
+                on_hierarchy_action::<GoToSupertype>(
+                    window,
+                    cx.weak_entity(),
+                    LspPickerKind::Supertype,
+                    |action| action.open_results_in,
                 );
             }
         })
@@ -164,6 +142,23 @@ fn register(editor: &mut Editor, _window: Option<&mut Window>, cx: &mut Context<
             );
         })
         .detach();
+}
+
+// Type hierarchy actions exist only for editors with local language servers, so they are
+// registered per render instead of once like the other navigation actions.
+fn on_hierarchy_action<A: gpui::Action>(
+    window: &mut Window,
+    editor: WeakEntity<Editor>,
+    kind: LspPickerKind,
+    open_results_in: fn(&A) -> Option<OpenResultsIn>,
+) {
+    window.on_action(TypeId::of::<A>(), move |action, phase, window, cx| {
+        if phase == DispatchPhase::Bubble
+            && let Some(action) = action.downcast_ref::<A>()
+        {
+            handle_nav_action(open_results_in(action), kind, &editor, window, cx);
+        }
+    });
 }
 
 /// Either opens the picker for the editor, or propagates the action so the
@@ -537,7 +532,7 @@ struct LspLocationsDelegate {
     editor: WeakEntity<Editor>,
     origin: Option<NavigationEntry>,
     all_matches: Vec<LocationMatch>,
-    candidates: Arc<[StringMatchCandidate]>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<usize>,
     entries: Vec<Entry>,
     selected_index: usize,
@@ -575,7 +570,7 @@ impl LspLocationsDelegate {
             editor,
             origin,
             all_matches,
-            candidates,
+            candidates: Arc::new(candidates),
             matches,
             entries: Vec::new(),
             selected_index: 0,
@@ -780,13 +775,14 @@ impl PickerDelegate for LspLocationsDelegate {
             let matches = if query.is_empty() {
                 (0..candidates.len()).collect()
             } else {
+                let max_results = candidates.len();
                 let string_matches = fuzzy::match_strings(
-                    &candidates,
+                    candidates,
                     &query,
                     false,
                     true,
-                    candidates.len(),
-                    &Default::default(),
+                    max_results,
+                    Default::default(),
                     cx.background_executor().clone(),
                 )
                 .await;

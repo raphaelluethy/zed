@@ -140,7 +140,7 @@ impl SoloDiffView {
         })
     }
 
-    async fn buffer_diff_for_diff_base(
+    pub(crate) async fn buffer_diff_for_diff_base(
         project: &Entity<Project>,
         worktree_buffer: Entity<Buffer>,
         diff_base: &DiffBase,

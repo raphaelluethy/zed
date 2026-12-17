@@ -1,0 +1,12 @@
+error: unbounded I/O read in fork code
+  --> $DIR/auxiliary/fork_area/child.rs:2:5
+   |
+LL |     std::fs::read("config")
+   |     ^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+   = note: `-D fork-unbounded-read` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(fork_unbounded_read)]`
+
+error: aborting due to 1 previous error
+

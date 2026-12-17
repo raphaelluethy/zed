@@ -1,6 +1,7 @@
 mod auth_status;
 mod builtin_servers;
 mod debug_log;
+mod external_edits;
 mod runtime;
 mod session_updates;
 mod terminal_updates;
@@ -519,6 +520,7 @@ impl acp_thread::AgentSessionConfigOptions for ReadOnlyConfigOptions {
 
 pub struct AcpSession {
     thread: WeakEntity<AcpThread>,
+    external_edits: Option<Entity<external_edits::ExternalEdits>>,
     /// The root of an announced child session controls when the child is addressable.
     subagent_root: Option<acp_v2::SessionId>,
     replay: Option<Rc<RefCell<SessionReplay>>>,
@@ -955,6 +957,7 @@ fn apply_subagent_update(
         session_id,
         AcpSession {
             thread: subagent.downgrade(),
+            external_edits: external_edits::ExternalEdits::observe(&subagent, cx),
             subagent_root: Some(subagent_root),
             replay,
             suppress_abort_err: false,
@@ -1045,7 +1048,12 @@ fn apply_v2_session_notification(
         *config_options.config_options.borrow_mut() = update.config_options.clone();
         config_options.tx.borrow_mut().send(()).log_err();
     }
-    thread.update(cx, |thread, cx| notification.apply(thread, cx))?
+    let review = external_edits::capture_v2(&notification, sessions, cx);
+    thread.update(cx, |thread, cx| notification.apply(thread, cx))??;
+    if let Some(review) = review {
+        review(cx);
+    }
+    Ok(())
 }
 
 fn handle_v2_session_notification(
@@ -1106,6 +1114,7 @@ fn handle_v2_request_permission(
     cx: &mut AsyncApp,
     context: &ClientContext,
 ) {
+    external_edits::invalidate_absence(&context.sessions, cx);
     let cancelled = || {
         acp_v2::RequestPermissionResponse::new(acp_v2::RequestPermissionOutcome::Cancelled(
             Default::default(),

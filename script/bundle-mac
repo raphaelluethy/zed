@@ -26,7 +26,7 @@ Options:
   -d    Compile in debug mode
   -o    Open dir with the resulting DMG or launch the app itself in local mode.
   -i    Install the resulting DMG into /Applications.
-  -r    Also package the remote server (skipped by default for local Dev builds).
+  -r    Also package the remote server (skipped by default for local Preview builds).
   -h    Display this help and exit.
   "
 }
@@ -72,10 +72,14 @@ echo "Using macOS SDK $sdk_version at $SDKROOT (deployment target 12.0)"
 # Get release channel
 pushd crates/zed
 channel=$(<RELEASE_CHANNEL)
+# The fork bundles a dev checkout as Preview so it installs beside upstream Nightly.
+if [[ "$channel" == dev ]]; then
+    channel=preview
+fi
 export ZED_RELEASE_CHANNEL="${channel}"
 popd
 
-if [[ "$channel" != dev || -n "${CI:-}" ]]; then
+if [[ "$channel" != preview ]]; then
     build_remote_server=true
 fi
 

@@ -14,6 +14,8 @@ pub mod manifest_tree;
 pub mod prettier_store;
 pub mod project_search;
 pub mod project_settings;
+mod registry_archive;
+mod registry_npm;
 pub mod search;
 pub mod task_inventory;
 pub mod task_store;
@@ -230,6 +232,8 @@ pub struct Project {
     remote_client: Option<Entity<RemoteClient>>,
     // todo lw explain the client_state x remote_client matrix, its super confusing
     client_state: ProjectClientState,
+    #[cfg(any(test, feature = "test-support"))]
+    read_only_for_testing: bool,
     git_store: Entity<GitStore>,
     collaborators: HashMap<proto::PeerId, Collaborator>,
     client_subscriptions: Vec<client::Subscription>,
@@ -1477,6 +1481,8 @@ impl Project {
                 context_server_store,
                 join_project_response_message_id: 0,
                 client_state: ProjectClientState::Local,
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 git_store,
                 client_subscriptions: Vec::new(),
                 _subscriptions: vec![cx.on_release(Self::release)],
@@ -1706,6 +1712,8 @@ impl Project {
                 dap_store,
                 join_project_response_message_id: 0,
                 client_state: ProjectClientState::Local,
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 git_store,
                 agent_server_store,
                 client_subscriptions: Vec::new(),
@@ -2028,6 +2036,8 @@ impl Project {
                     remote_id,
                     replica_id,
                 },
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 bookmark_store: bookmark_store.clone(),
                 breakpoint_store: breakpoint_store.clone(),
                 dap_store: dap_store.clone(),
@@ -2271,6 +2281,12 @@ impl Project {
         };
     }
 
+    /// Marks a local test project as read-only without making it a collab project.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_as_read_only_for_testing(&mut self) {
+        self.read_only_for_testing = true;
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn add_test_remote_worktree(
         &mut self,
@@ -2338,6 +2354,10 @@ impl Project {
     #[inline]
     pub fn worktree_store(&self) -> Entity<WorktreeStore> {
         self.worktree_store.clone()
+    }
+
+    pub fn settings_observer(&self) -> &Entity<SettingsObserver> {
+        &self.settings_observer
     }
 
     /// Returns a future that resolves when all visible worktrees have completed
@@ -3113,6 +3133,10 @@ impl Project {
 
     #[inline]
     pub fn is_read_only(&self, cx: &App) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.read_only_for_testing {
+            return true;
+        }
         self.is_disconnected(cx) || !self.capability().editable()
     }
 
@@ -3501,10 +3525,12 @@ impl Project {
         reason: lsp::TextDocumentSaveReason,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let tasks = buffers
-            .into_iter()
-            .map(|buffer| self.save_buffer_with_reason(buffer, reason, cx))
-            .collect::<Vec<_>>();
+        let tasks = self.buffer_store.update(cx, |store, cx| {
+            buffers
+                .into_iter()
+                .map(|buffer| store.save_buffer_with_reason(buffer, reason, cx))
+                .collect::<Vec<_>>()
+        });
         cx.spawn(async move |_, _| {
             try_join_all(tasks).await?;
             Ok(())
@@ -3512,18 +3538,8 @@ impl Project {
     }
 
     pub fn save_buffer(&self, buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Task<Result<()>> {
-        self.save_buffer_with_reason(buffer, lsp::TextDocumentSaveReason::MANUAL, cx)
-    }
-
-    fn save_buffer_with_reason(
-        &self,
-        buffer: Entity<Buffer>,
-        reason: lsp::TextDocumentSaveReason,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        self.buffer_store.update(cx, |store, cx| {
-            store.save_buffer_with_reason(buffer, reason, cx)
-        })
+        self.buffer_store
+            .update(cx, |buffer_store, cx| buffer_store.save_buffer(buffer, cx))
     }
 
     pub fn save_buffer_as(

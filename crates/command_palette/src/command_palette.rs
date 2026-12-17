@@ -1,4 +1,5 @@
 mod command_palette_settings;
+mod detached;
 mod persistence;
 
 use std::{
@@ -110,16 +111,10 @@ impl CommandPalette {
         });
     }
 
-    fn new(
-        previous_focus_handle: FocusHandle,
-        query: &str,
-        entity: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn available_commands(window: &Window, cx: &App) -> Vec<Command> {
         let filter = CommandPaletteFilter::try_global(cx);
 
-        let commands = window
+        window
             .available_actions(cx)
             .into_iter()
             .filter_map(|action| {
@@ -133,12 +128,20 @@ impl CommandPalette {
                     usage: None,
                 })
             })
-            .collect();
+            .collect()
+    }
 
+    fn new(
+        previous_focus_handle: FocusHandle,
+        query: &str,
+        entity: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let delegate = CommandPaletteDelegate::new(
             cx.entity().downgrade(),
             entity,
-            commands,
+            Self::available_commands(window, cx),
             previous_focus_handle,
         );
 
@@ -390,12 +393,12 @@ impl CommandPaletteDelegate {
     /// Hit count for each command in the palette.
     /// We only account for commands triggered directly via command palette and not by e.g. keystrokes because
     /// if a user already knows a keystroke for a command, they are unlikely to use a command palette to look for it.
-    fn command_usage(&self, cx: &App) -> HashMap<SharedString, CommandUsage> {
-        if !CommandPaletteSettings::get_global(cx).use_command_history {
+    fn command_usage(db: Option<&CommandPaletteDB>) -> HashMap<SharedString, CommandUsage> {
+        let Some(db) = db else {
             return HashMap::new();
-        }
+        };
 
-        if let Ok(commands) = CommandPaletteDB::global(cx).list_commands_used() {
+        if let Ok(commands) = db.list_commands_used() {
             commands
                 .into_iter()
                 .map(|command| {
@@ -599,11 +602,12 @@ impl PickerDelegate for CommandPaletteDelegate {
 
         let task = cx.background_spawn({
             let mut commands = self.all_commands.clone();
-            let command_usage = self.command_usage(cx);
+            let load_usage = self.usage_loader(cx);
             let executor = cx.background_executor().clone();
             let query = normalize_action_query(query_str);
             let query_for_link = query_str.to_string();
             async move {
+                let command_usage = load_usage();
                 for command in &mut commands {
                     command.usage = command_usage.get(&command.name).copied();
                 }
@@ -616,7 +620,7 @@ impl PickerDelegate for CommandPaletteDelegate {
                     .collect::<Vec<_>>();
 
                 let mut matches = fuzzy_nucleo::match_strings_async(
-                    &candidates,
+                    Arc::new(candidates),
                     &query,
                     fuzzy_nucleo::StringMatchOptions {
                         max_results: fuzzy_nucleo::MaxResults::limit::<10_000>(),
@@ -686,6 +690,9 @@ impl PickerDelegate for CommandPaletteDelegate {
         _: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> bool {
+        if self.command_palette.upgrade().is_none() {
+            return false;
+        }
         let Some((task, rx)) = self.updating_matches.take() else {
             return true;
         };
@@ -730,6 +737,9 @@ impl PickerDelegate for CommandPaletteDelegate {
             return;
         }
 
+        if self.command_palette.upgrade().is_none() {
+            self.latest_query.clear();
+        }
         if !self.latest_query.is_empty() {
             self.query_history.add(self.latest_query.clone(), cx);
             self.query_history.reset_cursor();
@@ -737,11 +747,13 @@ impl PickerDelegate for CommandPaletteDelegate {
 
         let action_ix = self.matches[self.selected_ix].candidate_id;
         let command = self.commands.swap_remove(action_ix);
-        telemetry::event!(
-            "Action Invoked",
-            source = "command palette",
-            action = command.name
-        );
+        if self.command_palette.upgrade().is_some() {
+            telemetry::event!(
+                "Action Invoked",
+                source = "command palette",
+                action = command.name
+            );
+        }
         self.matches.clear();
         self.commands.clear();
         let command_name = command.name.clone();
@@ -938,6 +950,8 @@ impl std::fmt::Debug for Command {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use std::sync::Arc;
 
     use super::*;

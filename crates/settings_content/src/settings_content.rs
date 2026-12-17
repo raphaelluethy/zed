@@ -3,6 +3,7 @@ mod agent;
 mod editor;
 mod extension;
 mod fallible_options;
+mod git_activity_panel;
 mod language;
 mod language_model;
 pub mod merge_from;
@@ -19,6 +20,7 @@ use anyhow::Context;
 pub use editor::*;
 pub use extension::*;
 pub use fallible_options::*;
+pub use git_activity_panel::*;
 pub use language::*;
 pub use language_model::*;
 pub use merge_from::MergeFrom as MergeFromTrait;
@@ -363,7 +365,9 @@ pub struct SettingsContent {
 
     pub call_hierarchy: Option<CallHierarchySettingsContent>,
 
+    pub git_activity_panel: Option<GitActivityPanelSettingsContent>,
     pub git_panel: Option<GitPanelSettingsContent>,
+    pub pull_request_panel: Option<PanelSettingsContent>,
     pub git_graph: Option<GitGraphSettingsContent>,
 
     pub tabs: Option<ItemSettingsContent>,
@@ -577,6 +581,8 @@ fallible_options::flattened_deserialize!(SettingsContent {
         call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
         agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
+        git_activity_panel,
+        pull_request_panel,
         global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
         journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
@@ -965,6 +971,13 @@ pub struct GitPanelSettingsContent {
     ///
     /// Default: false
     pub collapse_untracked_diff: Option<bool>,
+
+    /// Back up files before discarding changes in the Git Panel so Git Undo
+    /// can restore them. Local repositories only. During a merge or rebase,
+    /// you can discard files without conflicts. Resolve conflicts in selected files first.
+    ///
+    /// Default: false
+    pub stash_before_discard: Option<bool>,
 
     /// Whether to show entries with tree or flat view in the panel
     ///

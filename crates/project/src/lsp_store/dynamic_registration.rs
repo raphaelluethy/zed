@@ -78,13 +78,13 @@ pub(super) struct DynamicRegistrations {
 }
 
 impl LspStore {
-    fn register_navigation_provider<T: Clone + PartialEq + serde::de::DeserializeOwned>(
+    fn register_text_document_provider<T: Clone + PartialEq + serde::de::DeserializeOwned>(
         &mut self,
         server: &LanguageServer,
         registration: lsp::Registration,
         cx: &mut Context<Self>,
         capability_of: impl Fn(&mut lsp::ServerCapabilities) -> &mut Option<T>,
-    ) -> Result<()> {
+    ) -> Result<CapabilityRegistrationChange> {
         let selector = parse_text_document_registration(registration.register_options.as_ref())?;
         let options = serde_json::from_value(
             registration
@@ -99,8 +99,7 @@ impl LspStore {
             selector,
             cx,
             capability_of,
-        )?;
-        Ok(())
+        )
     }
 
     fn register_dynamic_text_document_capability<T: Clone + PartialEq>(
@@ -790,19 +789,10 @@ impl LspStore {
                     )?;
                 }
                 "textDocument/inlineValue" => {
-                    let document_selector =
-                        parse_text_document_registration(reg.register_options.as_ref())?;
-                    let options = parse_register_capabilities(reg.register_options)?;
                     if self
-                        .register_dynamic_text_document_capability(
-                            &server,
-                            &reg.method,
-                            reg.id,
-                            options,
-                            document_selector,
-                            cx,
-                            |capabilities| &mut capabilities.inline_value_provider,
-                        )?
+                        .register_text_document_provider(&server, reg, cx, |capabilities| {
+                            &mut capabilities.inline_value_provider
+                        })?
                         .applicability_may_have_changed()
                     {
                         cx.emit(super::LspStoreEvent::RefreshInlineValues);
@@ -897,45 +887,49 @@ impl LspStore {
                         .insert(reg.id, selector);
                 }
                 "textDocument/definition" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.definition_provider
-                    })?
+                    })?;
                 }
                 "textDocument/declaration" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.declaration_provider
-                    })?
+                    })?;
                 }
                 "textDocument/typeDefinition" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.type_definition_provider
-                    })?
+                    })?;
                 }
                 "textDocument/implementation" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.implementation_provider
-                    })?
+                    })?;
                 }
                 "textDocument/references" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.references_provider
-                    })?
+                    })?;
                 }
                 "textDocument/linkedEditingRange" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.linked_editing_range_provider
-                    })?
+                    })?;
                 }
                 "textDocument/selectionRange" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
-                        &mut capabilities.selection_range_provider
-                    })?;
-                    cx.emit(super::LspStoreEvent::RefreshSelectionRanges);
+                    if self
+                        .register_text_document_provider(&server, reg, cx, |capabilities| {
+                            &mut capabilities.selection_range_provider
+                        })?
+                        .applicability_may_have_changed()
+                    {
+                        cx.emit(super::LspStoreEvent::RefreshSelectionRanges);
+                    }
                 }
                 "textDocument/moniker" => {
-                    self.register_navigation_provider(&server, reg, cx, |capabilities| {
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
                         &mut capabilities.moniker_provider
-                    })?
+                    })?;
                 }
                 "textDocument/documentHighlight" => {
                     let document_selector =
@@ -957,18 +951,9 @@ impl LspStore {
                     }
                 }
                 "textDocument/inlineCompletion" => {
-                    let document_selector =
-                        parse_text_document_registration(reg.register_options.as_ref())?;
-                    let options = parse_register_capabilities(reg.register_options)?;
-                    self.register_dynamic_text_document_capability(
-                        &server,
-                        &reg.method,
-                        reg.id,
-                        options,
-                        document_selector,
-                        cx,
-                        |capabilities| &mut capabilities.inline_completion_provider,
-                    )?;
+                    self.register_text_document_provider(&server, reg, cx, |capabilities| {
+                        &mut capabilities.inline_completion_provider
+                    })?;
                 }
                 "textDocument/completion" => {
                     if let Some(registration_options) = reg

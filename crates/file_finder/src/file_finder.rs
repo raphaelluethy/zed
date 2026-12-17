@@ -1,3 +1,4 @@
+mod detached;
 #[cfg(test)]
 mod file_finder_tests;
 #[cfg(test)]
@@ -109,14 +110,10 @@ impl FileFinder {
         );
     }
 
-    fn open(
-        workspace: &mut Workspace,
-        separate_history: bool,
-        include_ignored: Option<bool>,
-        seed_query: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Workspace>,
-    ) -> Task<()> {
+    fn load_history(
+        workspace: &Workspace,
+        cx: &App,
+    ) -> impl Future<Output = (Option<FoundPath>, Vec<FoundPath>)> + use<> {
         let project = workspace.project().read(cx);
 
         let currently_opened_path = workspace.active_item(cx).and_then(|item| {
@@ -137,23 +134,42 @@ impl FileFinder {
                 Some(cx.background_spawn(async move { is_file.await.then_some(path) }))
             })
             .collect::<Vec<_>>();
+        async move {
+            let history_items = join_all(history_items)
+                .await
+                .into_iter()
+                .flatten()
+                .collect();
+            (currently_opened_path, history_items)
+        }
+    }
+
+    fn open(
+        workspace: &mut Workspace,
+        separate_history: bool,
+        include_ignored: Option<bool>,
+        seed_query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<()> {
+        let history = Self::load_history(workspace, cx);
         cx.spawn_in(window, async move |workspace, cx| {
-            let history_items = join_all(history_items).await.into_iter().flatten();
+            let (currently_opened_path, history_items) = history.await;
 
             workspace
                 .update_in(cx, |workspace, window, cx| {
                     let project = workspace.project().clone();
                     let weak_workspace = cx.entity().downgrade();
                     workspace.toggle_modal(window, cx, |window, cx| {
+                        FileFinderDelegate::subscribe_to_updates(&project, window, cx);
                         let delegate = FileFinderDelegate::new(
                             cx.entity().downgrade(),
                             weak_workspace,
                             project,
                             currently_opened_path,
-                            history_items.collect(),
+                            history_items,
                             separate_history,
                             include_ignored,
-                            window,
                             cx,
                         );
 
@@ -416,6 +432,7 @@ pub struct FileFinderDelegate {
     search_in_flight: Arc<AtomicBool>,
     history_items: Vec<FoundPath>,
     history_refresh: Task<()>,
+    pending_history_query: Option<String>,
     separate_history: bool,
     first_update: bool,
     focus_handle: FocusHandle,
@@ -1068,10 +1085,8 @@ impl FileFinderDelegate {
         history_items: Vec<FoundPath>,
         separate_history: bool,
         include_ignored: Option<bool>,
-        window: &mut Window,
-        cx: &mut Context<FileFinder>,
+        cx: &App,
     ) -> Self {
-        Self::subscribe_to_updates(&project, window, cx);
         let channel_store = if FileFinderSettings::get_global(cx).include_channels {
             ChannelStore::try_global(cx)
         } else {
@@ -1095,6 +1110,7 @@ impl FileFinderDelegate {
             search_in_flight: Arc::new(AtomicBool::new(false)),
             history_items,
             history_refresh: Task::ready(()),
+            pending_history_query: None,
             separate_history,
             first_update: true,
             focus_handle: cx.focus_handle(),
@@ -1353,12 +1369,12 @@ impl FileFinderDelegate {
         let cancel_flag = self.cancel_flag.clone();
         cx.spawn_in(window, async move |picker, cx| {
             let matches = fuzzy_nucleo::match_path_sets(
-                candidate_sets.as_slice(),
+                candidate_sets,
                 query.path_query(),
                 &relative_to,
                 fuzzy_nucleo::PathMatchOptions {
                     max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
-                    cancel_flag: Some(&cancel_flag),
+                    cancel_flag: Some(cancel_flag.clone()),
                     ..Default::default()
                 },
                 cx.background_executor().clone(),
@@ -1943,9 +1959,10 @@ impl FileFinderDelegate {
         // Channel matches always dismiss the finder.
         if let Match::Channel { channel_id, .. } = &m {
             let channel_id = channel_id.0;
-            let finder = self.file_finder.clone();
             window.dispatch_action(OpenChannelNotesById { channel_id }.boxed_clone(), cx);
-            finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
+            if let Some(finder) = self.file_finder.upgrade() {
+                finder.update(cx, |_, cx| cx.emit(DismissEvent));
+            }
             return;
         }
 
@@ -2102,10 +2119,11 @@ impl FileFinderDelegate {
         });
         // Deferred because this runs from a `FileFinder` action handler, so
         // the entity is already being updated.
-        let finder = self.file_finder.clone();
-        cx.defer(move |cx| {
-            finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
-        });
+        if let Some(finder) = self.file_finder.upgrade() {
+            cx.defer(move |cx| {
+                finder.update(cx, |_, cx| cx.emit(DismissEvent));
+            });
+        }
     }
 }
 
@@ -2209,6 +2227,13 @@ impl PickerDelegate for FileFinderDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        if let Some(query) = &mut self.pending_history_query {
+            *query = raw_query;
+            if self.history_refresh.is_ready() {
+                self.load_detached_history(window, cx);
+            }
+            return Task::ready(());
+        }
         let debounce_refresh = mem::take(&mut self.debounce_next_refresh);
         let raw_query = raw_query.trim();
 

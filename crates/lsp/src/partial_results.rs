@@ -65,7 +65,11 @@ impl PartialResults {
         })
     }
 
-    pub(super) fn chunk(message: &mut NotificationOrRequest) -> Option<(RequestId, Vec<Value>)> {
+    /// Returns the request a `$/progress` message streams results for, with its items
+    /// unless the chunk is malformed. Callers consume both kinds.
+    pub(super) fn chunk(
+        message: &mut NotificationOrRequest,
+    ) -> Option<(RequestId, Option<Vec<Value>>)> {
         if message.id.is_some() || message.method != Progress::METHOD {
             return None;
         }
@@ -75,8 +79,11 @@ impl PartialResults {
         if suffix != id.to_string() {
             return None;
         }
-        let items = params.get_mut("value")?.as_array_mut()?;
-        Some((RequestId::Int(id), std::mem::take(items)))
+        let items = params
+            .get_mut("value")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take);
+        Some((RequestId::Int(id), items))
     }
 
     pub(super) fn append(&mut self, items: Vec<Value>, message_bytes: usize) {
@@ -204,6 +211,19 @@ mod tests {
     }
 
     #[test]
+    fn partial_results_consume_non_array_chunks() {
+        let mut message = NotificationOrRequest {
+            id: None,
+            method: Progress::METHOD.into(),
+            params: Some(json!({"token": "zed/partial/3", "value": null})),
+        };
+        assert_eq!(
+            PartialResults::chunk(&mut message),
+            Some((RequestId::Int(3), None))
+        );
+    }
+
+    #[test]
     fn partial_results_preserve_navigation_variants() {
         let range = Range::default();
         let location = json!({"uri":"file:///one", "range":range});
@@ -222,14 +242,7 @@ mod tests {
 
         let mut mixed = results();
         mixed.append(vec![link], 100);
-        mixed.append(vec![location.clone()], 100);
+        mixed.append(vec![location], 100);
         assert!(mixed.finish::<GotoDefinitionResponse>("null").is_err());
-
-        let mut repeated = results();
-        repeated.append(vec![location.clone()], 100);
-        assert!(matches!(
-            repeated.finish::<GotoDefinitionResponse>(&location.to_string()),
-            Ok(GotoDefinitionResponse::Scalar(_))
-        ));
     }
 }

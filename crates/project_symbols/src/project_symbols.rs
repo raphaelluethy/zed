@@ -1,3 +1,5 @@
+mod detached;
+
 use editor::{Bias, Editor, SelectionEffects, scroll::Autoscroll, styled_runs_for_code_label};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -42,14 +44,15 @@ pub struct ProjectSymbolsDelegate {
     project: Entity<Project>,
     selected_match_index: usize,
     symbols: Vec<Symbol>,
-    visible_match_candidates: Vec<StringMatchCandidate>,
-    external_match_candidates: Vec<StringMatchCandidate>,
+    visible_match_candidates: Arc<Vec<StringMatchCandidate>>,
+    external_match_candidates: Arc<Vec<StringMatchCandidate>>,
     show_worktree_root_name: bool,
     matches: Vec<StringMatch>,
+    detached_query: Option<std::rc::Weak<()>>,
 }
 
 impl ProjectSymbolsDelegate {
-    fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
+    pub fn new(workspace: WeakEntity<Workspace>, project: Entity<Project>) -> Self {
         Self {
             workspace,
             project,
@@ -59,28 +62,34 @@ impl ProjectSymbolsDelegate {
             external_match_candidates: Default::default(),
             matches: Default::default(),
             show_worktree_root_name: false,
+            detached_query: None,
         }
+    }
+
+    pub fn symbol_for_match(&self, index: usize) -> Option<&Symbol> {
+        let candidate = self.matches.get(index)?.candidate_id;
+        self.symbols.get(candidate)
     }
 
     // Note if you make changes to this, also change `agent_ui::completion_provider::search_symbols`
     fn filter(&mut self, query: &str, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         const MAX_MATCHES: usize = 100;
         let mut visible_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &self.visible_match_candidates,
+            self.visible_match_candidates.clone(),
             query,
             false,
             true,
             MAX_MATCHES,
-            &Default::default(),
+            Default::default(),
             cx.background_executor().clone(),
         ));
         let mut external_matches = cx.foreground_executor().block_on(fuzzy::match_strings(
-            &self.external_match_candidates,
+            self.external_match_candidates.clone(),
             query,
             false,
             true,
             MAX_MATCHES - visible_matches.len().min(MAX_MATCHES),
-            &Default::default(),
+            Default::default(),
             cx.background_executor().clone(),
         ));
         let sort_key_for_match = |mat: &StringMatch| {
@@ -214,6 +223,9 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .rsplit_once("::")
             .map_or(&*query, |(_, suffix)| suffix)
             .to_owned();
+        if self.detached_query.is_some() {
+            return self.stream_matches(&query, query_filter, cx);
+        }
         self.filter(&query_filter, window, cx);
         self.show_worktree_root_name = self.project.read(cx).visible_worktrees(cx).count() > 1;
         let symbols = self
@@ -241,8 +253,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                             }
                         });
 
-                    delegate.visible_match_candidates = visible_match_candidates;
-                    delegate.external_match_candidates = external_match_candidates;
+                    delegate.visible_match_candidates = Arc::new(visible_match_candidates);
+                    delegate.external_match_candidates = Arc::new(external_match_candidates);
                     delegate.symbols = symbols;
                     delegate.filter(&query_filter, window, cx);
                 })
@@ -342,6 +354,8 @@ impl PickerDelegate for ProjectSymbolsDelegate {
 
 #[cfg(test)]
 mod tests {
+    mod detached;
+
     use super::*;
     use futures::StreamExt;
     use gpui::{TestAppContext, VisualContext};
@@ -424,12 +438,12 @@ mod tests {
                         Vec::new()
                     } else {
                         fuzzy::match_strings(
-                            &candidates,
+                            Arc::new(candidates),
                             &query,
                             true,
                             true,
                             100,
-                            &Default::default(),
+                            Default::default(),
                             executor.clone(),
                         )
                         .await
@@ -562,12 +576,12 @@ mod tests {
                         .map(|(id, symbol)| StringMatchCandidate::new(id, &symbol.name))
                         .collect::<Vec<_>>();
                     let matches = fuzzy::match_strings(
-                        &candidates,
+                        Arc::new(candidates),
                         &params.query,
                         true,
                         true,
                         100,
-                        &Default::default(),
+                        Default::default(),
                         executor,
                     )
                     .await;

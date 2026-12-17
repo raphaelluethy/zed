@@ -121,30 +121,18 @@ impl LspStore {
         trigger_kind: lsp::InlineCompletionTriggerKind,
         cx: &mut Context<Self>,
     ) -> Task<Result<Option<(LanguageServerId, Vec<InlineCompletionItem>)>>> {
-        let Some(local) = self.as_local() else {
+        let Some((server, path)) = self.local_server_for_request::<InlineCompletionRequest>(
+            buffer,
+            position,
+            supports_inline_completion,
+            cx,
+        ) else {
             return Task::ready(Ok(None));
         };
-        let scope = buffer.read(cx).snapshot().language_scope_at(position);
-        let Some((_, server)) = buffer.update(cx, |buffer, cx| {
-            local
-                .language_servers_for_buffer(buffer, cx)
-                .find(|(adapter, server)| {
-                    scope
-                        .as_ref()
-                        .is_none_or(|scope| scope.language_allowed(&adapter.name))
-                        && self.supports_inline_completion_from(buffer, server.server_id(), cx)
-                })
-        }) else {
-            return Task::ready(Ok(None));
+        let text_document_position = match make_lsp_text_document_position(&path, position) {
+            Ok(position) => position,
+            Err(error) => return Task::ready(Err(error)),
         };
-        let Some(file) = buffer.read(cx).file().and_then(|file| file.as_local()) else {
-            return Task::ready(Ok(None));
-        };
-        let text_document_position =
-            match make_lsp_text_document_position(&file.abs_path(cx), position) {
-                Ok(position) => position,
-                Err(error) => return Task::ready(Err(error)),
-            };
         let server_id = server.server_id();
         let request = server.request::<InlineCompletionRequest>(
             lsp::InlineCompletionParams {

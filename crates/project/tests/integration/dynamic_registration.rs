@@ -50,12 +50,14 @@ async fn test_workspace_symbol_resolves_only_on_navigation(cx: &mut gpui::TestAp
         }
     });
     let resolutions = Arc::new(atomic::AtomicUsize::new(0));
+    // The same path, encoded differently.
+    let resolved_uri = Uri::from_str(&uri.as_str().replace("/a.rs", "/%61.rs")).expect("file URI");
     server.set_request_handler::<lsp::WorkspaceSymbolResolve, _, _>({
         let resolutions = resolutions.clone();
         move |mut symbol, _| {
             assert_eq!(symbol, partial);
             resolutions.fetch_add(1, atomic::Ordering::SeqCst);
-            symbol.location = lsp::OneOf::Left(lsp::Location::new(uri.clone(), range));
+            symbol.location = lsp::OneOf::Left(lsp::Location::new(resolved_uri.clone(), range));
             async move { Ok(symbol) }
         }
     });

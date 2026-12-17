@@ -1,3 +1,7 @@
+mod fork_operations;
+mod fork_rebase;
+mod fork_undo;
+
 use std::path::Path;
 
 use crate::{FakeFs, FakeFsEntry, Fs, RemoveOptions, RenameOptions};
@@ -59,6 +63,7 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
+    pub fork_operations: fork_operations::FakeGitOperationsState,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
@@ -87,7 +92,9 @@ pub struct FakeGitRepositoryState {
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
+    pub stash_paths_calls: Vec<(Vec<RepoPath>, Option<String>)>,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
+    pub fetch_prompt: Option<String>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
@@ -98,6 +105,7 @@ impl FakeGitRepositoryState {
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
+            fork_operations: Default::default(),
             unmerged_paths: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
@@ -121,7 +129,9 @@ impl FakeGitRepositoryState {
             commit_data: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
+            stash_paths_calls: Vec::new(),
             fetches: Arc::default(),
+            fetch_prompt: None,
             commit_template: None,
         }
     }
@@ -1268,11 +1278,14 @@ impl GitRepository for FakeGitRepository {
 
     fn stash_paths(
         &self,
-        _paths: Vec<RepoPath>,
-        _message: Option<String>,
+        paths: Vec<RepoPath>,
+        message: Option<String>,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        unimplemented!()
+        self.with_state_async(false, move |state| {
+            state.stash_paths_calls.push((paths, message));
+            Ok(())
+        })
     }
 
     fn stash_staged(
@@ -1373,17 +1386,28 @@ impl GitRepository for FakeGitRepository {
     fn fetch(
         &self,
         fetch_options: FetchOptions,
-        _askpass: Option<AskPassDelegate>,
+        askpass: Option<AskPassDelegate>,
         _env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        self.with_state_async(true, move |state| {
+        let prompt = self.with_state_async(true, move |state| {
             state.fetches.lock().push(fetch_options);
+            Ok(state.fetch_prompt.clone())
+        });
+        async move {
+            if let Some(prompt) = prompt.await? {
+                let delegate = askpass.context("Missing askpass delegate")?;
+                delegate
+                    .ask_password(prompt)
+                    .await
+                    .context(git::repository::REMOTE_CANCELLED_BY_USER)?;
+            }
             Ok(git::repository::RemoteCommandOutput {
                 stdout: String::new(),
                 stderr: String::new(),
             })
-        })
+        }
+        .boxed()
     }
 
     fn get_all_remotes(&self) -> BoxFuture<'_, Result<Vec<Remote>>> {

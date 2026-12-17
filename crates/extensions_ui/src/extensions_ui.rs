@@ -1,4 +1,5 @@
 mod components;
+mod extension_management;
 mod extension_suggestions;
 mod extension_version_selector;
 
@@ -110,6 +111,7 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     extension_suggestions::init(cx);
+    extension_management::recommendations::init(cx);
 
     cx.observe_new(move |workspace: &mut Workspace, window, _cx| {
         if window.is_none() {
@@ -552,9 +554,10 @@ impl ExtensionsPage {
                 }
                 Some(search) => {
                     if let Some(extension_id) = search.strip_prefix("id:") {
+                        let ids = extension_management::search_ids(extension_id);
                         installed_extensions
                             .into_iter()
-                            .filter(|extension| extension.manifest.id.as_ref() == extension_id)
+                            .filter(|extension| ids.binary_search(&extension.manifest.id).is_ok())
                             .collect()
                     } else {
                         let match_candidates = installed_extensions
@@ -564,13 +567,14 @@ impl ExtensionsPage {
                                 StringMatchCandidate::new(index, &extension.manifest.name)
                             })
                             .collect::<Vec<_>>();
+                        let max_results = match_candidates.len();
                         let matches = match_strings(
-                            &match_candidates,
+                            Arc::new(match_candidates),
                             search,
                             false,
                             true,
-                            match_candidates.len(),
-                            &Default::default(),
+                            max_results,
+                            Default::default(),
                             cx.background_executor().clone(),
                         )
                         .await;
@@ -682,6 +686,9 @@ impl ExtensionsPage {
                     .as_deref()
                     .and_then(|search| search.strip_prefix("id:"))
                 {
+                    if id.contains(',') {
+                        return extension_management::fetch_id_list(id, extension_store, cx);
+                    }
                     let versions = extension_store
                         .update(cx, |store, cx| store.fetch_extension_versions(id, cx));
                     cx.foreground_executor().spawn(async move {
@@ -761,7 +768,8 @@ impl ExtensionsPage {
                     ExtensionCard::for_dev(manifest, extension_store)
                 } else {
                     ExtensionCard::for_installed(manifest, extension_store)
-                };
+                }
+                .context_menu(extension_management::local_menu);
                 return Some(match repository_icon {
                     Some(icon) => card.repository_icon(icon),
                     None => card,
@@ -799,8 +807,8 @@ impl ExtensionsPage {
         window: &mut Window,
         cx: &mut App,
     ) -> Entity<ContextMenu> {
-        ContextMenu::build(window, cx, |context_menu, window, _| {
-            context_menu
+        ContextMenu::build(window, cx, |context_menu, window, cx| {
+            let menu = context_menu
                 .entry(
                     "Install Another Version...",
                     None,
@@ -819,7 +827,8 @@ impl ExtensionsPage {
                 })
                 .entry("Copy Author Info", None, move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(authors.to_string()));
-                })
+                });
+            extension_management::remote_menu_entries(menu, &extension_id, cx)
         })
     }
 
@@ -1307,25 +1316,31 @@ impl ExtensionsPage {
 
 struct DevExtensionRebuildPickerDelegate {
     entries: Vec<Arc<ExtensionManifest>>,
+    candidates: Arc<Vec<StringMatchCandidate>>,
     matches: Vec<StringMatch>,
     selected_index: usize,
 }
 
 impl DevExtensionRebuildPickerDelegate {
     fn new(manifests: Vec<Arc<ExtensionManifest>>) -> Self {
-        let matches = manifests
+        let candidates = manifests
             .iter()
             .enumerate()
-            .map(|(ix, manifest)| StringMatch {
-                candidate_id: ix,
+            .map(|(index, manifest)| StringMatchCandidate::new(index, &manifest.name))
+            .collect::<Vec<_>>();
+        let matches = candidates
+            .iter()
+            .map(|candidate| StringMatch {
+                candidate_id: candidate.id,
                 score: 0.0,
                 positions: Vec::new(),
-                string: manifest.name.clone(),
+                string: candidate.string.clone(),
             })
             .collect();
 
         Self {
             entries: manifests,
+            candidates: Arc::new(candidates),
             matches,
             selected_index: 0,
         }
@@ -1372,37 +1387,19 @@ impl PickerDelegate for DevExtensionRebuildPickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let background = cx.background_executor().clone();
-        let candidates = self
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(ix, manifest)| StringMatchCandidate::new(ix, manifest.name.as_ref()))
-            .collect::<Vec<_>>();
+        let candidates = self.candidates.clone();
 
         cx.spawn_in(window, async move |this, cx| {
-            let matches = if query.is_empty() {
-                candidates
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, candidate)| StringMatch {
-                        candidate_id: index,
-                        string: candidate.string,
-                        positions: Vec::new(),
-                        score: 0.0,
-                    })
-                    .collect()
-            } else {
-                match_strings(
-                    &candidates,
-                    &query,
-                    false,
-                    true,
-                    100,
-                    &Default::default(),
-                    background,
-                )
-                .await
-            };
+            let matches = match_strings(
+                candidates,
+                &query,
+                false,
+                true,
+                100,
+                Default::default(),
+                background,
+            )
+            .await;
 
             this.update(cx, |this, _cx| {
                 this.delegate.matches = matches;

@@ -1,0 +1,20 @@
+error: unbounded I/O read in fork code
+  --> $DIR/whole_file.rs:8:5
+   |
+LL |     files.load();
+   |     ^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+   = note: `-D fork-unbounded-read` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(fork_unbounded_read)]`
+
+error: unbounded I/O read in fork code
+  --> $DIR/whole_file.rs:9:5
+   |
+LL |     files.load_bytes();
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+
+error: aborting due to 2 previous errors
+

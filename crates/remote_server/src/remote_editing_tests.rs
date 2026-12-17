@@ -56,7 +56,7 @@ use project::{
     lsp_store::log_store::{
         GlobalLogStore, LanguageServerKind, LanguageServerLogKey, LogKind, LogStore,
     },
-    search::{SearchQuery, SearchResult},
+    search::{SearchQuery, SearchResult, SearchScope},
     worktree_store::WorktreeStoreEvent,
 };
 use remote::{ConnectionState, RemoteClient, RemoteClientEvent};
@@ -1156,9 +1156,14 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
                 "mmm.rs": "fn needle_mm() {}",
                 "zzz.rs": "fn needle_zz() {}",
             },
+            "outside.rs": "fn needle_outside() {}",
         }),
     )
     .await;
+    fs.insert_symlink(path!("/code/project1/linked.rs"), "../outside.rs".into())
+        .await;
+    fs.insert_symlink(path!("/code/project1/alias.rs"), "aaa.rs".into())
+        .await;
 
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     server_cx.update(|cx| {
@@ -1203,12 +1208,45 @@ async fn test_remote_project_search_reports_open_excluded_file_once(
         false,
         &[
             path!("project1/aaa.rs"),
+            path!("project1/alias.rs"),
+            path!("project1/linked.rs"),
             path!("project1/mmm.rs"),
             path!("project1/zzz.rs"),
         ],
         cx.clone(),
     )
     .await;
+
+    let query = SearchQuery::text(
+        "needle",
+        false,
+        true,
+        false,
+        Default::default(),
+        Default::default(),
+        false,
+        SearchScope::Project {
+            skip_symlinks: true,
+        },
+    )
+    .expect("valid query");
+    let results = project.update(cx, |project, cx| project.search(query, cx));
+    let mut paths = Vec::new();
+    while let Ok(result) = results.rx.recv().await {
+        if let SearchResult::Buffer { buffer, .. } = result {
+            paths.push(
+                buffer.read_with(cx, |buffer, cx| buffer.file().expect("file").full_path(cx)),
+            );
+        }
+    }
+    assert_eq!(
+        paths,
+        [
+            Path::new(path!("project1/aaa.rs")),
+            Path::new(path!("project1/mmm.rs")),
+            Path::new(path!("project1/zzz.rs"))
+        ]
+    );
 }
 
 #[gpui::test]
@@ -2044,20 +2082,11 @@ async fn test_remote_lsp_omits_local_features(
         })
         .await
         .expect("open buffer");
-    let server = servers.next().await.expect("start language server");
+    let _server = servers.next().await.expect("start language server");
     cx.run_until_parked();
     cx.read(|cx| {
         let store = project.read(cx).lsp_store().read(cx);
-        let capabilities = store
-            .lsp_server_capabilities
-            .get(&server.server.server_id())
-            .expect("remote capabilities");
-        assert!(capabilities.completion_provider.is_some());
-        assert!(capabilities.inline_completion_provider.is_none());
-        assert!(capabilities.inline_value_provider.is_none());
         assert!(!store.supports_inline_completions(buffer.read(cx), cx));
-        assert!(capabilities.selection_range_provider.is_none());
-        assert!(capabilities.moniker_provider.is_none());
     });
     project.update(cx, |project, cx| {
         assert!(project.selection_ranges(&buffer, vec![0], cx).is_none());

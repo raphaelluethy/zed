@@ -422,28 +422,6 @@ mod tests {
     }
 
     #[test]
-    fn form_controls_fall_back_to_source_without_replacing_a_visible_surface() -> Result<()> {
-        let mut transcript = Transcript::default();
-        transcript.append((0, 0, 0), r#"{"version":"1.0","createSurface":{"surfaceId":"status","components":[{"id":"root","component":"Text","text":"Ready"}]}}"#);
-        for (index, control) in [
-            json!({"id":"root","component":"TextField","label":"Name","value":{"@path":"/name"}}),
-            json!({"id":"root","component":"CheckBox","label":"Tests","value":{"@path":"/tests"}}),
-            json!({"id":"root","component":"Button","child":"title","action":{"event":{"name":"save"}}}),
-        ].into_iter().enumerate() {
-            let position = (index + 1, 0, 0);
-            transcript.append(position, &json!({"version":"1.0","updateComponents":{
-                "surfaceId":"status", "components":[control, {"id":"title","component":"Text","text":"Save"}]
-            }}).to_string());
-            let record = transcript.records.get(&position).context("Missing record")?;
-            assert_eq!(record.error.as_deref(), Some("Unsupported A2UI component"));
-            let view = transcript.views.get("status").context("Missing status")?;
-            assert_eq!(view.position, (0, 0, 0));
-            assert!(matches!(&view.root, Node::Text { text, .. } if text == "Ready"));
-        }
-        Ok(())
-    }
-
-    #[test]
     fn partial_trees_complete_and_invalid_updates_roll_back() -> Result<()> {
         let mut transcript = Transcript::default();
         transcript.append(

@@ -32,6 +32,26 @@ In the panel you can see the state of your project at a glance: which repository
 
 Zed monitors your repository so that changes you make on the command line are instantly reflected.
 
+If a project has multiple repositories, expand **Repositories** above the tabs and click a row to switch repositories. You can run **Fetch All Repositories** or **Pull All Repositories** from the header even when the list is collapsed. Fetch contacts all remotes. Pull skips branches without a live remote upstream.
+
+Both commands process one repository at a time in list order. If an operation fails, Zed continues and reports all failures together at the end. Cancelling a credential prompt stops the whole batch.
+
+### Git Activity {#git-activity}
+
+Click **Git Activity** in the status bar or run {#action git_panel::ToggleActivityFocus} to see running operations across your repositories. Each row shows the repository, the operation, and how long it has been running. Completed operations disappear from the list.
+
+The panel opens in the bottom dock. Right-click its button to move it to either side, or set `git_activity_panel.dock` to `"left"`, `"right"`, or `"bottom"`. `git_activity_panel.default_size` sets the initial height or width in pixels (default: 240).
+
+### Git Explorer {#git-explorer}
+
+Open **Explorer** next to **History** in the Git Panel to browse the active repository. Under **Local**, a checkmark marks the current branch. A globe means a remote has a branch with the same name or the branch tracks an existing remote branch. **Remote** groups branches by remote.
+
+Click a branch to reveal its latest commit in the Git Graph without checking it out. Focus stays in Explorer so you can keep browsing. Click a [worktree](#git-worktrees) to switch to it or a [stash](#stash-diff-view) to view its diff. Guests in a shared project can't switch worktrees.
+
+Right-click a branch for the same actions as in the Git Graph. Right-click a worktree to open it in a new window or copy its path. Right-click a stash to apply, pop, or drop it. **Apply** keeps the stash. **Pop** removes it after applying it successfully. **Drop** removes it without applying it and asks for confirmation first.
+
+Use the up and down arrows to move between rows, left and right to collapse and expand folders, and {#kb menu::Confirm} to open a row. The filter matches parts of full branch names, worktree paths, and stash messages, even inside collapsed folders. Clear the filter to return to the tree.
+
 ### Configuration
 
 Open the Settings Editor (`Cmd+,` on macOS, `Ctrl+,` on Linux/Windows) to customize Git behavior. Settings are spread across two pages:
@@ -108,6 +128,42 @@ See [Configuring Zed](./configuring-zed.md) for more about the Settings Editor.
 
 You can switch between modes at any time. Your preference applies to [Project Diff](#project-diff), [File History](#file-history), and [Stash Diff View](#stash-diff-view). These diff views function as [multibuffers](./multibuffers.md), allowing you to edit multiple excerpts simultaneously.
 
+## Compare commits {#compare-commits}
+
+In a local repository, open the Git Graph with {#action git_graph::Open}. `Cmd`-click two commits on macOS or `Ctrl`-click them on Linux and Windows. Right-click a commit and choose **Compare Commits**.
+
+The diff uses the older commit as the base. Choose **Swap** to reverse the comparison in the same tab. To unmark a commit, use the same modifier and click it again. A plain click clears all marks and selects one commit.
+
+## Branch and commit menus
+
+In the Git Graph, right-click a branch name or open its submenu under **+N**. **Check Out Branch** sets up tracking for a remote branch. Only the current branch offers **Rename Branch**.
+
+In a local project, you can also merge, rebase or delete a branch. **Undo** restores a deleted branch at its previous commit, including its upstream and other local branch settings. It cannot restore the reflog. Deleting a remote-tracking branch affects only your local copy.
+
+Right-click a commit in the Git Graph or the Git Panel's history. Choose **Copy SHA** to copy its full ID. **Branch from Here** creates a branch at that commit without checking it out. You can also use it from the branch menu.
+
+In a local project, the commit menu also lets you:
+
+- Check out a commit with a detached HEAD, leaving your branch in place.
+- Cherry-pick or revert the commit on your current branch, or rebase your branch onto it.
+- Reset your branch to the commit. **Soft Reset** keeps changes staged. **Mixed Reset** resets the index but keeps your files. **Hard Reset** also discards changes to tracked files.
+- Drop the commit and replay later commits. You can't drop the root commit, a commit outside your branch's history, or a commit if the range includes a merge.
+
+Hard reset and drop ask for confirmation. Choose **Undo** in the notification or run {#action git::Undo} to restore the previous branch tip. Undo cannot recover uncommitted changes lost to a hard reset.
+
+## Interactive rebase {#interactive-rebase}
+
+In a local repository, right-click the commit you want to use as the new base in the Git Graph or Git Panel history. Choose **Interactive Rebase onto This Commit…**. Zed lists the commits to replay, oldest first. The base itself stays out of the list.
+
+Use the arrows to reorder commits. **Pick** keeps a commit, **Reword** changes its subject, **Edit** pauses after applying it, and **Drop** omits it. **Squash** combines a commit with the previous one and keeps both messages. **Fixup** keeps only the previous message. Choose **Start Rebase** when the list looks right.
+
+The Git Graph offers two shortcuts:
+
+- Check out a branch and commit or stash your changes first. Drag a local branch name onto a commit or branch name. Dragging a commit from the current branch moves the **whole branch**, even if you drag an older commit. Review the list, then choose **Rebase** or **Interactive…**. Zed checks out the source branch when you start the rebase. **Undo** and **Abort** leave it checked out.
+- [Mark two or more commits](#compare-commits) on the current branch, right-click and choose **Squash Selected Commits…**. Zed groups them at the oldest marked commit and replays any intervening commits afterward. You can change the order before starting. You can't include the root commit or replay a range containing merges.
+
+At an **Edit** stop, amend the commit if needed, then choose **Continue** or **Abort** in the conflict resolution tab. After a rebase finishes, **Undo** restores the rebased branch's previous tip.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.
@@ -139,6 +195,8 @@ This matches Git's standard behavior, so if you've configured `pushRemote` or `p
 
 ## Remotes
 
+The status bar shows the current branch and how many commits it is ahead (↑) or behind (↓) its upstream. Click **Push** when ahead, **Pull** when behind, or **Fetch** when up to date. If the branch has no upstream, click **Publish** to push it for the first time.
+
 When your repository has multiple remotes, Zed shows a remote selector in the Git Panel. Click the remote button next to push/pull to choose which remote to use for that operation.
 
 ## Staging Workflow
@@ -158,6 +216,12 @@ From the panel, you can simply type a commit message and hit the commit button, 
 <!-- Show a set of changes with default staged -->
 
 Entries can be staged using each individual entry's checkbox. All changes can be staged using the button at the top of the panel, or {#action git::StageAll}.
+
+To show or hide a file's hunks, hover over it in **Changes** and click the arrow on the right. With the **Changes** list focused, press {#kb git_panel::ToggleHunks} to toggle the selected file's hunks.
+
+Expanding a ninth file closes the first one you expanded. The list shows up to 200 hunks per file. Open the file's diff to see the rest.
+
+Click **Stage** or **Unstage** beside a line range. If you group changes by staging state, expand the file under **Unstaged** to stage a hunk or **Staged** to unstage one. Zed asks you to save unsaved edits before staging.
 
 Entries are grouped into sections (**Tracked** and **Untracked** by default), and each section can be staged on its own without touching the others. Click the checkbox on a section header, or use {#action git::StageSection} / {#action git::UnstageSection}, which act on the section containing the selected entry. These are also available by right-clicking an entry. Neither is bound by default; bind them in your keymap under the `GitPanel` context if you use them often.
 
@@ -256,6 +320,24 @@ Click a button to resolve that conflict. The conflict markers are removed and re
 
 > **Tip:** For complex conflicts that need manual editing, you can edit the file directly. Remove the conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) and keep the content you want.
 
+### Use ved as Git's merge tool {#external-merge-tool}
+
+To open the local merge editor from `git mergetool`, add this to your Git config:
+
+```ini
+[merge]
+    tool = ved
+[mergetool "ved"]
+    cmd = zed --merge \"$REMOTE\" \"$LOCAL\" \"$BASE\" \"$MERGED\"
+    trustExitCode = true
+```
+
+All four paths must name local files. Save any edits to `MERGED` before starting. The editor reads `LOCAL` as Ours, `REMOTE` as Theirs and `BASE` as the common ancestor. It uses `MERGED`'s encoding and rejects binary files and inputs over 32 MiB (the three stages together, `MERGED` separately).
+
+If `MERGED` contains conflict markers, the editor uses those regions. Otherwise, it compares each side with `BASE`. An empty `MERGED` starts with clean changes applied and markers around conflicts. The editor preserves any supplied text, even whitespace. You can toggle one-sided changes or reset the checkboxes to their opening state. Editing a region by hand takes it out of subsequent checkbox edits.
+
+**Save Result before closing the merge tab**, even if you want to keep Ours unchanged. The command waits for the tab to close and exits with status 1 if you never saved, discarded changes, left unsaved edits or markers, or encountered a disk conflict. Invalid inputs and interrupted connections also return status 1. Git decides whether to stage the result.
+
 ## Stashing
 
 Git stash allows you to temporarily save your uncommitted changes and revert your working directory to a clean state. This is particularly useful when you need to quickly switch branches or pull updates without committing incomplete work.
@@ -267,6 +349,10 @@ To stash all your current changes, use the {#action git::StashAll} action. This 
 To stash only tracked changes and leave untracked files in place, use the {#action git::StashTracked} action. To stash only staged changes and leave unstaged changes in place, use the {#action git::StashStaged} action; this requires git 2.35 or newer.
 
 The Git Panel's overflow menu offers whichever of these matches the current **Group By** mode: **Stash Tracked** when grouping by Tracked & Untracked, and **Stash Staged** when grouping by Staged & Unstaged. **Stash All** is always available.
+
+To stash selected files, resolve and stage any merge conflicts first. Mark files or folders in the Git Panel's Changes list, right-click a marked row, and choose **Stash Selected Files**. Git includes selected untracked files and both staged and unstaged changes to selected files. Git leaves other staged changes in place but also includes them in the stash. If you later edit or discard those changes or switch branches, applying or popping the stash can restore them or cause conflicts in files you didn't select.
+
+If a selected path starts with `:` or contains `*`, `?`, `[` or a literal backslash, Zed stops before stashing because Git could match other files. This includes Next.js paths such as `pages/[id].tsx` until Zed can pass paths literally to Git.
 
 Each of these actions first prompts for an optional stash name. Confirming with an empty prompt lets git generate its usual `WIP on ...` description.
 
@@ -335,6 +421,32 @@ These instructions are sent to the model in addition to any instruction files, s
 
 > Before Zed v1.4.0, this was done through the Rules Library, which has been removed.
 > See [Migrating from Rules](./ai/instructions.md#migrating-from-rules) for more information.
+
+## Pull Request Panel {#pull-request-panel}
+
+Click **Pull Requests** in the status bar or run {#action pull_request_panel::ToggleFocus} from the command palette. Each repository has its own section. The panel uses the `upstream` remote if present, otherwise `origin`.
+
+1. Click **Connect** and check that the host matches your GitHub or GitLab instance. GitHub Enterprise and self-hosted GitLab are supported.
+2. Enter a personal access token for that host with permission to read pull requests in the repository. Click **Connect**.
+3. If the host rejects the token, click **Reconnect** to replace it.
+
+Zed stores the token on your computer, even for remote projects. Use **Open**, **Closed** (including merged), or **All** to filter a repository. Click **Load more** for older results. Check counts appear beside visible pull requests. Drag a divider to resize a section or double-click to reset it.
+
+Click your login beside the repository name to switch accounts or choose **Add account…**. Zed remembers your choice for that host in each saved workspace. After switching, you can copy unsent comments from existing tabs. Reopen the pull request to review it with the new account.
+
+The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If the host rate limits requests, the panel waits before retrying.
+
+Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.
+
+To start a thread, place the cursor on a changed line or within three lines of a change and choose **Comment on line**. To respond to an existing thread, click **Reply**, even if the line is outside the diff.
+
+Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires a token with write access and a click on **Submit**.
+
+On GitLab, **Request changes** withdraws any approval you gave and posts a note on the merge request. **Retract** withdraws your approval and leaves existing notes in place.
+
+Click **Request reviewers** to select people. Click a name again to remove it from your selection. On someone else's pull request, open **More** to merge, squash, change draft status, close, or reopen. On your own pull request, these actions appear directly in the header.
+
+In the Settings Editor, go to **Panels > Pull Request Panel** to change the dock, default width or status bar button. The corresponding `settings.json` key is `pull_request_panel`.
 
 ## Git Integrations
 

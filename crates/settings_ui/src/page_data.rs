@@ -1,3 +1,6 @@
+mod pull_request_panel;
+mod stash_before_discard;
+
 use gpui::{Action as _, App};
 use itertools::Itertools as _;
 use settings::{
@@ -6625,7 +6628,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn git_panel_section() -> [SettingsPageItem; 20] {
+    fn git_panel_section() -> [SettingsPageItem; 21] {
         [
             SettingsPageItem::SectionHeader("Git Panel"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -6801,6 +6804,7 @@ fn panels_page() -> SettingsPage {
                 metadata: None,
                 files: USER,
             }),
+            stash_before_discard::setting(),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Tree View",
                 description: "Enable to show entries in tree view list, disable to show in flat view list.",
@@ -7272,6 +7276,7 @@ fn panels_page() -> SettingsPage {
             terminal_panel_section(),
             outline_panel_section(),
             git_panel_section(),
+            pull_request_panel::section(),
             debugger_panel_section(),
             collaboration_panel_section(),
             agent_panel_section(),
@@ -9391,6 +9396,25 @@ fn ai_page(cx: &App) -> SettingsPage {
                             .agent
                             .get_or_insert_default()
                             .single_file_review = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Review External Agent Edits",
+                description: "Review edits that external ACP agents write directly to disk in local projects.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.review_external_agent_edits"),
+                    pick: |settings_content| {
+                        settings_content.agent.as_ref()?.review_external_agent_edits.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .review_external_agent_edits = value;
                     },
                 }),
                 metadata: None,
