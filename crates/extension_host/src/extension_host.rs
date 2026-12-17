@@ -226,6 +226,8 @@ pub struct ExtensionIndex {
     #[serde(default)]
     pub icon_themes: BTreeMap<Arc<str>, ExtensionIndexIconThemeEntry>,
     pub languages: BTreeMap<LanguageName, ExtensionIndexLanguageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    displaced: Option<DisplacedResources>,
 }
 
 impl ExtensionIndex {
@@ -415,7 +417,7 @@ impl ExtensionStore {
             remote_clients: HashMap::default(),
             initial_index_load: Task::ready(()).shared(),
         };
-        Self::observe_disabled_extensions(cx);
+        let should_reload = Self::observe_disabled_extensions(cx);
 
         // The extensions store maintains an index file, which contains a complete
         // list of the installed extensions and the resources that they provide.
@@ -450,7 +452,7 @@ impl ExtensionStore {
 
         // Immediately load all of the extensions in the initial manifest. If the
         // index needs to be rebuild, then enqueue
-        let load_initial_extensions = this.extensions_updated(extension_index, None, cx);
+        let load_initial_extensions = this.extensions_updated(extension_index, cx);
         let mut reload_future = None;
         if extension_index_needs_rebuild {
             reload_future = Some(this.reload(None, cx));
@@ -487,10 +489,10 @@ impl ExtensionStore {
                     select_biased! {
                         _ = debounce_timer => {
                             if index_changed {
-                                let (index, displaced) = this
+                                let index = this
                                     .update(cx, |this, cx| this.rebuild_extension_index(cx))?
                                     .await;
-                                this.update(cx, |this, cx| this.extensions_updated(index, Some(displaced), cx))?
+                                this.update(cx, |this, cx| this.extensions_updated(index, cx))?
                                     .await;
                                 index_changed = false;
                             }
@@ -530,6 +532,7 @@ impl ExtensionStore {
                         if let Some(path::Component::Normal(extension_dir_name)) =
                             event_path.components().next()
                             && let Some(extension_id) = extension_dir_name.to_str()
+                            && should_reload(extension_id, event_path)
                         {
                             reload_tx.unbounded_send(Some(extension_id.into())).ok();
                         }
@@ -1278,7 +1281,6 @@ impl ExtensionStore {
     fn extensions_updated(
         &mut self,
         mut new_index: ExtensionIndex,
-        displaced: Option<DisplacedResources>,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         let suppressed_extensions_to_remove = new_index
@@ -1288,7 +1290,7 @@ impl ExtensionStore {
             })
             .collect::<Vec<_>>();
 
-        let metadata_changed = self.prepare_activation(&mut new_index, displaced, cx);
+        let metadata_changed = self.prepare_activation(&mut new_index, cx);
         let old_index = &self.extension_index;
 
         // Determine which extensions need to be loaded and unloaded, based
@@ -1780,19 +1782,16 @@ impl ExtensionStore {
         })
     }
 
-    fn rebuild_extension_index(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Task<(ExtensionIndex, DisplacedResources)> {
+    fn rebuild_extension_index(&self, cx: &mut Context<Self>) -> Task<ExtensionIndex> {
         let fs = self.fs.clone();
         let work_dir = self.wasm_host.work_dir.clone();
         let extensions_dir = self.installed_dir.clone();
         let index_path = self.index_path.clone();
         let proxy = self.proxy.clone();
+        let mut displaced = DisplacedResources::new(cx);
         cx.background_spawn(async move {
             let start_time = Instant::now();
             let mut index = ExtensionIndex::default();
-            let mut displaced = DisplacedResources::default();
 
             fs.create_dir(&work_dir).await.log_err();
             fs.create_dir(&extensions_dir).await.log_err();
@@ -1823,6 +1822,7 @@ impl ExtensionStore {
                 }
             }
 
+            index.displaced = (!displaced.is_empty()).then_some(displaced);
             if let Ok(index_json) = serde_json::to_string_pretty(&index) {
                 fs.save(&index_path, &index_json.as_str().into(), Default::default())
                     .await
@@ -1831,7 +1831,7 @@ impl ExtensionStore {
             }
 
             log::info!("rebuilt extension index in {:?}", start_time.elapsed());
-            (index, displaced)
+            index
         })
     }
 

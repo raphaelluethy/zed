@@ -142,6 +142,7 @@ fn remote_sync_extension_ids(index: &ExtensionIndex) -> Vec<String> {
 #[test]
 fn remote_sync_includes_language_dependencies() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "bar-language".into(),
@@ -189,6 +190,7 @@ fn remote_sync_includes_language_dependencies() {
 #[test]
 fn remote_sync_keeps_shared_language_dependency_once() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "aaa-lsp".into(),
@@ -236,6 +238,7 @@ fn remote_sync_keeps_shared_language_dependency_once() {
 #[test]
 fn remote_sync_keeps_remote_loadable_extensions_without_language_dependency() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [(
             "foo".into(),
             remote_sync_entry(
@@ -259,6 +262,7 @@ fn remote_sync_keeps_remote_loadable_extensions_without_language_dependency() {
 #[test]
 fn remote_sync_keeps_debug_adapters() {
     let index = ExtensionIndex {
+        displaced: None,
         extensions: [(
             "foo".into(),
             remote_sync_entry(
@@ -380,6 +384,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
     .await;
 
     let mut expected_index = ExtensionIndex {
+        displaced: None,
         extensions: [
             (
                 "zed-ruby".into(),
