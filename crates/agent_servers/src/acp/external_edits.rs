@@ -16,6 +16,7 @@ use settings::{Settings, SettingsStore};
 use std::{
     borrow::Cow,
     cell::RefCell,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -570,7 +571,11 @@ async fn reconcile(
                 let root = root.clone();
                 async move {
                     check_file(fs.as_ref(), &path, &root).await?;
-                    let bytes = fs.load_bytes(&path).await?;
+                    let mut bytes = Vec::new();
+                    fs.open_sync(&path)
+                        .await?
+                        .take(MAX_BYTES as u64 + 1)
+                        .read_to_end(&mut bytes)?;
                     ensure!(
                         bytes.len() <= MAX_BYTES,
                         "file grew beyond the review size limit"

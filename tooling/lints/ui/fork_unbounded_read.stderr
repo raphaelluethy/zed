@@ -1,0 +1,36 @@
+error: unbounded I/O read in fork code
+  --> $DIR/fork_unbounded_read.rs:11:5
+   |
+LL |     Command::new("git").output()?;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+   = note: `-D fork-unbounded-read` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(fork_unbounded_read)]`
+
+error: unbounded I/O read in fork code
+  --> $DIR/fork_unbounded_read.rs:12:5
+   |
+LL |     file.read_to_end(&mut Vec::new())?;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+
+error: unbounded I/O read in fork code
+  --> $DIR/fork_unbounded_read.rs:13:5
+   |
+LL |     Read::read_to_string(&mut file, &mut String::new())?;
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+
+error: unbounded I/O read in fork code
+  --> $DIR/fork_unbounded_read.rs:14:5
+   |
+LL |     fs::read("config")?;
+   |     ^^^^^^^^^^^^^^^^^^
+   |
+   = help: use GitBinary::output_bounded, read_file_bounded, or a byte-limited reader (take)
+
+error: aborting due to 4 previous errors
+
