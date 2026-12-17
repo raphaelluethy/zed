@@ -226,6 +226,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
         if self.detached_query.is_none() {
             self.filter(&query_filter, window, cx);
         } else if query.trim().is_empty() {
+            self.detached_query = Some(Default::default());
             return Task::ready(());
         }
         self.show_worktree_root_name = self.project.read(cx).visible_worktrees(cx).count() > 1;
