@@ -27,6 +27,7 @@ pub mod lsp_ext_command;
 pub mod notebook;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
+mod symbols_stream;
 mod virtual_documents;
 pub mod vue_language_server_ext;
 mod workspace_symbols;
@@ -13734,10 +13735,14 @@ impl LspStore {
     }
 
     fn symbol_signature(&self, abs_path: &Path) -> [u8; 32] {
+        Self::symbol_signature_with_nonce(self.nonce, abs_path)
+    }
+
+    fn symbol_signature_with_nonce(nonce: u128, abs_path: &Path) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(abs_path.to_string_lossy().as_bytes());
-        hasher.update(self.nonce.to_be_bytes());
-        hasher.finalize().as_slice().try_into().unwrap()
+        hasher.update(nonce.to_be_bytes());
+        hasher.finalize().into()
     }
 
     pub async fn handle_get_project_symbols(

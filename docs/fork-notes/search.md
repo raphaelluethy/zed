@@ -76,7 +76,6 @@ Check these upstream files when syncing. Counts include tests:
   cancels a detached request without refiltering the last results. Clearing
   the visible input drops the symbols picker. `src/detached.rs` tracks the
   latest request through cancellation and clears stale results on failure.
-  SE4 should move both `block_on` calls in `filter` off the foreground thread.
 - `assets/keymaps/default-linux.json` (eight lines),
   `assets/keymaps/default-macos.json` and `assets/keymaps/default-windows.json`
   (nine each) bind double `Shift` in Workspace and tab navigation inside
@@ -111,3 +110,31 @@ Upstream files to check when syncing:
   modal, tests and indexed file lookup in `crates/file_finder/src/detached.rs`
   are fork-only.
 - `docs/src/finding-navigating.md` describes the preview controls.
+
+## SE4: Stream project symbols {#se4}
+
+Search Everywhere shows each server's results as soon as they arrive. A new
+query or dismissal drops the stream and cancels outstanding requests. Local
+servers share one `project symbols` worker per debounced query. Label adapters
+return non-`Send` futures, which GPUI's reusable executor cannot accept.
+Keeping the worker in the stream lets cancellation drop those futures without
+a separate task queue or cancellation protocol. Remote projects use upstream's
+existing RPC and compute labels on the main thread in one batch.
+
+When later batches change the ranking, keep a manual selection by path, range
+and name. In All, a selected symbol that falls below the first five takes the
+last visible symbol slot while it remains in the top 100.
+
+Check these upstream files when syncing:
+
+- `crates/project/src/lsp_store.rs` registers `symbols_stream` and shares the
+  outside-project signature calculation with its worker. Keep the child
+  module's server selection and path lookup in sync with `symbols()` and
+  `WorktreeStore::find_worktree`. The parity test compares both search paths.
+- `crates/project_symbols/Cargo.toml` moves `futures` into regular dependencies.
+  `crates/project_symbols/src/project_symbols.rs` sends only detached queries
+  to `src/detached.rs`. It ranks each batch against the previous top 100 on
+  a background thread. Keep visible files ahead of ignored and external files.
+  The standalone picker still calls `filter`; detached queries bypass both
+  `block_on` calls.
+- `README.md` links to Search Everywhere from the Inspired by Lathe list.

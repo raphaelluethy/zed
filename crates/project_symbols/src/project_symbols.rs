@@ -223,16 +223,14 @@ impl PickerDelegate for ProjectSymbolsDelegate {
             .rsplit_once("::")
             .map_or(&*query, |(_, suffix)| suffix)
             .to_owned();
-        if self.detached_query.is_none() {
-            self.filter(&query_filter, window, cx);
-        } else if query.trim().is_empty() {
-            return Task::ready(());
+        if self.detached_query.is_some() {
+            return self.stream_matches(&query, query_filter, cx);
         }
+        self.filter(&query_filter, window, cx);
         self.show_worktree_root_name = self.project.read(cx).visible_worktrees(cx).count() > 1;
         let symbols = self
             .project
             .update(cx, |project, cx| project.symbols(&query, cx));
-        let symbols = self.track_query(symbols);
         cx.spawn_in(window, async move |this, cx| {
             let symbols = symbols.await.log_err();
             if let Some(symbols) = symbols {

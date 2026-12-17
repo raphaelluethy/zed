@@ -11,7 +11,7 @@ use gpui::{
 use language::SymbolKind;
 use picker::{ErasedEditor, Picker, PickerDelegate, PreviewUpdate, ScrollBehavior};
 use preview::PreviewTarget;
-use project::Project;
+use project::{Project, Symbol};
 use project_symbols::ProjectSymbolsDelegate;
 use std::{cell::RefCell, sync::Arc, time::Duration};
 use ui::{Divider, ListItem, ListSubHeader, ToggleButtonGroup, ToggleButtonSimple, prelude::*};
@@ -113,6 +113,7 @@ impl SearchEverywhere {
                     count: 0,
                     selected: 0,
                     selection_moved: false,
+                    selected_symbol: None,
                     pending_confirm: None,
                     preview_target: RefCell::default(),
                 };
@@ -231,8 +232,13 @@ struct SearchDelegate {
     count: usize,
     selected: usize,
     selection_moved: bool,
+    selected_symbol: Option<Symbol>,
     pending_confirm: Option<bool>,
     preview_target: RefCell<Option<PreviewTarget>>,
+}
+
+fn same_symbol(left: &Symbol, right: &Symbol) -> bool {
+    left.path == right.path && left.name == right.name && left.range() == right.range()
 }
 
 impl SearchDelegate {
@@ -293,12 +299,10 @@ impl SearchDelegate {
                         let subscription =
                             cx.observe_in(&symbols, window, |picker, symbols, window, cx| {
                                 let symbols = &symbols.read(cx).delegate;
-                                if picker.delegate.symbol_delay.is_none()
-                                    && !symbols.is_updating_matches()
-                                {
+                                if picker.delegate.symbol_delay.is_none() {
                                     let results = Results {
                                         count: symbols.match_count(),
-                                        pending: false,
+                                        pending: symbols.is_updating_matches(),
                                     };
                                     SearchDelegate::source_updated(
                                         picker,
@@ -352,13 +356,36 @@ impl SearchDelegate {
     }
 
     fn rebuild(&mut self, cx: &App) -> usize {
-        let previous = self.row(self.selected).filter(|_| self.selection_moved);
+        let previous = if let Some(selected) = &self.selected_symbol {
+            self.symbols.as_ref().and_then(|(symbols, _)| {
+                let symbols = &symbols.read(cx).delegate;
+                (0..symbols.match_count())
+                    .find(|&index| {
+                        symbols
+                            .symbol_for_match(index)
+                            .is_some_and(|symbol| same_symbol(selected, symbol))
+                    })
+                    .map(Row::Symbol)
+            })
+        } else {
+            self.row(self.selected).filter(|_| self.selection_moved)
+        };
         self.rows.clear();
         let [files, symbol_count, actions] = self.counts();
         self.count = match self.tab {
             Tab::All => {
                 self.add_group(Tab::Files, files, Row::File);
                 self.add_group(Tab::Symbols, symbol_count, Row::Symbol);
+                // Keep a manually selected result visible if a batch pushes it below the fold.
+                if let Some(Row::Symbol(index)) = previous
+                    && index >= GROUP_LIMIT
+                    && let Some(last) = self
+                        .rows
+                        .iter_mut()
+                        .rfind(|row| matches!(row, Row::Symbol(_)))
+                {
+                    *last = Row::Symbol(index);
+                }
                 self.add_group(Tab::Actions, actions, Row::Action);
                 self.rows.len()
             }
@@ -392,9 +419,16 @@ impl SearchDelegate {
         // Only an empty list waits for the first result.
         let retained = previous.and_then(|row| match self.tab {
             Tab::All | Tab::Types => self.rows.iter().position(|candidate| *candidate == row),
+            Tab::Symbols => match row {
+                Row::Symbol(index) => Some(index),
+                _ => None,
+            },
             _ => (self.selected < self.count).then_some(self.selected),
         });
         self.selection_moved = retained.is_some();
+        if retained.is_none() {
+            self.selected_symbol = None;
+        }
         retained.unwrap_or(usize::from(self.tab == Tab::All && self.count > 0))
     }
 
@@ -414,11 +448,14 @@ impl SearchDelegate {
             Tab::Symbols => &mut picker.delegate.symbol_results,
             Tab::All | Tab::Types => return,
         };
-        if *previous == results {
+        // A new batch can replace rows even when the symbol limit is already full.
+        if *previous == results && source != Tab::Symbols {
             return;
         }
         // Types can change even when the total number of symbols stays the same.
-        let rebuild = previous.count != results.count || picker.delegate.tab == Tab::Types;
+        let rebuild = previous.count != results.count
+            || picker.delegate.tab == Tab::Types
+            || (source == Tab::Symbols && picker.delegate.selected_symbol.is_some());
         *previous = results;
         if rebuild {
             picker.delegate.selected = picker.delegate.rebuild(cx);
@@ -470,9 +507,15 @@ impl PickerDelegate for SearchDelegate {
         !matches!(self.row(index), None | Some(Row::Heading(_)))
     }
 
-    fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+    fn set_selected_index(&mut self, index: usize, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         self.selection_moved = true;
         self.selected = index;
+        self.selected_symbol = match self.row(index) {
+            Some(Row::Symbol(index)) => self.symbols.as_ref().and_then(|(symbols, _)| {
+                symbols.read(cx).delegate.symbol_for_match(index).cloned()
+            }),
+            _ => None,
+        };
         self.pending_confirm = None;
     }
 
@@ -486,6 +529,7 @@ impl PickerDelegate for SearchDelegate {
         let counts = self.counts();
         self.query = query;
         self.selection_moved = false;
+        self.selected_symbol = None;
         self.pending_confirm = None;
         self.file_results = if self.tab.includes(Tab::Files) {
             query_source(&self.files, &self.query, file_matches, window, cx)
@@ -498,7 +542,12 @@ impl PickerDelegate for SearchDelegate {
             Results::default()
         };
         self.update_symbols(changed, window, cx);
-        self.selected = if changed && self.counts() == counts {
+        let pinned_symbol = self.tab == Tab::All
+            && self
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Symbol(index) if *index >= GROUP_LIMIT));
+        self.selected = if changed && self.counts() == counts && !pinned_symbol {
             usize::from(self.tab == Tab::All && self.count > 0)
         } else {
             self.rebuild(cx)

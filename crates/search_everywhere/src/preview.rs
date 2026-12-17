@@ -64,11 +64,7 @@ impl PartialEq for PreviewTarget {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File(left), Self::File(right)) => left == right,
-            (Self::Symbol(left), Self::Symbol(right)) => {
-                left.path == right.path
-                    && left.range() == right.range()
-                    && (left.range().is_some() || left.name == right.name)
-            }
+            (Self::Symbol(left), Self::Symbol(right)) => super::same_symbol(left, right),
             (Self::Unavailable, Self::Unavailable) => true,
             _ => false,
         }

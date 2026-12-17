@@ -19,6 +19,19 @@ async fn setup(
     lsp::FakeLanguageServer,
     &mut VisualTestContext,
 ) {
+    let (workspace, server, (), cx) = setup_with_servers(cx, |_| ()).await;
+    (workspace, server, cx)
+}
+
+async fn setup_with_servers<T>(
+    cx: &mut TestAppContext,
+    register: impl FnOnce(&language::LanguageRegistry) -> T,
+) -> (
+    Entity<Workspace>,
+    lsp::FakeLanguageServer,
+    T,
+    &mut VisualTestContext,
+) {
     let state = cx.update(|cx| {
         cx.set_global(db::AppDatabase::test_new());
         let state = AppState::test(cx);
@@ -48,6 +61,7 @@ async fn setup(
             path!("/root"),
             json!({
                 "main.rs": "fn main() {}\nstruct Example;",
+                ".git": {}, ".gitignore": "generated.rs\n", "generated.rs": "struct Example;",
                 "example1.txt": "one", "example2.txt": "two", "example3.txt": "three",
                 "example4.txt": "four", "example5.txt": "five", "example6.txt": "six"
             }),
@@ -56,16 +70,8 @@ async fn setup(
     let project = Project::test(state.fs.clone(), [path!("/root").as_ref()], cx).await;
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.add(language::rust_lang());
-    let mut servers = languages.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            capabilities: lsp::ServerCapabilities {
-                workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
+    let mut servers = languages.register_fake_lsp("Rust", symbol_server("fast"));
+    let extra = register(&languages);
     let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = root.read_with(cx, |root, _| root.workspace().clone());
     workspace
@@ -81,7 +87,7 @@ async fn setup(
         .expect("open editor");
     let server = servers.next().await.expect("start Rust server");
     cx.run_until_parked();
-    (workspace, server, cx)
+    (workspace, server, extra, cx)
 }
 
 fn picker(
@@ -96,6 +102,17 @@ fn picker(
             .picker
             .clone()
     })
+}
+
+fn symbol_server(name: &'static str) -> FakeLspAdapter {
+    FakeLspAdapter {
+        name,
+        capabilities: lsp::ServerCapabilities {
+            workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
 }
 
 fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
@@ -115,11 +132,28 @@ fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
 
 #[gpui::test]
 async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
-    let (_workspace, server, cx) = setup(cx).await;
+    let (workspace, server, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    let (reply, wait) = oneshot::channel();
+    let mut wait = Some(wait);
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
+        let wait = (params.query == "example").then(|| wait.take()).flatten();
+        async move {
+            let Some(wait) = wait else { return Ok(None) };
+            wait.await?;
+            let mut ignored = symbol("Example", lsp::SymbolKind::CLASS);
+            ignored.location.uri =
+                lsp::Uri::from_file_path(path!("/root/generated.rs")).expect("file URI");
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![ignored])))
+        }
+    });
     server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
         Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
             symbol("example", lsp::SymbolKind::FUNCTION),
-            symbol("Example", lsp::SymbolKind::STRUCT),
+            symbol("ExampleTwo", lsp::SymbolKind::STRUCT),
         ])))
     });
     let (sender, mut previews) = mpsc::unbounded();
@@ -145,6 +179,96 @@ async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
     cx.executor().advance_clock(SYMBOL_DELAY);
     cx.run_until_parked();
     assert!(preview.read_with(cx, |editor, cx| editor.text(cx).contains("struct Example")));
+    let search = picker(&workspace, cx);
+    assert_eq!(
+        search.read_with(cx, |picker, _| picker.delegate.match_count()),
+        1
+    );
+    let edits = |cx: &mut VisualTestContext| {
+        preview.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).snapshot(cx).edit_count()
+        })
+    };
+    let before = edits(cx);
+    reply.send(()).expect("release second batch");
+    cx.run_until_parked();
+    assert_eq!(
+        search.read_with(cx, |picker, _| picker.delegate.match_count()),
+        2
+    );
+    assert!(search.read_with(cx, |picker, cx| matches!(
+        picker.delegate.selected_target(cx),
+        Some(PreviewTarget::Symbol(symbol)) if symbol.name == "ExampleTwo"
+    )));
+    assert_eq!(edits(cx), before);
+}
+
+#[gpui::test]
+async fn later_batches_keep_the_selected_symbol(cx: &mut TestAppContext) {
+    let (workspace, fast, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    let (sender, mut replies) = mpsc::unbounded();
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        sender.unbounded_send(reply).expect("record slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "Example",
+                lsp::SymbolKind::CLASS,
+            )])))
+        }
+    });
+    for (tab, count, expected) in [
+        (Tab::Symbols, 2, "ExampleC"),
+        (Tab::Symbols, 100, "ExampleC"),
+        (Tab::All, 5, "ExampleZ4"),
+    ] {
+        fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| async move {
+            let mut first = symbol("ExampleB", lsp::SymbolKind::CLASS);
+            first.location.range = lsp::Range::default();
+            let mut symbols = vec![first, symbol("ExampleC", lsp::SymbolKind::CLASS)];
+            symbols.extend(
+                (2..count).map(|index| symbol(&format!("ExampleZ{index}"), lsp::SymbolKind::CLASS)),
+            );
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+        });
+        cx.dispatch_action(Toggle);
+        if tab == Tab::Symbols {
+            cx.simulate_keystrokes("tab tab tab");
+        }
+        cx.simulate_input("example");
+        cx.executor().advance_clock(SYMBOL_DELAY);
+        cx.run_until_parked();
+        let search = picker(&workspace, cx);
+        if tab == Tab::Symbols {
+            assert_eq!(
+                search.read_with(cx, |picker, _| picker.delegate.match_count()),
+                count
+            );
+            cx.simulate_keystrokes("down");
+        } else {
+            // Skip the file group and select the fifth symbol, about to move to sixth.
+            cx.simulate_keystrokes("down down down down down down down down down down");
+        }
+        replies
+            .try_recv()
+            .expect("slow request")
+            .send(())
+            .expect("reply");
+        cx.run_until_parked();
+        search.read_with(cx, |picker, cx| {
+            let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+                panic!("expected a selected symbol");
+            };
+            assert_eq!(symbol.name, expected);
+        });
+        cx.simulate_keystrokes("enter");
+        assert_opened_example(&workspace, cx);
+    }
 }
 
 #[gpui::test]
@@ -185,7 +309,7 @@ async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
         }
         assert_eq!(
             rows.get(6),
-            Some(&Row::More(Tab::Files, "Show all 6 files".into()))
+            Some(&Row::More(Tab::Files, "Show all 7 files".into()))
         );
         assert_eq!(
             rows.get(13),
@@ -195,7 +319,7 @@ async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down down down down down enter");
     picker.read_with(cx, |picker, cx| {
         assert_eq!(picker.delegate.tab, Tab::Files);
-        assert_eq!(picker.delegate.match_count(), 6);
+        assert_eq!(picker.delegate.match_count(), 7);
         assert_eq!(picker.query(cx), "e");
     });
     for (key, tab) in [
