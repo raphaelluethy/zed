@@ -44,7 +44,7 @@ impl Navigation {
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
         window: &mut Window,
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         self.subscriptions.clear();
         for (source, editor) in std::iter::once(&merge.result)
@@ -110,7 +110,7 @@ impl Navigation {
         &mut self,
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         self.sides = Default::default();
         self.compare(merge, sides, false, cx);
@@ -149,7 +149,7 @@ impl Navigation {
         &self,
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         for (pane, editor) in std::iter::once(&merge.result)
             .chain(sides)
@@ -201,7 +201,7 @@ impl Navigation {
         sides: &[Entity<Editor>; 2],
         source: Option<(usize, f64)>,
         window: &mut Window,
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         let previous = source.and_then(|(source, row)| {
             let index = self.previous(merge, source, row as u32, cx)?;
@@ -271,18 +271,14 @@ impl Navigation {
     }
 }
 
-impl ConflictResolutionView {
+impl MergeView {
     pub(super) fn active_merge(
         &mut self,
     ) -> Option<(&mut MergeEditor, &[Entity<Editor>; 2], &mut Navigation)> {
         let SidePanes::Ready(sides, navigation) = self.sides.as_mut()? else {
             return None;
         };
-        Some((
-            self.editors.get_mut(self.selected.as_ref()?)?,
-            sides,
-            navigation,
-        ))
+        Some((&mut self.editor, sides, navigation))
     }
 
     pub(super) fn refresh_navigation(&mut self, cx: &mut Context<Self>) {
@@ -350,7 +346,7 @@ impl ConflictResolutionView {
         let SidePanes::Ready(_, _) = self.sides.as_ref()? else {
             return None;
         };
-        let merge = self.editors.get(self.selected.as_ref()?)?;
+        let merge = &self.editor;
         let total = merge.choices.len();
         let index = merge.active;
         if total == 0 {

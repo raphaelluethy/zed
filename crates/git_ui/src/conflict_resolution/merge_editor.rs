@@ -14,7 +14,10 @@ use ui::{Checkbox, ToggleState};
 mod diff;
 mod merge_regions;
 mod navigation;
+mod tool_input;
 use navigation::Navigation;
+use tool_input::ToolChoice;
+pub(super) use tool_input::ToolInput;
 
 pub(super) type Stages<T> = ([T; 2], Option<T>);
 
@@ -57,45 +60,82 @@ struct Choice {
     available: bool,
 }
 
-impl Choice {
-    fn sources(
-        region: &ConflictRegion,
-        selected: [bool; 2],
-    ) -> impl Iterator<Item = Range<Anchor>> {
-        let (first, second) = match selected {
-            [false, false] => (&region.range, None),
-            [true, false] => (&region.ours, None),
-            [false, true] => (&region.theirs, None),
-            [true, true] => (&region.ours, Some(&region.theirs)),
-        };
-        std::iter::once(first).chain(second).cloned()
+fn choice_range(buffer: &TextBufferSnapshot, offsets: Range<usize>) -> Range<Anchor> {
+    if offsets.is_empty() {
+        buffer.anchor_before(offsets.start)..buffer.anchor_after(offsets.end)
+    } else {
+        buffer.anchor_after(offsets.start)..buffer.anchor_before(offsets.end)
+    }
+}
+
+#[derive(Clone)]
+enum Sources {
+    Markers(Arc<[ConflictRegion]>),
+    Projected(Arc<[ToolChoice]>),
+}
+
+impl Sources {
+    fn offered(&self, index: usize) -> [bool; 2] {
+        match self {
+            Self::Markers(_) => [true; 2],
+            Self::Projected(choices) => choices[index].offered,
+        }
     }
 
+    fn opening(&self, index: usize) -> [bool; 2] {
+        match self {
+            Self::Markers(_) => [false; 2],
+            Self::Projected(choices) => choices[index].opening,
+        }
+    }
+
+    fn parts<'a>(
+        &'a self,
+        original: &'a TextBufferSnapshot,
+        index: usize,
+        selected: [bool; 2],
+    ) -> impl Iterator<Item = (&'a Rope, Range<usize>)> + Clone {
+        let indices = match selected {
+            [false, false] => 2..3,
+            [true, false] => 0..1,
+            [false, true] => 1..2,
+            [true, true] => 0..2,
+        };
+        indices.map(move |source| match self {
+            Self::Markers(regions) => {
+                let region = &regions[index];
+                let range = [&region.ours, &region.theirs, &region.range][source];
+                (original.as_rope(), range.to_offset(original))
+            }
+            Self::Projected(choices) => {
+                let rope = &choices[index].sources[source];
+                (rope, 0..rope.len())
+            }
+        })
+    }
+}
+
+impl Choice {
     fn matches(
         &self,
         current: &TextBufferSnapshot,
         original: &TextBufferSnapshot,
-        region: &ConflictRegion,
+        sources: &Sources,
+        index: usize,
     ) -> bool {
         let range = self.range.to_offset(current);
+        let parts = sources.parts(original, index, self.selected);
         range.start <= range.end
-            && range.len()
-                == Self::sources(region, self.selected)
-                    .map(|source| source.to_offset(original).len())
-                    .sum::<usize>()
-            && current
-                .bytes_in_range(range)
-                .flatten()
-                .eq(Self::sources(region, self.selected)
-                    .flat_map(|source| original.bytes_in_range(source))
-                    .flatten())
+            && range.len() == parts.clone().map(|(_, range)| range.len()).sum::<usize>()
+            && current.bytes_in_range(range).flatten().eq(parts
+                .flat_map(|(rope, range)| rope.bytes_in_range(range))
+                .flatten())
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct MergeControls {
-    view: WeakEntity<ConflictResolutionView>,
-    path: RepoPath,
+    view: WeakEntity<MergeView>,
 }
 
 impl editor::Addon for MergeControls {
@@ -121,17 +161,18 @@ impl MergeControls {
         controls
             .view
             .update(cx, |view, cx| {
-                let Some(editor) = view.editors.get_mut(&controls.path) else {
+                let editor = &mut view.editor;
+                let Sources::Markers(markers) = &mut editor.sources else {
                     return;
                 };
-                if editor.result.entity_id() != id || !editor.regions.is_empty() {
+                if editor.result.entity_id() != id || !markers.is_empty() {
                     return;
                 }
                 // Parsing may finish after the user has edited the opening snapshot.
                 // Newly typed markers have no source text in that snapshot.
                 let current = editor.buffer.read(cx);
                 let unchanged = current.version == editor.original.version;
-                editor.regions = if unchanged {
+                *markers = if unchanged {
                     regions.clone()
                 } else {
                     regions
@@ -147,25 +188,29 @@ impl MergeControls {
                         .cloned()
                         .collect()
                 };
-                editor.choices = editor
-                    .regions
+                let markers = markers.clone();
+                editor.choices = markers
                     .iter()
-                    .map(|region| {
+                    .enumerate()
+                    .map(|(index, region)| {
                         let mut choice = Choice {
                             range: region.range.clone(),
                             selected: [false; 2],
                             available: unchanged,
                         };
                         if !unchanged {
-                            choice.available = choice.matches(current, &editor.original, region);
+                            choice.available =
+                                choice.matches(current, &editor.original, &editor.sources, index);
                         }
                         choice
                     })
                     .collect();
                 editor.blocks.resize(editor.choices.len(), None);
-                editor.has_choices = editor.choices.iter().any(|choice| choice.available);
+                if editor.choices.iter().any(|choice| choice.available) {
+                    editor.headers = [Some(ToggleState::Unselected); 2];
+                }
                 let view = cx.entity();
-                cx.defer(move |cx| view.update(cx, ConflictResolutionView::refresh_navigation));
+                cx.defer(move |cx| view.update(cx, MergeView::refresh_navigation));
                 cx.notify();
             })
             .log_err()?;
@@ -217,7 +262,7 @@ impl MergeControls {
             .child(div().flex_none().child(div().ml(-gutter).child(buttons)))
             .into_any_element();
         let controls = self.view.upgrade().and_then(|view| {
-            let editor = view.read(cx).editors.get(&self.path)?;
+            let editor = &view.read(cx).editor;
             let buffer = editor.buffer.read(cx);
             let index = editor
                 .choices
@@ -234,7 +279,7 @@ impl MergeControls {
 }
 
 fn checkbox_row(
-    view: &WeakEntity<ConflictResolutionView>,
+    view: &WeakEntity<MergeView>,
     id: EntityId,
     index: usize,
     selected: [bool; 2],
@@ -242,34 +287,44 @@ fn checkbox_row(
 ) -> impl IntoElement + use<> {
     let owner = view.upgrade();
     let owner = owner.as_ref().map(|owner| owner.read(cx));
-    let operation = owner.and_then(|owner| owner.repository.read(cx).merge.operation);
-    let enabled = owner.is_some_and(|view| {
-        view.choosable_editor(id, cx)
-            .and_then(|editor| editor.choices.get(index))
-            .is_some_and(|choice| choice.available && choice.selected == selected)
+    let operation = owner.and_then(|owner| owner.operation(cx));
+    let offered = owner.and_then(|view| {
+        let editor = view.choosable_editor(id, cx)?;
+        let choice = editor.choices.get(index)?;
+        (choice.available && choice.selected == selected).then(|| editor.sources.offered(index))
     });
     h_flex()
         .id(("merge-region", index))
         .h(cx.line_height)
         .ml(cx.margins.gutter.width)
         .gap_2()
-        .when(enabled, |row| {
-            row.children([Side::Ours, Side::Theirs].map(|side| {
-                let view = view.clone();
-                div()
-                    .debug_selector(move || format!("merge-{}-{index}", side.label(None)))
-                    .child(
-                        Checkbox::new(side.label(None), selected[side as usize].into())
-                            .label(side.label(operation))
-                            .label_size(LabelSize::Small)
-                            .on_click(move |_, window, cx| {
-                                view.update(cx, |view, cx| {
-                                    view.choose(id, Change::Toggle(index, side), window, cx);
-                                })
-                                .log_err();
-                            }),
-                    )
-            }))
+        .when_some(offered, |row, offered| {
+            row.children(
+                [Side::Ours, Side::Theirs]
+                    .into_iter()
+                    .filter(|side| offered[*side as usize])
+                    .map(|side| {
+                        let view = view.clone();
+                        div()
+                            .debug_selector(move || format!("merge-{}-{index}", side.label(None)))
+                            .child(
+                                Checkbox::new(side.label(None), selected[side as usize].into())
+                                    .label(side.label(operation))
+                                    .label_size(LabelSize::Small)
+                                    .on_click(move |_, window, cx| {
+                                        view.update(cx, |view, cx| {
+                                            view.choose(
+                                                id,
+                                                Change::Toggle(index, side),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .log_err();
+                                    }),
+                            )
+                    }),
+            )
         })
 }
 
@@ -278,12 +333,12 @@ pub(super) struct MergeEditor {
     pub buffer: Entity<Buffer>,
     original: TextBufferSnapshot,
     last_edit: TextBufferSnapshot,
-    regions: Arc<[ConflictRegion]>,
+    sources: Sources,
+    can_reset: bool,
     active: usize,
     choices: Vec<Choice>,
     blocks: Vec<Option<CustomBlockId>>,
-    has_choices: bool,
-    headers: [ToggleState; 2],
+    headers: [Option<ToggleState>; 2],
     // A side can be empty or identical to the other side. Text alone cannot
     // tell us which boxes were checked before an undo in another editor.
     history: VecDeque<ChoiceEdit>,
@@ -316,27 +371,24 @@ impl MergeEditor {
         })
     }
 
-    pub(super) fn new(
-        path: RepoPath,
+    fn new(
         project: Entity<Project>,
         buffer: Entity<Buffer>,
+        git: bool,
         window: &mut Window,
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) -> Self {
         let view = cx.weak_entity();
         let result = cx.new(|cx| {
             let mut editor = Editor::for_buffer(buffer.clone(), Some(project), window, cx);
-            editor.register_addon(MergeControls {
-                view,
-                path: path.clone(),
-            });
+            if git {
+                editor.register_addon(MergeControls { view });
+            }
             editor
         });
         let original = buffer.read(cx).text_snapshot();
         let subscription = cx.subscribe(&buffer, move |view, _, event, cx| {
-            let Some(editor) = view.editors.get_mut(&path) else {
-                return;
-            };
+            let editor = &mut view.editor;
             match event {
                 BufferEvent::Operation {
                     operation: language::Operation::Buffer(text::Operation::Undo(undo)),
@@ -361,10 +413,10 @@ impl MergeEditor {
             original,
             choices: Vec::new(),
             blocks: Vec::new(),
-            has_choices: false,
-            regions: Arc::default(),
+            sources: Sources::Markers(Arc::default()),
+            can_reset: false,
             active: 0,
-            headers: [ToggleState::Unselected; 2],
+            headers: [None; 2],
             history: VecDeque::new(),
             _subscription: subscription,
         }
@@ -381,7 +433,7 @@ impl MergeEditor {
         cx.new(|cx| Editor::for_buffer(buffer, None, window, cx))
     }
 
-    fn reloaded(&mut self, cx: &mut Context<ConflictResolutionView>) {
+    fn reloaded(&mut self, cx: &mut Context<MergeView>) {
         if self.buffer.read(cx).has_conflict() {
             return;
         }
@@ -391,22 +443,17 @@ impl MergeEditor {
                 .update(cx, |editor, cx| editor.remove_blocks(removed, None, cx));
         }
         self.history.clear();
-        self.regions = Arc::default();
+        self.sources = Sources::Markers(Arc::default());
+        self.can_reset = false;
         self.active = 0;
         self.choices.clear();
-        self.headers = [ToggleState::Unselected; 2];
-        self.has_choices = false;
+        self.headers = [None; 2];
         self.original = self.buffer.read(cx).text_snapshot();
         self.last_edit = self.original.clone();
         cx.notify();
     }
 
-    fn undo(
-        &mut self,
-        edit: TransactionId,
-        undone: bool,
-        cx: &mut Context<ConflictResolutionView>,
-    ) {
+    fn undo(&mut self, edit: TransactionId, undone: bool, cx: &mut Context<MergeView>) {
         let Some(entry) = self
             .history
             .iter_mut()
@@ -419,8 +466,11 @@ impl MergeEditor {
             return;
         }
         entry.undone = undone;
+        let current = self.buffer.read(cx);
         for (index, choice) in &mut entry.changes {
             std::mem::swap(&mut self.choices[*index], choice);
+            let restored = &mut self.choices[*index];
+            restored.available = restored.matches(current, &self.original, &self.sources, *index);
         }
         let changed = entry
             .changes
@@ -430,7 +480,7 @@ impl MergeEditor {
         self.update_blocks(changed, cx);
     }
 
-    fn edited(&mut self, cx: &mut Context<ConflictResolutionView>) {
+    fn edited(&mut self, cx: &mut Context<MergeView>) {
         let buffer = self.buffer.read(cx);
         if buffer.version == self.last_edit.version || self.choices.is_empty() {
             return;
@@ -442,12 +492,13 @@ impl MergeEditor {
             let first = self
                 .choices
                 .partition_point(|choice| choice.range.end.to_offset(buffer) < edit.new.start);
-            for (index, choice) in self.choices.iter().enumerate().skip(first) {
+            for (index, choice) in self.choices.iter_mut().enumerate().skip(first) {
                 if choice.range.start.to_offset(buffer) > edit.new.end {
                     break;
                 }
-                if choice.available != choice.matches(buffer, &self.original, &self.regions[index])
-                {
+                let available = choice.matches(buffer, &self.original, &self.sources, index);
+                if choice.available != available {
+                    choice.available = available;
                     changed.push(index);
                 }
             }
@@ -458,12 +509,7 @@ impl MergeEditor {
         self.update_blocks(changed, cx);
     }
 
-    fn apply(
-        &mut self,
-        change: Change,
-        window: &mut Window,
-        cx: &mut Context<ConflictResolutionView>,
-    ) {
+    fn apply(&mut self, change: Change, window: &mut Window, cx: &mut Context<MergeView>) {
         let current = self.buffer.read(cx).text_snapshot();
         let mut edits = Vec::new();
         let mut replacements = Vec::new();
@@ -474,28 +520,34 @@ impl MergeEditor {
             }
             let mut selected = choice.selected;
             match change {
-                Change::Toggle(target, side) if target == index => selected[side as usize] ^= true,
+                Change::Toggle(target, side)
+                    if target == index && self.sources.offered(index)[side as usize] =>
+                {
+                    selected[side as usize] ^= true
+                }
                 Change::Toggle(..) => {}
                 Change::ToggleAll(side) => {
-                    selected[side as usize] = !self.headers[side as usize].selected()
+                    selected[side as usize] = self.sources.offered(index)[side as usize]
+                        && !self.headers[side as usize].is_some_and(|state| state.selected())
                 }
-                Change::Reset => selected = [false; 2],
+                Change::Reset => selected = self.sources.opening(index),
             }
             // An empty result spans both biases. Re-anchor it when another
             // choice inserts text at the same position, in original file order.
             if selected == choice.selected && choice.range.start.bias != language::Bias::Left {
                 continue;
             }
-            let region = &self.regions[index];
-            if !choice.matches(&current, &self.original, region) {
+            if !choice.matches(&current, &self.original, &self.sources, index) {
                 continue;
             }
             let range = choice.range.to_offset(&current);
             let start = range.start.saturating_add_signed(delta);
             let mut end = start;
             if selected != choice.selected {
-                let text: String = Choice::sources(region, selected)
-                    .flat_map(|source| self.original.text_for_range(source))
+                let text: String = self
+                    .sources
+                    .parts(&self.original, index, selected)
+                    .flat_map(|(rope, range)| rope.chunks_in_range(range))
                     .collect();
                 end += text.len();
                 delta += text.len() as isize - range.len() as isize;
@@ -519,11 +571,7 @@ impl MergeEditor {
         let after = self.buffer.read(cx);
         let mut changes = Vec::new();
         for (index, offsets, selected) in replacements {
-            let range = if offsets.is_empty() {
-                after.anchor_before(offsets.start)..after.anchor_after(offsets.end)
-            } else {
-                after.anchor_after(offsets.start)..after.anchor_before(offsets.end)
-            };
+            let range = choice_range(after, offsets);
             let choice = &mut self.choices[index];
             if choice.range != range || choice.selected != selected {
                 changes.push((
@@ -566,27 +614,26 @@ impl MergeEditor {
     fn update_blocks(
         &mut self,
         changed: impl IntoIterator<Item = usize>,
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         let mut changed = changed.into_iter().peekable();
         if changed.peek().is_none() {
             return;
         }
         let view = cx.entity();
-        cx.defer(move |cx| view.update(cx, ConflictResolutionView::refresh_highlights));
+        cx.defer(move |cx| view.update(cx, MergeView::refresh_highlights));
         let view = cx.weak_entity();
         let id = self.result.entity_id();
         self.result.update(cx, |editor, cx| {
+            let git = editor.addon::<MergeControls>().is_some();
             let snapshot = editor.buffer().read(cx).snapshot(cx);
-            let current = self.buffer.read(cx);
             let mut removed = collections::HashSet::default();
             let mut added = Vec::new();
             let mut blocks = Vec::new();
             for index in changed {
                 removed.extend(self.blocks[index].take());
-                let choice = &mut self.choices[index];
-                choice.available = choice.matches(current, &self.original, &self.regions[index]);
-                if !choice.available || choice.selected == [false; 2] {
+                let choice = &self.choices[index];
+                if !choice.available || (git && choice.selected == [false; 2]) {
                     continue;
                 }
                 let Some(anchor) = snapshot.anchor_in_buffer(choice.range.start) else {
@@ -615,18 +662,23 @@ impl MergeEditor {
                 }
             }
         });
-        self.has_choices = self.choices.iter().any(|choice| choice.available);
+        self.can_reset = self.choices.iter().enumerate().any(|(index, choice)| {
+            choice.available && choice.selected != self.sources.opening(index)
+        });
         self.headers = [Side::Ours, Side::Theirs].map(|side| {
             let mut states = self
                 .choices
                 .iter()
-                .filter(|choice| choice.available)
-                .map(|choice| choice.selected[side as usize]);
-            let first = states.next().unwrap_or_default();
+                .enumerate()
+                .filter(|(index, choice)| {
+                    choice.available && self.sources.offered(*index)[side as usize]
+                })
+                .map(|(_, choice)| choice.selected[side as usize]);
+            let first = states.next()?;
             if states.all(|state| state == first) {
-                first.into()
+                Some(first.into())
             } else {
-                ToggleState::Indeterminate
+                Some(ToggleState::Indeterminate)
             }
         });
         cx.notify();
@@ -635,8 +687,8 @@ impl MergeEditor {
     pub(super) fn panes(
         &self,
         sides: &SidePanes,
-        view: &ConflictResolutionView,
-        cx: &Context<ConflictResolutionView>,
+        view: &MergeView,
+        cx: &Context<MergeView>,
     ) -> impl IntoElement + use<> {
         let (ours, theirs, base) = match sides {
             SidePanes::Pending { .. } => (None, None, None),
@@ -664,19 +716,23 @@ impl MergeEditor {
                         .border_b_1()
                         .border_color(cx.theme().colors().border_variant);
                     let header = if let Some(side) = side {
+                        let state = self.headers[side as usize];
                         header.child(
                             div()
                                 .debug_selector(move || format!("merge-all-{}", side.label(None)))
                                 .child(
-                                    Checkbox::new(side.label(None), self.headers[side as usize])
-                                        .label(side.label(view.repository.read(cx).merge.operation))
-                                        .disabled(disabled)
-                                        .tooltip(ui::Tooltip::text(
-                                            "Toggle this side in all conflicts",
-                                        ))
-                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                    Checkbox::new(
+                                        side.label(None),
+                                        state.unwrap_or(ToggleState::Unselected),
+                                    )
+                                    .label(side.label(view.operation(cx)))
+                                    .disabled(disabled || state.is_none())
+                                    .tooltip(ui::Tooltip::text("Toggle this side in all conflicts"))
+                                    .on_click(cx.listener(
+                                        move |view, _, window, cx| {
                                             view.choose(id, Change::ToggleAll(side), window, cx)
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                     } else if !is_result {
@@ -689,12 +745,9 @@ impl MergeEditor {
                                 div().debug_selector(|| "merge-reset".into()).child(
                                     Button::new("merge-reset", "Reset")
                                         .size(ButtonSize::Compact)
-                                        .disabled(
-                                            disabled
-                                                || self.headers == [ToggleState::Unselected; 2],
-                                        )
+                                        .disabled(disabled || !self.can_reset)
                                         .tooltip(ui::Tooltip::text(
-                                            "Restore conflict markers for checkbox resolutions",
+                                            "Restore the original checkbox resolutions",
                                         ))
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.choose(id, Change::Reset, window, cx)
@@ -725,7 +778,66 @@ impl MergeEditor {
     }
 }
 
-impl ConflictResolutionView {
+pub(super) struct MergeView {
+    pub editor: MergeEditor,
+    pub sides: Option<SidePanes>,
+    git: Option<WeakEntity<ConflictResolutionView>>,
+    pub saved_in_tab: bool,
+    pub invalidated: bool,
+}
+
+impl Render for MergeView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.queue_side_panes(window, cx);
+        let Some(sides) = &self.sides else {
+            return self.editor.result.clone().into_any_element();
+        };
+        let panes = self.editor.panes(sides, self, cx);
+        if self.git.is_some() {
+            return panes.into_any_element();
+        }
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .children(self.base_toggle(cx))
+                    .children(self.navigation(cx)),
+            )
+            .child(div().flex_1().min_h_0().child(panes))
+            .into_any_element()
+    }
+}
+
+impl MergeView {
+    pub(super) fn for_git(
+        git: WeakEntity<ConflictResolutionView>,
+        project: Entity<Project>,
+        buffer: Entity<Buffer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            editor: MergeEditor::new(project, buffer, true, window, cx),
+            sides: None,
+            git: Some(git),
+            saved_in_tab: false,
+            invalidated: false,
+        }
+    }
+
+    fn operation(&self, cx: &App) -> Option<GitOperation> {
+        self.git
+            .as_ref()?
+            .upgrade()?
+            .read(cx)
+            .repository
+            .read(cx)
+            .merge
+            .operation
+    }
+
     // Wait until Result has laid out once. Keep the ropes on the tab, so
     // switching files or closing it releases them even in a hidden window.
     pub(super) fn queue_side_panes(&mut self, window: &mut Window, cx: &Context<Self>) {
@@ -736,18 +848,16 @@ impl ConflictResolutionView {
             return;
         }
         let view = cx.weak_entity();
-        let path = self.selected.clone();
         window.on_next_frame(move |window, cx| {
             let Some(view) = view.upgrade() else {
                 return;
             };
             view.update(cx, |view, cx| {
-                if view.selected == path
-                    && let Some(editor) = path.as_ref().and_then(|path| view.editors.get(path))
-                    && let Some(SidePanes::Pending {
-                        ropes,
-                        queued: true,
-                    }) = &mut view.sides
+                let editor = &view.editor;
+                if let Some(SidePanes::Pending {
+                    ropes,
+                    queued: true,
+                }) = &mut view.sides
                 {
                     let (sides, base) = std::mem::take(ropes);
                     let editors = sides.map(|text| editor.side_editor(text, window, cx));
@@ -762,15 +872,21 @@ impl ConflictResolutionView {
     }
 
     fn choosable_editor(&self, id: EntityId, cx: &App) -> Option<&MergeEditor> {
-        let path = self.selected.as_ref()?;
-        let editor = self.editors.get(path)?;
+        if let Some(git) = &self.git {
+            let git = git.upgrade()?;
+            let host = git.read(cx);
+            if host.mutation.is_some()
+                || !host.writable(cx)
+                || !host.unmerged(host.selected.as_ref()?, cx)
+            {
+                return None;
+            }
+        }
+        let editor = &self.editor;
         (editor.result.entity_id() == id
-            && editor.has_choices
+            && editor.headers.iter().any(Option::is_some)
             && self.sides.is_some()
-            && self.mutation.is_none()
-            && !editor.buffer.read(cx).read_only()
-            && self.writable(cx)
-            && self.unmerged(path, cx))
+            && !editor.buffer.read(cx).read_only())
         .then_some(editor)
     }
 
@@ -781,10 +897,8 @@ impl ConflictResolutionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.choosable_editor(id, cx).is_some()
-            && let Some(path) = &self.selected
-            && let Some(editor) = self.editors.get_mut(path)
-        {
+        if self.choosable_editor(id, cx).is_some() {
+            let editor = &mut self.editor;
             if let Change::Toggle(index, _) = change {
                 editor.active = index;
             }

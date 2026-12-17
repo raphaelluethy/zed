@@ -15,13 +15,14 @@ impl Navigation {
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
         debounce: bool,
-        cx: &mut Context<ConflictResolutionView>,
+        cx: &mut Context<MergeView>,
     ) {
         let generation = self.generation.clone();
         let current = generation.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let result = merge.buffer.read(cx).text_snapshot();
         let original = merge.original.clone();
-        let regions = merge.regions.clone();
+        let sources = merge.sources.clone();
+        let count = merge.choices.len();
         let snapshots = sides
             .iter()
             .chain(&self.base_editor)
@@ -43,8 +44,7 @@ impl Navigation {
                     check_current()?;
                     // line_diff needs contiguous strings. Share Result across comparisons
                     // and release each stage's scratch string before expanding the next.
-                    let opening = (ranges[0].len() != regions.len()
-                        && original.version != result.version)
+                    let opening = (ranges[0].len() != count && original.version != result.version)
                         .then(|| original.text());
                     let text = result.text();
                     let mut highlights = Vec::new();
@@ -53,15 +53,20 @@ impl Navigation {
                         let stage = snapshot.text();
                         let changes = language::line_diff(&text, &stage);
                         check_current()?;
-                        if conflicts.len() != regions.len() {
+                        if conflicts.len() != count {
                             let initial = opening
                                 .as_ref()
                                 .map(|opening| language::line_diff(opening, &stage));
                             let hunks = initial.as_ref().unwrap_or(&changes);
-                            *conflicts = regions
-                                .iter()
-                                .map(|region| {
-                                    project_rows(navigation::rows(&region.range, &original), hunks)
+                            *conflicts = (0..count)
+                                .map(|index| {
+                                    let range = match &sources {
+                                        Sources::Markers(regions) => regions[index].range.clone(),
+                                        Sources::Projected(choices) => {
+                                            choice_range(&original, choices[index].range.clone())
+                                        }
+                                    };
+                                    project_rows(navigation::rows(&range, &original), hunks)
                                 })
                                 .collect();
                         }

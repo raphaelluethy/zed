@@ -66,7 +66,7 @@ impl ConflictResolutionView {
         .bg(cx.theme().colors().panel_background)
     }
 
-    fn file_panel(&self, path: &RepoPath, cx: &Context<Self>) -> impl IntoElement {
+    fn file_panel(&self, path: &RepoPath, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         v_flex()
             .flex_1()
             .min_w_0()
@@ -74,16 +74,11 @@ impl ConflictResolutionView {
             .overflow_hidden()
             .child(self.file_header(path, cx))
             .when_some(self.editors.get(path), |panel, editor| {
-                let body = div().flex_1().min_h_0();
-                panel.child(if let Some(sides) = &self.sides {
-                    body.child(editor.panes(sides, self, cx))
-                } else {
-                    body.child(editor.result.clone())
-                })
+                panel.child(div().flex_1().min_h_0().child(editor.clone()))
             })
     }
 
-    fn file_header(&self, path: &RepoPath, cx: &Context<Self>) -> impl IntoElement {
+    fn file_header(&self, path: &RepoPath, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (summary, editable) = match &self.preview {
             Some(Preview::Text(summary)) => (summary.clone(), true),
             Some(Preview::WholeFile(summary)) => (summary.clone(), false),
@@ -139,8 +134,12 @@ impl ConflictResolutionView {
                     .gap_2()
                     .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
                     .child(div().flex_1())
-                    .children(self.base_toggle(cx))
-                    .children(self.navigation(cx)),
+                    .when_some(self.editors.get(path), |row, merge| {
+                        merge.update(cx, |merge, cx| {
+                            row.children(merge.base_toggle(cx))
+                                .children(merge.navigation(cx))
+                        })
+                    }),
             )
             .child(
                 Label::new(summary)
@@ -159,9 +158,8 @@ impl ConflictResolutionView {
 }
 
 impl Render for ConflictResolutionView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
-        self.queue_side_panes(window, cx);
         let operation = self.repository.read(cx).merge.operation;
         v_flex()
             .track_focus(&self.focus_handle)

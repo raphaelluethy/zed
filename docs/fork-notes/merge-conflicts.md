@@ -130,6 +130,25 @@ intact, even if it differs from Ours by just one character.
 
 MC4 changes no upstream files and fixes no upstream bug.
 
+## MC5: External merges
+
+`--merge` uses its own IPC request because bincode accepts trailing bytes.
+An older app would silently drop an extra field on `Open` and could report
+success without opening the merge editor. It rejects the unknown `Merge`
+variant instead. The CLI exits with status 1 if the connection closes
+without a result. Ordinary requests keep their existing wire format.
+
+### Upstream files
+
+- `crates/cli/src/main.rs` parses the four paths and delegates the merge to the CLI's merge module.
+- `crates/cli/src/cli.rs` appends `CliRequest::Merge` after `DebugState`.
+- `crates/zed/src/zed/open_listener.rs` routes merge requests to a separate wait loop.
+- `crates/git_ui/src/git_ui.rs` exports the merge tool entry point. `crates/git_ui/Cargo.toml` makes the filesystem dependency available outside tests.
+- `docs/src/git.md` explains how to configure and use the merge tool. `README.md` links to those instructions.
+
+The fork's `fork_operations.rs` shares the stage size limit and binary check
+with the tool. MC5 fixes no upstream bug and changes no remote protocol.
+
 ## `git_store` follow-up: Consecutive conflicts in the same file
 
 If a rebase or cherry-pick stops on the same file in two consecutive commits,

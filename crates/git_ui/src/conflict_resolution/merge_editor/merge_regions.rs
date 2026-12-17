@@ -19,7 +19,7 @@ impl Seed {
             return None;
         }
         let mut edits = Vec::new();
-        for region in merge_regions(stages) {
+        for region in merge_regions(stages, &[]) {
             if !region.changed[1] {
                 continue;
             }
@@ -49,13 +49,14 @@ impl Seed {
     }
 }
 
-struct Region {
-    sides: [Range<usize>; 2],
-    changed: [bool; 2],
+pub(super) struct Region {
+    pub base: Range<u32>,
+    pub sides: [Range<usize>; 2],
+    pub changed: [bool; 2],
 }
 
 impl Region {
-    fn markers(&self, (sides, _): &Stages<Rope>) -> String {
+    pub(super) fn markers(&self, (sides, _): &Stages<Rope>) -> String {
         let mut markers = String::new();
         for (index, label) in ["<<<<<<< LOCAL\n", "=======\n"].into_iter().enumerate() {
             markers.push_str(label);
@@ -69,7 +70,10 @@ impl Region {
     }
 }
 
-fn merge_regions((sides, base): &Stages<Rope>) -> Vec<Region> {
+pub(super) fn merge_regions(
+    (sides, base): &Stages<Rope>,
+    result_changes: &[(Range<u32>, Range<u32>)],
+) -> Vec<Region> {
     let reference = base.as_ref().unwrap_or(&sides[0]).to_string();
     let changes = sides
         .each_ref()
@@ -79,7 +83,22 @@ fn merge_regions((sides, base): &Stages<Rope>) -> Vec<Region> {
     let mut intervals = changes
         .iter()
         .enumerate()
-        .flat_map(|(index, hunks)| hunks.iter().map(move |(old, _)| (old.clone(), index)))
+        .flat_map(|(index, hunks)| {
+            hunks.iter().map(move |(old, _)| {
+                // A supplied resolution can replace several conflicts in one hunk.
+                // Never give two checkbox rows ownership of the same result text.
+                let mut rows = old.clone();
+                let first = result_changes.partition_point(|(range, _)| range.end <= old.start);
+                for (range, _) in &result_changes[first..] {
+                    if range.start >= old.end {
+                        break;
+                    }
+                    rows.start = rows.start.min(range.start);
+                    rows.end = rows.end.max(range.end);
+                }
+                (rows, index)
+            })
+        })
         .collect::<Vec<_>>();
     intervals.sort_unstable_by_key(|(rows, _)| rows.start);
     let mut intervals = intervals.into_iter().peekable();
@@ -106,6 +125,7 @@ fn merge_regions((sides, base): &Stages<Rope>) -> Vec<Region> {
             changed[1] = false;
         }
         regions.push(Region {
+            base: rows,
             sides: ranges,
             changed,
         });

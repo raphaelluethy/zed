@@ -1,7 +1,6 @@
 use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +19,16 @@ pub struct ConflictStages {
     pub theirs: Option<Vec<u8>>,
     pub is_binary: bool,
     pub uses_binary_merge: bool,
+}
+
+impl ConflictStages {
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub fn is_binary_stage(bytes: &[u8]) -> bool {
+        let (bom, content) = decode_byte_header(bytes);
+        content == ByteContent::Binary
+            || (bom.is_none() && content == ByteContent::Unknown && is_binary_content(bytes))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -289,7 +298,7 @@ impl ForkGitOperations for RealGitRepository {
     }
 
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
-        self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+        self.load_conflict_stages_with_limit(path, ConflictStages::MAX_BYTES)
             .boxed()
     }
 
@@ -565,11 +574,7 @@ impl RealGitRepository {
                     "git cat-file failed for {path:?} ({status}): {}",
                     String::from_utf8_lossy(&diagnostic)
                 );
-                let (bom, content) = decode_byte_header(&bytes);
-                stages.is_binary |= content == ByteContent::Binary
-                    || (bom.is_none()
-                        && content == ByteContent::Unknown
-                        && is_binary_content(&bytes));
+                stages.is_binary |= ConflictStages::is_binary_stage(&bytes);
                 *slot = Some(bytes);
             }
             Ok(stages)

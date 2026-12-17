@@ -45,6 +45,7 @@ mod commit_modal;
 pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_resolution;
+pub use conflict_resolution::open_merge_tool;
 mod conflict_view;
 mod diff_multibuffer;
 mod git_flow;

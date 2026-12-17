@@ -18,6 +18,12 @@ use workspace::{MultiWorkspace, pane::SaveIntent};
 
 const MARKERS: &str = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> topic\n";
 
+impl ConflictResolutionView {
+    fn selected_merge<'a>(&self, cx: &'a App) -> Option<&'a MergeView> {
+        Some(self.editors.get(self.selected.as_ref()?)?.read(cx))
+    }
+}
+
 fn init(cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);
@@ -112,6 +118,158 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+async fn tool(
+    [remote, local, base, merged]: [&str; 4],
+    cx: &mut TestAppContext,
+) -> (Entity<Workspace>, VisualTestContext, Task<Result<()>>) {
+    init(cx);
+    let fs = FakeFs::new(cx.executor());
+    let root = Path::new(path!("/project"));
+    fs.insert_tree(
+        root,
+        json!({"remote": remote, "local": local, "base": base, "merged": merged}),
+    )
+    .await;
+    let project = Project::test(fs, [root], cx).await;
+    let (workspace, mut cx) = window(project, cx);
+    let paths = ["remote", "local", "base", "merged"].map(|name| root.join(name));
+    let wait = workspace.update_in(&mut cx, |workspace, window, cx| {
+        open_merge_tool(paths, workspace, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    (workspace, cx, wait)
+}
+
+async fn merged_buffer(
+    workspace: &Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> Entity<language::Buffer> {
+    let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+    project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/project/merged"), cx)
+        })
+        .await
+        .expect("MERGED")
+}
+
+async fn close_tool(workspace: &Entity<Workspace>, intent: SaveIntent, cx: &mut VisualTestContext) {
+    let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+    pane.update_in(cx, |pane, window, cx| {
+        let id = pane.active_item().expect("tool tab").item_id();
+        pane.close_item_by_id(id, intent, window, cx)
+    })
+    .await
+    .expect("close");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn merge_tool_fills_empty_output_and_waits_for_saved_resolution(cx: &mut TestAppContext) {
+    let (workspace, mut cx, mut wait) = tool(
+        [
+            "unchanged\nshared\nremote\n",
+            "local\nshared\noriginal\n",
+            "unchanged\nshared\noriginal\n",
+            "",
+        ],
+        cx,
+    )
+    .await;
+    let merged = merged_buffer(&workspace, &mut cx).await;
+    let text = |cx: &VisualTestContext| merged.read_with(cx, |buffer, _| buffer.text());
+    assert_eq!(text(&cx), "local\nshared\nremote\n");
+    assert!(cx.debug_bounds("merge-Theirs-0").is_none());
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(text(&cx), "unchanged\nshared\nremote\n");
+    click("merge-reset", &mut cx);
+    assert_eq!(text(&cx), "local\nshared\nremote\n");
+    assert!(futures::poll!(&mut wait).is_pending());
+    close_tool(&workspace, SaveIntent::Save, &mut cx).await;
+    wait.await.expect("saved resolution");
+    let fs = workspace.read_with(&cx, |workspace, cx| {
+        workspace.project().read(cx).fs().clone()
+    });
+    assert_eq!(
+        fs.load(path!("/project/merged").as_ref())
+            .await
+            .expect("disk"),
+        text(&cx)
+    );
+}
+
+#[gpui::test]
+async fn merge_tool_rejects_closing_untouched_ours(cx: &mut TestAppContext) {
+    let (workspace, mut cx, wait) = tool(["remote\n", "local\n", "base\n", "local\n"], cx).await;
+    close_tool(&workspace, SaveIntent::Skip, &mut cx).await;
+    assert!(wait.await.is_err());
+}
+
+#[gpui::test]
+async fn merge_tool_keeps_whitespace_template_and_reports_discard(cx: &mut TestAppContext) {
+    let (workspace, mut cx, wait) = tool(["remote\n", "local\n", "base\n", "  \n"], cx).await;
+    let merged = merged_buffer(&workspace, &mut cx).await;
+    let text = |cx: &VisualTestContext| merged.read_with(cx, |buffer, _| buffer.text());
+    assert_eq!(text(&cx), "  \n");
+    click("merge-Theirs-0", &mut cx);
+    assert_eq!(text(&cx), "remote\n");
+    click("merge-reset", &mut cx);
+    assert_eq!(text(&cx), "  \n");
+    click("merge-Ours-0", &mut cx);
+    close_tool(&workspace, SaveIntent::Skip, &mut cx).await;
+    assert!(wait.await.is_err());
+}
+
+#[gpui::test]
+async fn merge_tool_checkbox_preserves_an_edit_inside_markers(cx: &mut TestAppContext) {
+    let (workspace, mut cx, wait) = tool(["theirs", "ours", "base", &MARKERS.repeat(2)], cx).await;
+    let merged = merged_buffer(&workspace, &mut cx).await;
+    merged.update(&mut cx, |buffer, cx| {
+        let start = MARKERS.find("ours").expect("ours");
+        buffer.edit([(start..start + 4, "manual")], None, cx);
+    });
+    click("merge-all-Theirs", &mut cx);
+    assert_eq!(
+        merged.read_with(&cx, |buffer, _| buffer.text()),
+        format!("{}theirs\n", MARKERS.replace("ours", "manual"))
+    );
+    close_tool(&workspace, SaveIntent::Save, &mut cx).await;
+    assert!(
+        wait.await
+            .expect_err("saved markers")
+            .to_string()
+            .contains("conflict markers")
+    );
+}
+
+#[gpui::test]
+async fn merge_tool_rejects_binary_stages_before_opening(cx: &mut TestAppContext) {
+    let (workspace, cx, wait) = tool(["\0\0binary", "ours", "base", ""], cx).await;
+    assert!(
+        wait.await
+            .expect_err("binary stage")
+            .to_string()
+            .contains("Binary")
+    );
+    assert!(workspace.read_with(&cx, |workspace, cx| {
+        workspace.items_of_type::<MergeView>(cx).next().is_none()
+    }));
+}
+
+#[gpui::test]
+async fn merge_tool_caps_the_three_stages_together(cx: &mut TestAppContext) {
+    let local = "a".repeat(32 * 1024 * 1024 - 1);
+    let (_workspace, _window, wait) = tool(["b", &local, "c", ""], cx).await;
+    assert!(
+        wait.await
+            .expect_err("combined size")
+            .to_string()
+            .contains("32 MiB")
+    );
+}
+
 #[gpui::test]
 async fn markerless_git_merge_seeds_clean_changes_and_conflicts_in_one_edit(
     cx: &mut TestAppContext,
@@ -138,10 +296,12 @@ async fn markerless_git_merge_seeds_clean_changes_and_conflicts_in_one_edit(
     let (workspace, mut cx) = window(project, cx);
     let view = tab(&workspace, &mut cx);
     select(&view, "b.txt", &mut cx);
-    let buffer = view.read_with(&cx, |view, _| {
+    let buffer = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .buffer
             .clone()
     });
@@ -185,7 +345,12 @@ async fn markerless_git_merge_keeps_manual_resolutions(cx: &mut TestAppContext) 
     let view = tab(&workspace, &mut cx);
     select(&view, "b.txt", &mut cx);
     view.read_with(&cx, |view, cx| {
-        let editor = view.editors.get(&repo_path("b.txt")).expect("editor");
+        let editor = &view
+            .editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .read(cx)
+            .editor;
         assert_eq!(editor.result.read(cx).text(cx), "mine");
         assert!(!view.is_dirty(cx));
     });
@@ -224,7 +389,9 @@ async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut 
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     view.read_with(&cx, |view, cx| {
-        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+        let Some(SidePanes::Ready([ours, theirs], _)) =
+            &view.selected_merge(cx).expect("merge").sides
+        else {
             panic!("missing stage editors");
         };
         assert_eq!(ours.read(cx).text(cx), "café\n");
@@ -260,8 +427,10 @@ async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppCont
     select(&view, "b.txt", &mut cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
-    let (ours, theirs, result) = view.read_with(&cx, |view, _| {
-        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+    let (ours, theirs, result) = view.read_with(&cx, |view, cx| {
+        let Some(SidePanes::Ready([ours, theirs], _)) =
+            &view.selected_merge(cx).expect("merge").sides
+        else {
             panic!("stage editors")
         };
         (
@@ -270,6 +439,8 @@ async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppCont
             view.editors
                 .get(&repo_path("b.txt"))
                 .expect("result")
+                .read(cx)
+                .editor
                 .buffer
                 .clone(),
         )
@@ -286,8 +457,9 @@ async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppCont
     );
     assert!(highlights(&theirs, &mut cx).is_empty());
     click("toggle-base", &mut cx);
-    let base = view.read_with(&cx, |view, _| {
-        let Some(SidePanes::Ready(_, navigation)) = &view.sides else {
+    let base = view.read_with(&cx, |view, cx| {
+        let Some(SidePanes::Ready(_, navigation)) = &view.selected_merge(cx).expect("merge").sides
+        else {
             panic!("stage editors")
         };
         navigation.base_editor.clone().expect("base editor")
@@ -348,14 +520,18 @@ async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppC
     select(&view, "b.txt", &mut cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
-    let [result, ours, theirs] = view.read_with(&cx, |view, _| {
-        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+    let [result, ours, theirs] = view.read_with(&cx, |view, cx| {
+        let Some(SidePanes::Ready([ours, theirs], _)) =
+            &view.selected_merge(cx).expect("merge").sides
+        else {
             panic!("side panes")
         };
         [
             view.editors
                 .get(&repo_path("b.txt"))
                 .expect("editor")
+                .read(cx)
+                .editor
                 .result
                 .clone(),
             ours.clone(),
@@ -438,10 +614,12 @@ async fn scrolling_reveals_controls_for_later_conflicts(cx: &mut TestAppContext)
     cx.run_until_parked();
     assert!(cx.debug_bounds("merge-Ours-0").is_some());
     assert!(cx.debug_bounds("merge-Ours-23").is_none());
-    let result = view.read_with(&cx, |view, _| {
+    let result = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("result")
+            .read(cx)
+            .editor
             .result
             .clone()
     });
@@ -468,10 +646,12 @@ async fn checkbox_edits_survive_switches_and_undo_in_one_step(cx: &mut TestAppCo
     let (workspace, mut cx) = window(project, cx);
     let view = tab(&workspace, &mut cx);
     select(&view, "b.txt", &mut cx);
-    let result = view.read_with(&cx, |view, _| {
+    let result = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .result
             .clone()
     });
@@ -514,10 +694,12 @@ async fn manual_edits_are_not_overwritten_by_checkboxes_or_reset(cx: &mut TestAp
     let view = tab(&workspace, &mut cx);
     select(&view, "b.txt", &mut cx);
     click("merge-all-Ours", &mut cx);
-    let buffer = view.read_with(&cx, |view, _| {
+    let buffer = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("result")
+            .read(cx)
+            .editor
             .buffer
             .clone()
     });
@@ -561,13 +743,14 @@ async fn checkboxes_return_after_mutation_ends(cx: &mut TestAppContext) {
     // Test windows can refresh the whole window even when Result is cached.
     let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
     let _observer = view.update(&mut cx, |view, cx| {
-        let result = &view
-            .editors
-            .get(&repo_path("b.txt"))
-            .expect("editor")
-            .result;
+        let result = view
+            .selected_merge(cx)
+            .expect("merge")
+            .editor
+            .result
+            .clone();
         let notifications = notifications.clone();
-        cx.observe(result, move |_, _, _| {
+        cx.observe(&result, move |_, _, _| {
             notifications.set(notifications.get() + 1)
         })
     });
@@ -601,10 +784,12 @@ async fn reloaded_markers_get_checkboxes(cx: &mut TestAppContext) {
     fs.insert_file(path!("/project/b.txt"), updated.clone().into_bytes())
         .await;
     cx.run_until_parked();
-    let result = view.read_with(&cx, |view, _| {
+    let result = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .result
             .clone()
     });
@@ -631,6 +816,8 @@ async fn header_preserves_manual_edits_while_reloaded_markers_are_parsing(cx: &m
             .editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .buffer
             .clone();
         cx.subscribe(&buffer, |_, buffer, event, cx| {
@@ -664,10 +851,12 @@ async fn checkbox_choice_survives_reload_that_loses_to_an_edit(cx: &mut TestAppC
     select(&view, "b.txt", &mut cx);
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
-    let buffer = view.read_with(&cx, |view, _| {
+    let buffer = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .buffer
             .clone()
     });
@@ -716,10 +905,12 @@ async fn empty_choice_controls_stay_above_the_next_conflict(cx: &mut TestAppCont
         .debug_bounds("merge-Ours-1")
         .expect("unresolved conflict");
     assert!(first.top() < second.top(), "{first:?} vs {second:?}");
-    let result = view.read_with(&cx, |view, _| {
+    let result = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("b.txt"))
             .expect("editor")
+            .read(cx)
+            .editor
             .result
             .clone()
     });
@@ -796,7 +987,7 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     view.condition::<ItemEvent>(&cx, |view, _| view.load.is_none())
         .await;
     view.read_with(&cx, |view, cx| {
-        let editor = view.editors.get(&repo_path("resolved")).expect("resolved");
+        let editor = &view.selected_merge(cx).expect("resolved").editor;
         assert_eq!(editor.result.read(cx).text(cx), "ours\n");
         assert!(!view.is_dirty(cx));
     });
@@ -811,7 +1002,9 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
     view.update_in(&mut cx, |view, window, cx| {
-        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+        let Some(SidePanes::Ready([ours, theirs], _)) =
+            &view.selected_merge(cx).expect("merge").sides
+        else {
             panic!("stage editors");
         };
         for (side, expected) in [(ours, "ours\n"), (theirs, "theirs\n")] {
@@ -819,7 +1012,12 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
             assert!(side.read(cx).read_only(cx));
             assert!(side.focus_handle(cx).is_rendered(window));
         }
-        let result = view.editors.get(&repo_path("file")).expect("editor");
+        let result = &view
+            .editors
+            .get(&repo_path("file"))
+            .expect("editor")
+            .read(cx)
+            .editor;
         assert!(!result.result.read(cx).read_only(cx));
         assert!(result.result.focus_handle(cx).is_rendered(window));
     });
@@ -939,8 +1137,13 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
     let view = tab(&workspace, &mut cx);
     select(&view, "a.md", &mut cx);
     view.update_in(&mut cx, |view, window, cx| {
-        let editor = view.editors.get(&repo_path("a.md")).expect("first editor");
-        editor.result.update(cx, |editor, cx| {
+        let result = view
+            .selected_merge(cx)
+            .expect("first editor")
+            .editor
+            .result
+            .clone();
+        result.update(cx, |editor, cx| {
             editor.set_text("my resolution", window, cx)
         });
     });
@@ -971,10 +1174,12 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
     view.update_in(&mut cx, |view, window, cx| {
         assert!(matches!(view.preview, Some(Preview::WholeFile(_))));
         assert_eq!(view.editors.len(), 1, "release clean editors");
-        let editor = view
+        let editor = &view
             .editors
             .get(&repo_path("a.md"))
-            .expect("retained editor");
+            .expect("retained editor")
+            .read(cx)
+            .editor;
         assert_eq!(editor.result.read(cx).text(cx), "my resolution");
         assert!(editor.result.focus_handle(cx).is_rendered(window));
     });
@@ -1033,6 +1238,8 @@ async fn externally_staging_dirty_files_preserves_selection_and_path_order(
             .editors
             .get(&repo_path("a.md"))
             .expect("retained editor")
+            .read(cx)
+            .editor
             .result;
         assert!(result.focus_handle(cx).is_rendered(window));
         assert!(result.read(cx).is_dirty(cx));
@@ -1212,10 +1419,12 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
     cx.run_until_parked();
     let view = tab(&workspace, &mut cx);
     select(&view, "a.md", &mut cx);
-    let editor = view.read_with(&cx, |view, _| {
+    let editor = view.read_with(&cx, |view, cx| {
         view.editors
             .get(&repo_path("a.md"))
             .expect("editor")
+            .read(cx)
+            .editor
             .result
             .clone()
     });

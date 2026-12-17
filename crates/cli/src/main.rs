@@ -8,6 +8,7 @@
 )]
 
 mod completions;
+mod merge;
 
 use crate::completions::Shell;
 
@@ -142,6 +143,11 @@ struct Args {
     /// When directories are provided, recurses into them and shows all changed files in a single multi-diff view.
     #[arg(long, action = clap::ArgAction::Append, num_args = 2, value_names = ["OLD_PATH", "NEW_PATH"], value_hint = clap::ValueHint::AnyPath)]
     diff: Vec<String>,
+    /// Resolve a local merge and wait for the merge tab to close.
+    #[arg(long, num_args = 4, value_names = ["REMOTE", "LOCAL", "BASE", "MERGED"], value_hint = clap::ValueHint::FilePath,
+        conflicts_with_all = ["diff", "paths_with_position", "dev_container", "debug_state", "foreground"])]
+    #[cfg_attr(target_os = "windows", arg(conflicts_with = "wsl"))]
+    merge: Vec<PathBuf>,
     /// Generate shell completions for Zed
     #[arg(long, value_names = ["SHELL"])]
     completions: Option<Shell>,
@@ -591,6 +597,7 @@ fn run() -> Result<()> {
         }
     };
 
+    let merge_paths = merge::paths(args.merge)?;
     let exit_status = Arc::new(Mutex::new(None));
     let mut paths = vec![];
     let mut urls = vec![];
@@ -670,6 +677,11 @@ fn run() -> Result<()> {
             let user_data_dir_for_thread = user_data_dir.clone();
             move || {
                 let (_, handshake) = server.accept().context("Handshake after Zed spawn")?;
+                if let Some(paths) = merge_paths {
+                    let status = merge::run(handshake, paths, open_behavior)?;
+                    exit_status.lock().replace(status);
+                    return Ok(());
+                }
                 let (tx, rx) = (handshake.requests, handshake.responses);
 
                 #[cfg(target_os = "windows")]
