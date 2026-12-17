@@ -32,11 +32,23 @@ In the panel you can see the state of your project at a glance: which repository
 
 Zed monitors your repository so that changes you make on the command line are instantly reflected.
 
+If a project has multiple repositories, expand **Repositories** above the tabs and click a row to switch repositories. You can run **Fetch All Repositories** or **Pull All Repositories** from the header even when the list is collapsed. Fetch contacts all remotes. Pull skips branches without a live remote upstream.
+
+Both commands process one repository at a time in list order. If an operation fails, Zed continues and reports all failures together at the end. Cancelling a credential prompt stops the whole batch.
+
+### Git Activity {#git-activity}
+
+Click **Git Activity** in the status bar or run {#action git_panel::ToggleActivityFocus} to see running operations across your repositories. Each row shows the repository, the operation, and how long it has been running. Completed operations disappear from the list.
+
+The panel opens in the bottom dock. Right-click its button to move it to either side, or set `git_activity_panel.dock` to `"left"`, `"right"`, or `"bottom"`. `git_activity_panel.default_size` sets the initial height or width in pixels (default: 240).
+
 ### Git Explorer {#git-explorer}
 
 Open **Explorer** next to **History** in the Git Panel to browse the active repository. Under **Local**, a checkmark marks the current branch. A globe means a remote has a branch with the same name or the branch tracks an existing remote branch. **Remote** groups branches by remote.
 
 Click a branch to reveal its latest commit in the Git Graph without checking it out. Focus stays in Explorer so you can keep browsing. Click a [worktree](#git-worktrees) to switch to it or a [stash](#stash-diff-view) to view its diff. Guests in a shared project can't switch worktrees.
+
+Right-click a branch for the same actions as in the Git Graph. Right-click a worktree to open it in a new window or copy its path. Right-click a stash to apply, pop, or drop it. **Apply** keeps the stash. **Pop** removes it after applying it successfully. **Drop** removes it without applying it and asks for confirmation first.
 
 Use the up and down arrows to move between rows, left and right to collapse and expand folders, and {#kb menu::Confirm} to open a row. The filter matches parts of full branch names, worktree paths, and stash messages, even inside collapsed folders. Clear the filter to return to the tree.
 
@@ -170,6 +182,8 @@ This matches Git's standard behavior, so if you've configured `pushRemote` or `p
 
 ## Remotes
 
+The status bar shows the current branch and how many commits it is ahead (↑) or behind (↓) its upstream. Click **Push** when ahead, **Pull** when behind, or **Fetch** when up to date. If the branch has no upstream, click **Publish** to push it for the first time.
+
 When your repository has multiple remotes, Zed shows a remote selector in the Git Panel. Click the remote button next to push/pull to choose which remote to use for that operation.
 
 ## Staging Workflow
@@ -189,6 +203,12 @@ From the panel, you can simply type a commit message and hit the commit button, 
 <!-- Show a set of changes with default staged -->
 
 Entries can be staged using each individual entry's checkbox. All changes can be staged using the button at the top of the panel, or {#action git::StageAll}.
+
+To show or hide a file's hunks, hover over it in **Changes** and click the arrow on the right. With the **Changes** list focused, press {#kb git_panel::ToggleHunks} to toggle the selected file's hunks.
+
+Expanding a ninth file closes the first one you expanded. The list shows up to 200 hunks per file. Open the file's diff to see the rest.
+
+Click **Stage** or **Unstage** beside a line range. If you group changes by staging state, expand the file under **Unstaged** to stage a hunk or **Staged** to unstage one. Zed asks you to save unsaved edits before staging.
 
 Entries are grouped into sections (**Tracked** and **Untracked** by default), and each section can be staged on its own without touching the others. Click the checkbox on a section header, or use {#action git::StageSection} / {#action git::UnstageSection}, which act on the section containing the selected entry. These are also available by right-clicking an entry. Neither is bound by default; bind them in your keymap under the `GitPanel` context if you use them often.
 

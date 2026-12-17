@@ -75,7 +75,9 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
-- Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer).
+- Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer). Right-click a row for actions.
+- Switch repositories, fetch or pull them all, and stage or unstage individual hunks in the [Git Panel](./docs/src/git.md#git-panel).
+- Check the current branch and sync it from the status bar. Track running operations in the [Git Activity panel](./docs/src/git.md#git-activity-git-activity).
 - Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.
 - Back up files you discard in the Git Panel and restore them with **Undo** (off by default; turn on **Stash Before Discard** in the Settings Editor).
 - Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.

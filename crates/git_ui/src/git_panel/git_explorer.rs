@@ -1,3 +1,5 @@
+mod menus;
+
 use super::*;
 use crate::commit_view::CommitViewOptions;
 use fuzzy::StringMatchCandidate;
@@ -627,7 +629,14 @@ impl GitExplorer {
                             ),
                     )
                 })
-                .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| this.activate(index, window, cx)))
+                .when(!matches!(row.target, Target::Folder(_)), |item| {
+                    item.on_secondary_mouse_down(cx.listener(
+                        move |this, event: &MouseDownEvent, window, cx| {
+                            this.open_menu(index, event.position, window, cx);
+                        },
+                    ))
+                }),
         )
     }
 }
