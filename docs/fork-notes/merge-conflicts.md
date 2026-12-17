@@ -18,12 +18,14 @@ the notification. The next operation gets a new notification after the old one
 ends or the operation kind changes.
 
 The list skips status subtrees with no unmerged paths. Selecting a file loads
-only that file's index stages. The tab retains their sizes and presence, then
-drops the bytes. Switching files cancels the load and releases clean editors.
-Dirty editors keep the shared project buffers alive and participate in the
-workspace's save and close prompts. Binary and oversized files use whole-file
-actions. During a rebase, ours is the rebase target and theirs is the replayed
-commit. An absent side means deletion.
+only that file's index stages. Switching files cancels the load and releases
+clean editors. Dirty editors keep the shared project buffers alive and
+participate in the workspace's save and close prompts. If another tool stages
+a dirty file, the tab keeps the selected editor open and drops the side panes.
+Dirty files no longer in conflict appear in path order after the conflicts.
+
+Binary and oversized files use whole-file actions. During a rebase, ours is
+the rebase target and theirs is the replayed commit. An absent side means deletion.
 
 The editor uses the existing `ConflictSet` and inline controls. **Mark Resolved**
 requires a saved buffer. It checks a text snapshot off the UI thread for
@@ -50,3 +52,53 @@ Upstream files to check during a sync:
   Conflicts header. Keep it separate from the collapse and staging controls.
 
 MC2 fixes no upstream bug. It uses the local operations in [GB2a](git-backend.md).
+
+## MC3a: Resolve text conflicts in three panes
+
+**Ours** and **Theirs** show read-only copies of Git's filtered index stages.
+The tab decodes both on a background thread with the project buffer's encoding
+and normalizes line endings before building the two ropes. **Result** edits
+the same buffer as an ordinary tab. The first frame reserves all three pane
+widths and draws Result. The next frame fills in the read-only editors.
+GPUI caches each editor separately. Only the selected file keeps side panes.
+
+The checkboxes above a conflict take either side, both (ours first), or
+neither (restore the original markers, including any diff3 base). The header
+checkboxes toggle one side across all conflicts. **Reset** restores all
+checkbox resolutions. Each click is one undo step. None of these actions
+saves or stages the file.
+
+`conflict_resolution/merge_editor.rs` keeps the opening snapshot and the
+`ConflictRegion` anchors for each result. Reloading the file discards the old
+choices and uses the new markers for Reset. The editor checks the text before
+replacing a region so a manual edit or an inline resolution takes precedence.
+Undo and redo use the buffer's edit IDs to distinguish choices that produced
+the same text. The tab keeps up to 4,096 changed regions of checkbox history,
+always retaining the latest operation. The buffer owns the full undo history.
+
+Upstream files to check during a sync:
+
+- `crates/git_ui/Cargo.toml` declares the existing `text` dependency so the tab
+  can read undo counts from `text::Operation::Undo`.
+- `Cargo.lock` records that dependency for `git_ui`.
+- `crates/git_ui/src/conflict_view.rs` (+6/−1) lets Result add checkboxes to
+  the existing inline button blocks. The editor builds controls only for
+  visible rows. This reuses the same `ConflictSet` and avoids inserting a
+  second set of blocks when opening a large merge. Ordinary editors don't
+  register `MergeControls` and keep their single row for every conflict.
+  Result reserves two rows even when it hides the checkboxes, so starting
+  or finishing a Git operation doesn't move the text under the cursor.
+
+MC3a fixes no upstream bug. It leaves the inline actions and remote protocol unchanged.
+
+## `git_store` follow-up: Consecutive conflicts in the same file
+
+If a rebase or cherry-pick stops on the same file in two consecutive commits,
+**Continue** can miss an unsaved edit in an ordinary editor after the user
+stages the file at the second stop.
+
+Upstream `MergeDetails::update` in `crates/project/src/git_store.rs` records
+heads only for paths absent from `merge_heads_by_conflicted_path`. The path
+keeps the first stop's head. After staging at the second stop, the next scan
+removes the path because the heads differ and the index no longer shows a
+conflict. `has_conflict` then returns false. Neither MC2 nor MC3a fixes this.

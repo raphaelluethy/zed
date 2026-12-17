@@ -1,4 +1,8 @@
 use super::*;
+use editor::{
+    actions::{Redo, Undo},
+    display_map::DisplayRow,
+};
 use fs::{FakeFs, Fs};
 use git::{
     repository::repo_path,
@@ -52,9 +56,13 @@ async fn project(cx: &mut TestAppContext) -> (Arc<FakeFs>, Entity<Project>) {
 }
 
 fn conflict(fs: &FakeFs, operation: GitOperation) {
+    conflict_in_files(fs, operation, &["a.md", "b.txt", "c.bin"]);
+}
+
+fn conflict_in_files(fs: &FakeFs, operation: GitOperation, names: &[&str]) {
     fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
         state.fork_operations.operation_in_progress = Some(operation);
-        for name in ["a.md", "b.txt", "c.bin"] {
+        for &name in names {
             state.unmerged_paths.insert(
                 repo_path(name),
                 UnmergedStatus {
@@ -94,6 +102,370 @@ fn select(view: &Entity<ConflictResolutionView>, name: &str, cx: &mut VisualTest
         view.select(repo_path(name), window, cx)
     });
     cx.run_until_parked();
+}
+
+fn click(selector: &'static str, cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    let bounds = cx.debug_bounds(selector).expect(selector);
+    cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let utf16 = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    fs.insert_file(
+        path!("/project/b.txt"),
+        utf16(&format!("\u{feff}{MARKERS}")),
+    )
+    .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.fork_operations.conflict_stages.insert(
+            repo_path("b.txt"),
+            ConflictStages {
+                base: None,
+                ours: Some(utf16("café\r\n")),
+                theirs: Some(utf16("\u{feff}日本語\r\n")),
+                is_binary: false,
+            },
+        );
+    })
+    .expect("add/add stages");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    view.read_with(&cx, |view, cx| {
+        let Some(SidePanes::Ready([ours, theirs])) = &view.sides else {
+            panic!("missing stage editors");
+        };
+        assert_eq!(ours.read(cx).text(cx), "café\n");
+        assert_eq!(theirs.read(cx).text(cx), "日本語\n");
+    });
+}
+
+#[gpui::test]
+async fn scrolling_reveals_controls_for_later_conflicts(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/b.txt"), MARKERS.repeat(24).into_bytes())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.simulate_resize(gpui::size(px(1400.), px(620.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("merge-Ours-0").is_some());
+    assert!(cx.debug_bounds("merge-Ours-23").is_none());
+    let result = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("result")
+            .result
+            .clone()
+    });
+    result.update_in(&mut cx, |editor, window, cx| {
+        let last = editor.display_snapshot(cx).max_point().row();
+        editor.set_scroll_top_row(last - 10, window, cx);
+    });
+    click("merge-Ours-23", &mut cx);
+    assert_eq!(
+        result.read_with(&cx, |editor, cx| editor.text(cx)),
+        format!("{}ours\n", MARKERS.repeat(23))
+    );
+}
+
+#[gpui::test]
+async fn checkbox_edits_survive_switches_and_undo_in_one_step(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let second = "<<<<<<< HEAD\nlocal\n||||||| base\noriginal\n=======\nremote\n>>>>>>> branch";
+    let original = format!("{MARKERS}middle\n{second}");
+    fs.insert_file(path!("/project/b.txt"), original.clone().into_bytes())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    let result = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .result
+            .clone()
+    });
+    let text = |cx: &VisualTestContext| result.read_with(cx, |editor, cx| editor.text(cx));
+    click("merge-Theirs-0", &mut cx);
+    assert_eq!(text(&cx), format!("theirs\nmiddle\n{second}"));
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(text(&cx), format!("ours\ntheirs\nmiddle\n{second}"));
+    click("merge-Theirs-0", &mut cx);
+    assert_eq!(text(&cx), format!("ours\nmiddle\n{second}"));
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(text(&cx), original);
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&cx), format!("ours\nmiddle\n{second}"));
+    select(&view, "a.md", &mut cx);
+    select(&view, "b.txt", &mut cx);
+    click("merge-all-Ours", &mut cx);
+    assert_eq!(text(&cx), "ours\nmiddle\nlocal\n");
+    click("merge-all-Theirs", &mut cx);
+    let both = "ours\ntheirs\nmiddle\nlocal\nremote\n";
+    assert_eq!(text(&cx), both);
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&cx), "ours\nmiddle\nlocal\n");
+    cx.dispatch_action(Redo);
+    assert_eq!(text(&cx), both);
+    click("merge-reset", &mut cx);
+    assert_eq!(text(&cx), original);
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&cx), both);
+}
+
+#[gpui::test]
+async fn manual_edits_are_not_overwritten_by_checkboxes_or_reset(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/b.txt"), MARKERS.repeat(2).into_bytes())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    click("merge-all-Ours", &mut cx);
+    let buffer = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("result")
+            .buffer
+            .clone()
+    });
+    buffer.update(&mut cx, |buffer, cx| {
+        buffer.edit(
+            [(0..0, "before\n"), (1..1, "!"), (5..5, "between\n")],
+            None,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("merge-Ours-0").is_none());
+    click("merge-Theirs-1", &mut cx);
+    assert_eq!(
+        buffer.read_with(&cx, |buffer, _| buffer.text()),
+        "before\no!urs\nbetween\nours\ntheirs\n"
+    );
+    click("merge-all-Ours", &mut cx);
+    assert_eq!(
+        buffer.read_with(&cx, |buffer, _| buffer.text()),
+        "before\no!urs\nbetween\ntheirs\n"
+    );
+    click("merge-reset", &mut cx);
+    assert_eq!(
+        buffer.read_with(&cx, |buffer, _| buffer.text()),
+        format!("before\no!urs\nbetween\n{MARKERS}")
+    );
+}
+
+#[gpui::test]
+async fn checkboxes_return_after_mutation_ends(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("merge-Ours-0").is_some());
+    // Test windows can refresh the whole window even when Result is cached.
+    let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _observer = view.update(&mut cx, |view, cx| {
+        let result = &view
+            .editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .result;
+        let notifications = notifications.clone();
+        cx.observe(result, move |_, _, _| {
+            notifications.set(notifications.get() + 1)
+        })
+    });
+    let (finish, wait) = futures::channel::oneshot::channel::<()>();
+    view.update(&mut cx, |view, cx| {
+        let task = cx.spawn(async move |_, _| {
+            wait.await?;
+            Ok(())
+        });
+        view.track(task, Some(repo_path("b.txt")), cx);
+    });
+    cx.run_until_parked();
+    assert!(notifications.replace(0) > 0, "Result notified at start");
+    assert!(cx.debug_bounds("merge-Ours-0").is_none());
+    finish.send(()).expect("finish mutation");
+    cx.run_until_parked();
+    assert!(notifications.get() > 0, "Result notified at completion");
+    assert!(cx.debug_bounds("merge-Ours-0").is_some());
+}
+
+#[gpui::test]
+async fn reloaded_markers_get_checkboxes(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    assert!(cx.debug_bounds("merge-Ours-0").is_some());
+    let updated = MARKERS.replace("ours", "new local text");
+    fs.insert_file(path!("/project/b.txt"), updated.clone().into_bytes())
+        .await;
+    cx.run_until_parked();
+    let result = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .result
+            .clone()
+    });
+    assert_eq!(result.read_with(&cx, |editor, cx| editor.text(cx)), updated);
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(
+        result.read_with(&cx, |editor, cx| editor.text(cx)),
+        "new local text\n"
+    );
+    click("merge-reset", &mut cx);
+    assert_eq!(result.read_with(&cx, |editor, cx| editor.text(cx)), updated);
+}
+
+#[gpui::test]
+async fn header_preserves_manual_edits_while_reloaded_markers_are_parsing(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    let buffer = view.update(&mut cx, |view, cx| {
+        let buffer = view
+            .editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .buffer
+            .clone();
+        cx.subscribe(&buffer, |_, buffer, event, cx| {
+            if matches!(event, language::BufferEvent::Reloaded) {
+                let start = MARKERS.find("ours").expect("ours");
+                buffer.update(cx, |buffer, cx| {
+                    buffer.edit([(start..start + 4, "manual")], None, cx);
+                });
+            }
+        })
+        .detach();
+        buffer
+    });
+    fs.insert_file(path!("/project/b.txt"), MARKERS.repeat(2).into_bytes())
+        .await;
+    cx.run_until_parked();
+    click("merge-all-Theirs", &mut cx);
+    assert_eq!(
+        buffer.read_with(&cx, |buffer, _| buffer.text()),
+        format!("{}theirs\n", MARKERS.replace("ours", "manual"))
+    );
+}
+
+#[gpui::test]
+async fn checkbox_choice_survives_reload_that_loses_to_an_edit(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let buffer = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .buffer
+            .clone()
+    });
+    let position = cx.debug_bounds("merge-Ours-0").expect("ours").center();
+    cx.simulate_mouse_down(
+        position,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    let reload = buffer.update(&mut cx, |buffer, cx| buffer.reload(cx));
+    // The click must land after reload snapshots the buffer for the diff but
+    // before it applies the diff. A full simulated click would drain both tasks.
+    assert!(cx.executor().tick());
+    while cx.dispatcher.tick(true) {}
+    assert!(cx.executor().tick());
+    cx.simulate_mouse_up(
+        position,
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    assert!(reload.await.is_err());
+    assert!(buffer.read_with(&cx, |buffer, _| buffer.has_conflict()));
+    assert_eq!(buffer.read_with(&cx, |buffer, _| buffer.text()), "ours\n");
+    click("merge-reset", &mut cx);
+    assert_eq!(buffer.read_with(&cx, |buffer, _| buffer.text()), MARKERS);
+}
+
+#[gpui::test]
+async fn empty_choice_controls_stay_above_the_next_conflict(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    let first = "<<<<<<< HEAD\n=======\nfirst\n>>>>>>> topic\n";
+    let second = "<<<<<<< HEAD\n=======\nsecond\n>>>>>>> topic\n";
+    let empty = "<<<<<<< HEAD\n=======\n>>>>>>> topic\n";
+    let original = format!("{first}{second}{empty}");
+    fs.insert_file(path!("/project/b.txt"), original.clone().into_bytes())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    click("merge-Ours-0", &mut cx);
+    let first = cx.debug_bounds("merge-Ours-0").expect("empty result");
+    let second = cx
+        .debug_bounds("merge-Ours-1")
+        .expect("unresolved conflict");
+    assert!(first.top() < second.top(), "{first:?} vs {second:?}");
+    let result = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .result
+            .clone()
+    });
+    let text = |cx: &VisualTestContext| result.read_with(cx, |editor, cx| editor.text(cx));
+    click("merge-all-Ours", &mut cx);
+    assert_eq!(text(&cx), "");
+    click("merge-Theirs-2", &mut cx);
+    click("merge-Ours-2", &mut cx);
+    assert_eq!(text(&cx), "");
+    click("merge-Ours-2", &mut cx);
+    click("merge-Theirs-1", &mut cx);
+    click("merge-Theirs-0", &mut cx);
+    assert_eq!(text(&cx), "first\nsecond\n");
+    click("merge-all-Theirs", &mut cx);
+    assert_eq!(text(&cx), "");
+    click("merge-reset", &mut cx);
+    assert_eq!(text(&cx), original);
 }
 
 #[gpui::test]
@@ -146,15 +518,26 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     select(&view, "file", &mut cx);
     view.condition::<ItemEvent>(&cx, |view, _| view.load.is_none())
         .await;
-    let editor = view.read_with(&cx, |view, _| {
-        view.editors
-            .get(&repo_path("file"))
-            .expect("editor")
-            .clone()
+    cx.run_until_parked();
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    view.update_in(&mut cx, |view, window, cx| {
+        let Some(SidePanes::Ready([ours, theirs])) = &view.sides else {
+            panic!("stage editors");
+        };
+        for (side, expected) in [(ours, "ours\n"), (theirs, "theirs\n")] {
+            assert_eq!(side.read(cx).text(cx), expected);
+            assert!(side.read(cx).read_only(cx));
+            assert!(side.focus_handle(cx).is_rendered(window));
+        }
+        let result = view.editors.get(&repo_path("file")).expect("editor");
+        assert!(!result.result.read(cx).read_only(cx));
+        assert!(result.result.focus_handle(cx).is_rendered(window));
     });
-    editor.update_in(&mut cx, |editor, window, cx| {
-        editor.set_text("combined\n", window, cx)
-    });
+    click("merge-Ours-0", &mut cx);
+    click("merge-Theirs-0", &mut cx);
+    view.update(&mut cx, ConflictResolutionView::mark_resolved);
+    assert!(view.read_with(&cx, |view, cx| view.is_dirty(cx) && view.mutation.is_none()));
     view.update_in(&mut cx, |view, window, cx| {
         view.save(SaveOptions::default(), project, window, cx)
     })
@@ -166,7 +549,7 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     view.read_with(&cx, |view, _| {
         assert!(view.error.is_none(), "{:?}", view.error)
     });
-    assert_eq!(git(&["show", ":file"]).await, "combined\n");
+    assert_eq!(git(&["show", ":file"]).await, "ours\ntheirs\n");
     repository
         .condition::<RepositoryEvent>(&cx, |repository, _| {
             repository.status_summary().conflict == 0
@@ -182,7 +565,7 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
         assert!(view.error.is_none(), "{:?}", view.error);
         assert!(repository.read(cx).merge.operation.is_none());
     });
-    assert_eq!(git(&["show", "HEAD:file"]).await, "combined\n");
+    assert_eq!(git(&["show", "HEAD:file"]).await, "ours\ntheirs\n");
     assert_eq!(
         git(&["rev-list", "--count", "--parents", "--merges", "HEAD"])
             .await
@@ -268,7 +651,7 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
     select(&view, "a.md", &mut cx);
     view.update_in(&mut cx, |view, window, cx| {
         let editor = view.editors.get(&repo_path("a.md")).expect("first editor");
-        editor.update(cx, |editor, cx| {
+        editor.result.update(cx, |editor, cx| {
             editor.set_text("my resolution", window, cx)
         });
     });
@@ -303,8 +686,8 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
             .editors
             .get(&repo_path("a.md"))
             .expect("retained editor");
-        assert_eq!(editor.read(cx).text(cx), "my resolution");
-        assert!(editor.focus_handle(cx).is_rendered(window));
+        assert_eq!(editor.result.read(cx).text(cx), "my resolution");
+        assert!(editor.result.focus_handle(cx).is_rendered(window));
     });
     assert_eq!(
         fs.load(path!("/project/a.md").as_ref())
@@ -324,6 +707,51 @@ async fn unsaved_resolution_survives_switch_and_close_prompts(cx: &mut TestAppCo
             Some(GitOperation::Merge)
         );
         assert!(!view.can_run(OperationAction::Continue, cx));
+    });
+}
+
+#[gpui::test]
+async fn externally_staging_dirty_files_preserves_selection_and_path_order(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = project(cx).await;
+    fs.insert_tree(
+        path!("/project"),
+        json!({"d.txt": MARKERS, "e.txt": MARKERS}),
+    )
+    .await;
+    conflict_in_files(
+        &fs,
+        GitOperation::Merge,
+        &["a.md", "b.txt", "c.bin", "d.txt", "e.txt"],
+    );
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    for name in ["e.txt", "d.txt", "b.txt", "a.md"] {
+        select(&view, name, &mut cx);
+        click("merge-Ours-0", &mut cx);
+    }
+    for name in ["a.md", "b.txt", "d.txt", "e.txt"] {
+        fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+            state.unmerged_paths.remove(&repo_path(name));
+        })
+        .expect("stage externally");
+        cx.run_until_parked();
+    }
+    view.update_in(&mut cx, |view, window, cx| {
+        let result = &view
+            .editors
+            .get(&repo_path("a.md"))
+            .expect("retained editor")
+            .result;
+        assert!(result.focus_handle(cx).is_rendered(window));
+        assert!(result.read(cx).is_dirty(cx));
+        assert_eq!(result.read(cx).text(cx), "ours\n");
+        assert_eq!(
+            view.files,
+            ["c.bin", "a.md", "b.txt", "d.txt", "e.txt"].map(repo_path)
+        );
     });
 }
 
@@ -350,6 +778,27 @@ async fn open_editor(
         .expect("open file")
         .downcast::<Editor>()
         .expect("editor")
+}
+
+#[gpui::test]
+async fn ordinary_editors_keep_one_inline_row_per_conflict(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/a.md"), MARKERS.repeat(24).into_bytes())
+        .await;
+    let (workspace, mut cx) = window(project, cx);
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let editor = open_editor(&workspace, "a.md", &mut cx).await;
+    cx.run_until_parked();
+    editor.update(&mut cx, |editor, cx| {
+        let snapshot = editor.display_snapshot(cx);
+        let heights = snapshot
+            .blocks_in_range(DisplayRow(0)..snapshot.max_point().row())
+            .map(|(_, block)| block.height())
+            .collect::<Vec<_>>();
+        assert_eq!(heights, vec![1; 24]);
+    });
+    assert!(cx.debug_bounds("merge-Ours-0").is_none());
 }
 
 #[gpui::test]
@@ -478,6 +927,7 @@ async fn mark_resolved_checks_saved_snapshot_and_accepts_markdown(cx: &mut TestA
         view.editors
             .get(&repo_path("a.md"))
             .expect("editor")
+            .result
             .clone()
     });
     let staged = || {
@@ -569,7 +1019,7 @@ async fn only_the_selected_file_loads_and_superseded_loads_are_dropped(cx: &mut 
     };
     assert!(matches!(
         Preview::from_stages(Err(oversized.into())),
-        Preview::WholeFile(_)
+        Err(Preview::WholeFile(summary)) if summary.contains("too large")
     ));
     view.update_in(&mut cx, |view, window, cx| {
         view.run_operation(OperationAction::Skip, window, cx)
