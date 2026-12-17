@@ -82,7 +82,6 @@ Check these upstream files when syncing. Counts include tests:
   cancels a detached request without refiltering the last results. Clearing
   the visible input drops the symbols picker. `src/detached.rs` tracks the
   latest request through cancellation and clears stale results on failure.
-  SE4 should move both `block_on` calls in `filter` off the foreground thread.
 - `crates/picker/src/picker.rs` makes `scroll_to_item_index` public (one
   line). When live results remove the selected row, Search Everywhere scrolls
   back to the top without marking the selection as moved.
@@ -102,3 +101,50 @@ The detached history change reduced median open-to-first-draw time from
 unoptimized test used a fake filesystem with Zed's tracked paths (3,047
 visible files including fixtures), 419 available actions and an in-memory
 database. These timings compare the two paths, not production frame rates.
+
+## SE3: Search Everywhere preview {#se3}
+
+The visible picker uses `uniform_list_with_preview`. Variable-height rows
+slowed scrolling even at All's 21-row limit and with the same row heights.
+Keep the space for two-line symbols in All. The preview creates its editor
+on first use, loads only the selected file or symbol and cancels the previous
+load when the target changes. Actions and Show all clear the previous preview.
+
+Upstream files to check when syncing:
+
+- `crates/picker/src/picker.rs` exposes `matches_updated` so results arriving
+  after the query task finishes can reveal the selection and refresh the
+  preview without restarting the query.
+- `Cargo.lock` records `picker_preview` for `search_everywhere`. The manifest,
+  modal, tests and indexed file lookup in `crates/file_finder/src/detached.rs`
+  are fork-only.
+- `docs/src/finding-navigating.md` describes the preview controls.
+
+## SE4: Stream project symbols {#se4}
+
+Search Everywhere shows each server's results as soon as they arrive. A new
+query or dismissal drops the stream and cancels outstanding requests. Local
+servers share one `project symbols` worker per debounced query. Label adapters
+return non-`Send` futures, which GPUI's reusable executor cannot accept.
+Keeping the worker in the stream lets cancellation drop those futures without
+a separate task queue or cancellation protocol. Remote projects use upstream's
+existing RPC and compute labels on the main thread in one batch.
+
+When later batches change the ranking, keep a manual selection by path, range,
+name, container, kind and source language server. In All, a selected symbol
+that falls below the first five takes the last visible symbol slot while it
+remains in the top 100.
+
+Check these upstream files when syncing:
+
+- `crates/project/src/lsp_store.rs` registers `symbols_stream` and shares the
+  outside-project signature calculation with its worker. Keep the child
+  module's server selection and path lookup in sync with `symbols()` and
+  `WorktreeStore::find_worktree`. The parity test compares both search paths.
+- `crates/project_symbols/Cargo.toml` moves `futures` into regular dependencies.
+  `crates/project_symbols/src/project_symbols.rs` sends only detached queries
+  to `src/detached.rs`. It ranks each batch against the previous top 100 on
+  a background thread. Keep visible files ahead of ignored and external files.
+  The standalone picker still calls `filter`; detached queries bypass both
+  `block_on` calls.
+- `README.md` links to Search Everywhere from the Inspired by Lathe list.

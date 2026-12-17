@@ -25,6 +25,10 @@ impl FileFinderDelegate {
             || self.search_in_flight.load(atomic::Ordering::Acquire)
     }
 
+    pub fn path_for_match(&self, index: usize, cx: &App) -> Option<PathBuf> {
+        self.matches.get(index)?.abs_path(&self.project, cx)
+    }
+
     /// The file finder's create suggestion would take precedence over a real
     /// result from another source in a combined picker.
     pub fn existing_match_count(&self) -> usize {

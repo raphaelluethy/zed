@@ -71,6 +71,7 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Read diffs and comment threads, reply, approve changes or request revisions.
 - [Disable an extension](./docs/src/extensions/installing-extensions.md#disabling-extensions-disabling-extensions) without uninstalling it, and turn [auto-update](./docs/src/extensions/installing-extensions.md#automatic-updates-automatic-updates) on or off per extension.
 - Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
+- Use [Search Everywhere](./docs/src/finding-navigating.md#search-everywhere-search-everywhere) to find files, symbols and actions, and preview files and symbol definitions before opening them.
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.

@@ -19,6 +19,19 @@ async fn setup(
     lsp::FakeLanguageServer,
     &mut VisualTestContext,
 ) {
+    let (workspace, server, (), cx) = setup_with_servers(cx, |_| ()).await;
+    (workspace, server, cx)
+}
+
+async fn setup_with_servers<T>(
+    cx: &mut TestAppContext,
+    register: impl FnOnce(&language::LanguageRegistry) -> T,
+) -> (
+    Entity<Workspace>,
+    lsp::FakeLanguageServer,
+    T,
+    &mut VisualTestContext,
+) {
     let state = cx.update(|cx| {
         cx.set_global(db::AppDatabase::test_new());
         let state = AppState::test(cx);
@@ -48,6 +61,7 @@ async fn setup(
             path!("/root"),
             json!({
                 "main.rs": "fn main() {}\nstruct Example;",
+                ".git": {}, ".gitignore": "generated.rs\n", "generated.rs": "struct Example;",
                 "example1.txt": "one", "example2.txt": "two", "example3.txt": "three",
                 "example4.txt": "four", "example5.txt": "five", "example6.txt": "six"
             }),
@@ -56,16 +70,8 @@ async fn setup(
     let project = Project::test(state.fs.clone(), [path!("/root").as_ref()], cx).await;
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.add(language::rust_lang());
-    let mut servers = languages.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            capabilities: lsp::ServerCapabilities {
-                workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
+    let mut servers = languages.register_fake_lsp("Rust", symbol_server("fast"));
+    let extra = register(&languages);
     let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
     let workspace = root.read_with(cx, |root, _| root.workspace().clone());
     workspace
@@ -81,7 +87,7 @@ async fn setup(
         .expect("open editor");
     let server = servers.next().await.expect("start Rust server");
     cx.run_until_parked();
-    (workspace, server, cx)
+    (workspace, server, extra, cx)
 }
 
 fn picker(
@@ -98,6 +104,17 @@ fn picker(
     })
 }
 
+fn symbol_server(name: &'static str) -> FakeLspAdapter {
+    FakeLspAdapter {
+        name,
+        capabilities: lsp::ServerCapabilities {
+            workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
     #[allow(deprecated)]
     lsp::SymbolInformation {
@@ -111,6 +128,415 @@ fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
             lsp::Range::new(lsp::Position::new(1, 7), lsp::Position::new(1, 14)),
         ),
     }
+}
+
+fn deferred_symbol(
+    name: &str,
+    container_name: Option<&str>,
+    kind: lsp::SymbolKind,
+) -> lsp::WorkspaceSymbol {
+    lsp::WorkspaceSymbol {
+        name: name.into(),
+        kind,
+        tags: None,
+        container_name: container_name.map(Into::into),
+        location: lsp::OneOf::Right(lsp::WorkspaceLocation {
+            uri: lsp::Uri::from_file_path(path!("/root/main.rs")).expect("file URI"),
+        }),
+        data: Some(serde_json::json!(name)),
+    }
+}
+
+#[gpui::test]
+async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
+    let (workspace, server, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    let (reply, wait) = oneshot::channel();
+    let mut wait = Some(wait);
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
+        let wait = (params.query == "example").then(|| wait.take()).flatten();
+        async move {
+            let Some(wait) = wait else { return Ok(None) };
+            wait.await?;
+            let mut ignored = symbol("Example", lsp::SymbolKind::CLASS);
+            ignored.location.uri =
+                lsp::Uri::from_file_path(path!("/root/generated.rs")).expect("file URI");
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![ignored])))
+        }
+    });
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+            symbol("example", lsp::SymbolKind::FUNCTION),
+            symbol("ExampleTwo", lsp::SymbolKind::STRUCT),
+        ])))
+    });
+    let (sender, mut previews) = mpsc::unbounded();
+    let _subscription = cx.update(|_, cx| {
+        cx.observe_new(move |editor: &mut Editor, _, cx| {
+            if editor.read_only(cx) {
+                sender.unbounded_send(cx.entity()).expect("preview editor");
+            }
+        })
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_input("example4");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(previews.try_recv().is_err());
+    cx.dispatch_action(picker::SetPreviewRight);
+    let preview = previews.try_recv().expect("read-only preview");
+    assert_eq!(preview.read_with(cx, |editor, cx| editor.text(cx)), "four");
+    cx.simulate_keystrokes("backspace 2");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert_eq!(preview.read_with(cx, |editor, cx| editor.text(cx)), "two");
+    cx.simulate_keystrokes("backspace tab");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(preview.read_with(cx, |editor, cx| editor.text(cx).contains("struct Example")));
+    let search = picker(&workspace, cx);
+    assert_eq!(
+        search.read_with(cx, |picker, _| picker.delegate.match_count()),
+        1
+    );
+    let edits = |cx: &mut VisualTestContext| {
+        preview.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).snapshot(cx).edit_count()
+        })
+    };
+    let before = edits(cx);
+    reply.send(()).expect("release second batch");
+    cx.run_until_parked();
+    assert_eq!(
+        search.read_with(cx, |picker, _| picker.delegate.match_count()),
+        2
+    );
+    assert!(search.read_with(cx, |picker, cx| matches!(
+        picker.delegate.selected_target(cx),
+        Some(PreviewTarget::Symbol(symbol)) if symbol.name == "ExampleTwo"
+    )));
+    assert_eq!(edits(cx), before);
+}
+
+#[gpui::test]
+async fn later_batches_keep_the_selected_symbol(cx: &mut TestAppContext) {
+    let (workspace, fast, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    let (sender, mut replies) = mpsc::unbounded();
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        sender.unbounded_send(reply).expect("record slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "Example",
+                lsp::SymbolKind::CLASS,
+            )])))
+        }
+    });
+    for (tab, count, expected) in [
+        (Tab::Symbols, 2, "ExampleC"),
+        (Tab::Symbols, 100, "ExampleC"),
+        (Tab::All, 5, "ExampleZ4"),
+    ] {
+        fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| async move {
+            let mut first = symbol("ExampleB", lsp::SymbolKind::CLASS);
+            first.location.range = lsp::Range::default();
+            let mut symbols = vec![first, symbol("ExampleC", lsp::SymbolKind::CLASS)];
+            symbols.extend(
+                (2..count).map(|index| symbol(&format!("ExampleZ{index}"), lsp::SymbolKind::CLASS)),
+            );
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+        });
+        cx.dispatch_action(Toggle);
+        if tab == Tab::Symbols {
+            cx.simulate_keystrokes("tab tab tab");
+        }
+        cx.simulate_input("example");
+        cx.executor().advance_clock(SYMBOL_DELAY);
+        cx.run_until_parked();
+        let search = picker(&workspace, cx);
+        if tab == Tab::Symbols {
+            assert_eq!(
+                search.read_with(cx, |picker, _| picker.delegate.match_count()),
+                count
+            );
+            cx.simulate_keystrokes("down");
+        } else {
+            // Skip the file group and select the fifth symbol, about to move to sixth.
+            cx.simulate_keystrokes("down down down down down down down down down down");
+        }
+        replies
+            .try_recv()
+            .expect("slow request")
+            .send(())
+            .expect("reply");
+        cx.run_until_parked();
+        search.read_with(cx, |picker, cx| {
+            let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+                panic!("expected a selected symbol");
+            };
+            assert_eq!(symbol.name, expected);
+        });
+        cx.simulate_keystrokes("enter");
+        assert_opened_example(&workspace, cx);
+    }
+}
+
+#[gpui::test]
+async fn deferred_symbols_with_same_name_keep_their_identity(cx: &mut TestAppContext) {
+    let (workspace, fast, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![
+            deferred_symbol("new", Some("A"), lsp::SymbolKind::FUNCTION),
+            deferred_symbol("new", Some("B"), lsp::SymbolKind::FUNCTION),
+            deferred_symbol("new", Some("A"), lsp::SymbolKind::STRUCT),
+        ])))
+    });
+    let (sender, mut replies) = mpsc::unbounded();
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        sender.unbounded_send(reply).expect("record slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![
+                deferred_symbol("new", Some("A"), lsp::SymbolKind::FUNCTION),
+                deferred_symbol("newer", Some("C"), lsp::SymbolKind::FUNCTION),
+            ])))
+        }
+    });
+    cx.dispatch_action(Toggle);
+    let search = picker(&workspace, cx);
+    search.update_in(cx, |picker, window, cx| {
+        picker.delegate.set_tab(Tab::Symbols, window, cx);
+    });
+    cx.simulate_input("new");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    let (symbols, target_index) = search.read_with(cx, |picker, cx| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.tab, Tab::Symbols);
+        assert_eq!(delegate.match_count(), 3);
+        let source = &delegate
+            .symbols
+            .as_ref()
+            .expect("symbols picker")
+            .0
+            .read(cx)
+            .delegate;
+        let symbols = (0..source.match_count())
+            .filter_map(|index| source.symbol_for_match(index).cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(symbols.len(), 3);
+        let target_index = symbols
+            .iter()
+            .rposition(|symbol| symbol.name == "new")
+            .expect("same-named deferred symbol");
+        (symbols, target_index)
+    });
+    for symbol in &symbols {
+        assert!(symbol.range().is_none());
+        assert_eq!(symbol.name, "new");
+        assert_eq!(symbol.path, symbols[0].path);
+    }
+    for left in 0..symbols.len() {
+        for right in left + 1..symbols.len() {
+            assert!(!same_symbol(&symbols[left], &symbols[right]));
+            assert!(
+                PreviewTarget::Symbol(symbols[left].clone())
+                    != PreviewTarget::Symbol(symbols[right].clone())
+            );
+        }
+    }
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(0, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, cx| {
+        assert!(picker.delegate.try_get_preview_data_for_match(cx).is_some());
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(1, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, cx| {
+        assert!(picker.delegate.try_get_preview_data_for_match(cx).is_some());
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(target_index, None, true, window, cx);
+    });
+    let selected = search.read_with(cx, |picker, cx| {
+        let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+            panic!("expected a selected symbol");
+        };
+        symbol
+    });
+    replies
+        .try_recv()
+        .expect("slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, cx| {
+        let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+            panic!("expected a selected symbol");
+        };
+        assert!(same_symbol(&symbol, &selected));
+        assert_eq!(symbol.container_name, selected.container_name);
+        assert_eq!(symbol.kind, selected.kind);
+
+        let source = &picker
+            .delegate
+            .symbols
+            .as_ref()
+            .expect("symbols picker")
+            .0
+            .read(cx)
+            .delegate;
+        let same_container_symbols = (0..source.match_count())
+            .filter_map(|index| source.symbol_for_match(index).cloned())
+            .filter(|symbol| {
+                symbol.name == "new"
+                    && symbol.container_name.as_deref() == Some("A")
+                    && symbol.kind == SymbolKind::Function
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(same_container_symbols.len(), 2);
+        assert_ne!(
+            same_container_symbols[0].source_language_server_id,
+            same_container_symbols[1].source_language_server_id
+        );
+        assert!(!same_symbol(
+            &same_container_symbols[0],
+            &same_container_symbols[1]
+        ));
+        assert!(
+            PreviewTarget::Symbol(same_container_symbols[0].clone())
+                != PreviewTarget::Symbol(same_container_symbols[1].clone())
+        );
+    });
+}
+
+#[gpui::test]
+async fn source_update_drops_stale_pinned_symbol(cx: &mut TestAppContext) {
+    let (workspace, fast, (mut first_slow, mut second_slow), cx) =
+        setup_with_servers(cx, |languages| {
+            (
+                languages.register_fake_lsp("Rust", symbol_server("slow1")),
+                languages.register_fake_lsp("Rust", symbol_server("slow2")),
+            )
+        })
+        .await;
+    let slow1 = first_slow.next().await.expect("second Rust server");
+    let slow2 = second_slow.next().await.expect("third Rust server");
+    fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        let symbols = (5..100)
+            .map(|index| symbol(&format!("item{index:02}"), lsp::SymbolKind::FUNCTION))
+            .collect::<Vec<_>>();
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+    });
+    let (first_sender, mut first_replies) = mpsc::unbounded();
+    slow1.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        first_sender
+            .unbounded_send(reply)
+            .expect("record first slow request");
+        async move {
+            wait.await?;
+            let symbols = (0..5)
+                .map(|index| symbol(&format!("item{index:02}"), lsp::SymbolKind::FUNCTION))
+                .collect::<Vec<_>>();
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+        }
+    });
+    let (second_sender, mut second_replies) = mpsc::unbounded();
+    slow2.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        second_sender
+            .unbounded_send(reply)
+            .expect("record second slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "item0",
+                lsp::SymbolKind::FUNCTION,
+            )])))
+        }
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_input("item");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    let search = picker(&workspace, cx);
+    let target_row = search.read_with(cx, |picker, cx| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.tab, Tab::All);
+        assert_eq!(delegate.symbol_results.count, 95);
+        let symbols = &delegate.symbols.as_ref().expect("symbols picker").0;
+        delegate
+            .rows
+            .iter()
+            .position(|row| match row {
+                Row::Symbol(index) => symbols
+                    .read(cx)
+                    .delegate
+                    .symbol_for_match(*index)
+                    .is_some_and(|symbol| symbol.name == "item05"),
+                _ => false,
+            })
+            .expect("target symbol row")
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(target_row, None, true, window, cx);
+    });
+    first_replies
+        .try_recv()
+        .expect("first slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, _| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.symbol_results.count, 100);
+        assert!(!delegate.rows.contains(&Row::Symbol(GROUP_LIMIT - 1)));
+        assert!(delegate.rows.contains(&Row::Symbol(GROUP_LIMIT)));
+    });
+
+    let non_symbol_row = search.read_with(cx, |picker, _| {
+        picker
+            .delegate
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::More(..)))
+            .expect("show all row")
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(non_symbol_row, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, _| {
+        assert!(picker.delegate.selected_symbol.is_none());
+        assert!(picker.delegate.has_pinned_symbol());
+    });
+    second_replies
+        .try_recv()
+        .expect("second slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, _| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.symbol_results.count, 100);
+        assert!(!delegate.has_pinned_symbol());
+        assert!(delegate.rows.contains(&Row::Symbol(GROUP_LIMIT - 1)));
+    });
 }
 
 #[gpui::test]
@@ -151,7 +577,7 @@ async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
         }
         assert_eq!(
             rows.get(6),
-            Some(&Row::More(Tab::Files, "Show all 6 files".into()))
+            Some(&Row::More(Tab::Files, "Show all 7 files".into()))
         );
         assert_eq!(
             rows.get(13),
@@ -161,7 +587,7 @@ async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down down down down down enter");
     picker.read_with(cx, |picker, cx| {
         assert_eq!(picker.delegate.tab, Tab::Files);
-        assert_eq!(picker.delegate.match_count(), 6);
+        assert_eq!(picker.delegate.match_count(), 7);
         assert_eq!(picker.query(cx), "e");
     });
     for (key, tab) in [

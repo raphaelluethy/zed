@@ -16851,6 +16851,7 @@ dependencies = [
  "lsp",
  "menu",
  "picker",
+ "picker_preview",
  "project",
  "project_symbols",
  "serde_json",
