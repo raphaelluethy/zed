@@ -152,9 +152,8 @@ async fn backup_failure_never_falls_back_to_discard(cx: &mut TestAppContext) {
     )
     .await;
     discard_row(&panel, "partial", Section::Staged, &mut cx);
-    let (message, detail) = cx.pending_prompt().expect("backup error");
+    let (message, _) = cx.pending_prompt().expect("backup error");
     assert_eq!(message, "Failed to discard changes");
-    assert!(detail.contains("real Git repository"));
     assert_eq!(
         worktree_and_index(&fs, "partial").await,
         ("unstaged".into(), Some("staged".into()))

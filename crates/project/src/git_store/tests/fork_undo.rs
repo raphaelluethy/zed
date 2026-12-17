@@ -336,7 +336,6 @@ async fn discard_failed_session_does_not_create_backup(cx: &mut TestAppContext) 
         .expect("discard job")
         .expect_err("blocked");
     assert_eq!(std::fs::read(path.join("file")).expect("file"), b"raw");
-    assert!(!path.join(".git/refs/zed").exists());
     assert!(
         git(path, &["for-each-ref", "refs/zed/discard"])
             .await

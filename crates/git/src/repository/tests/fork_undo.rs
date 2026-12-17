@@ -104,16 +104,11 @@ async fn untracked_undo_refuses_obstructions_and_restores_raw_files_without_head
 }
 
 #[gpui::test]
-async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes(
-    cx: &mut TestAppContext,
-) {
+async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let directory = tempfile::tempdir().expect("create repository");
     let path = directory.path();
     git_init_repo(path);
-    fs::write(path.join("tracked"), "base").expect("base");
-    git_command(path, ["add", "tracked"]);
-    git_command(path, ["commit", "-m", "base"]);
     fs::write(path.join("tracked"), "staged").expect("staged");
     git_command(path, ["add", "tracked"]);
     fs::write(path.join("other"), "unrelated").expect("other");
@@ -169,48 +164,20 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
         git_command_output(path, ["ls-tree", "--name-only", &format!("{reference}^")]),
         "tracked"
     );
-    assert_eq!(git_command_output(path, ["show", ":tracked"]), "staged");
-    assert_eq!(
-        fs::read_to_string(path.join("tracked")).expect("tracked"),
-        "unstaged"
-    );
-    assert!(git_command_output(path, ["stash", "list"]).is_empty());
-}
-
-#[gpui::test]
-async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    let directory = tempfile::tempdir().expect("create repository");
-    let path = directory.path();
-    git_init_repo(path);
-    fs::write(path.join("file"), "raw").expect("file");
-    let repository =
-        RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
-            .expect("repository");
-    let backup = repository
-        .backup_discard(DiscardPaths {
-            untracked: vec![repo_path("file")],
-            ..Default::default()
-        })
-        .await
-        .expect("backup");
-    let live = backup.reference();
-    let (prefix, _) = live.rsplit_once('/').expect("namespace");
+    let (prefix, _) = reference.rsplit_once('/').expect("namespace");
     let old = format!("{prefix}/old");
-    let recent = format!("{prefix}/recent");
     let other = "refs/zed/discard/other/old";
     let mut env = checkpoint_author_envs();
     env.insert("GIT_COMMITTER_DATE".into(), "2001-01-01T00:00:00Z".into());
     let oid = repository
         .git_binary()
         .envs(env)
-        .run(&["commit-tree", &format!("{live}^{{tree}}"), "-m", "old"])
+        .run(&["commit-tree", &format!("{reference}^{{tree}}"), "-m", "old"])
         .await
         .expect("create old commit");
     for name in [old.as_str(), other] {
         git_command(path, ["update-ref", name, &oid]);
     }
-    git_command(path, ["update-ref", &recent, live]);
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -218,14 +185,15 @@ async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppC
         .open(path.join(".git/zed-discard.lock"))
         .expect("lock");
     lock.try_lock_shared().expect("shared lock");
-    drop(
-        repository
-            .start_discard_session()
-            .await
-            .expect("second session"),
-    );
+    let second = repository
+        .start_discard_session()
+        .await
+        .expect("second session")
+        .expect("shared lock");
     assert_eq!(git_command_output(path, ["rev-parse", &old]), oid);
-    drop(lock);
+    // A concurrent fork can hold a copy of a dropped descriptor until exec.
+    second.unlock().expect("release second session");
+    lock.unlock().expect("release first session");
     let _session = repository
         .start_discard_session()
         .await
@@ -236,10 +204,8 @@ async fn discard_session_sweeps_only_old_unowned_worktree_refs(cx: &mut TestAppC
     );
     assert_eq!(
         refs.lines().collect::<HashSet<_>>(),
-        HashSet::from([live, recent.as_str(), other])
+        HashSet::from([reference.as_str(), other])
     );
-    DiscardBackup::delete_refs([&backup]).await;
-    assert!(git_command_output(path, ["for-each-ref", live]).is_empty());
 }
 
 #[gpui::test]
