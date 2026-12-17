@@ -329,6 +329,7 @@ impl ExtensionLanguageServerProxy for ExtensionHostProxy {
 
 pub trait ExtensionSnippetProxy: Send + Sync + 'static {
     fn register_snippet(&self, path: &PathBuf, snippet_contents: &str) -> Result<()>;
+    fn unregister_snippet(&self, path: &Path);
 }
 
 impl ExtensionSnippetProxy for ExtensionHostProxy {
@@ -338,6 +339,12 @@ impl ExtensionSnippetProxy for ExtensionHostProxy {
         };
 
         proxy.register_snippet(path, snippet_contents)
+    }
+
+    fn unregister_snippet(&self, path: &Path) {
+        if let Some(proxy) = self.snippet_proxy.read().clone() {
+            proxy.unregister_snippet(path);
+        }
     }
 }
 

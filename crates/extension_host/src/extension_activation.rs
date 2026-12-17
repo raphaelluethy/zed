@@ -6,7 +6,19 @@ use collections::{BTreeMap, HashSet};
 use gpui::Context;
 use language::LanguageName;
 use settings::{Settings, SettingsStore};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+impl ExtensionIndexEntry {
+    pub(super) fn snippet_paths(&self, installed_dir: &Path) -> impl Iterator<Item = PathBuf> {
+        self.manifest.snippets.iter().flat_map(move |snippets| {
+            let root = installed_dir.join(self.manifest.id.as_ref());
+            snippets.paths().map(move |path| root.join(path))
+        })
+    }
+}
 
 impl ExtensionStore {
     pub fn wait_for_initial_index(&self) -> impl Future<Output = ()> + use<> {

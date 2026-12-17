@@ -1413,11 +1413,13 @@ impl ExtensionStore {
             }
         }
         let mut grammars_to_remove = Vec::new();
+        let mut snippets_to_remove = Vec::new();
         let mut server_removal_tasks = Vec::with_capacity(extensions_to_unload.len());
         for extension_id in &extensions_to_unload {
             let Some(extension) = old_index.extensions.get(extension_id) else {
                 continue;
             };
+            snippets_to_remove.extend(extension.snippet_paths(&self.installed_dir));
             grammars_to_remove.extend(extension.manifest.grammars.keys().cloned());
             let remove = match new_index.extensions.get(extension_id) {
                 Some(entry) if entry.disabled => {
@@ -1497,6 +1499,7 @@ impl ExtensionStore {
                 })
             }));
         }
+        snippets_to_remove.retain(|path| !snippets_to_add.contains(path));
 
         for (name, entry) in &languages_to_readd {
             let Some(grammar_name) = entry.grammar.clone() else {
@@ -1634,6 +1637,9 @@ impl ExtensionStore {
                                 .log_err();
                         }
 
+                        for path in snippets_to_remove {
+                            proxy.unregister_snippet(&path);
+                        }
                         for snippets_path in &snippets_to_add {
                             match fs
                                 .load(snippets_path)

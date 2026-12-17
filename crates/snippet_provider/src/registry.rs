@@ -59,6 +59,13 @@ impl SnippetRegistry {
         Ok(())
     }
 
+    pub(crate) fn unregister_snippets(&self, file_path: &Path) {
+        self.snippets.write().retain(|_, files| {
+            files.shift_remove(file_path);
+            !files.is_empty()
+        });
+    }
+
     pub fn get_snippets(&self, kind: &SnippetKind) -> Vec<Arc<Snippet>> {
         self.snippets
             .read()
