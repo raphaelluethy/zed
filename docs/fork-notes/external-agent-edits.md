@@ -127,3 +127,12 @@ The fork module `crates/agent_servers/src/acp/external_edits.rs` owns the work.
 The AE1 module `crates/action_log/src/disk_writes.rs` exposes announcement
 tracking and the reload check. AE2 changes no upstream protocol and fixes no
 upstream Zed bug.
+
+## AE3: Enable review in the Settings Editor
+
+- `crates/settings_ui/src/page_data.rs` exposes the existing user setting
+  `agent.review_external_agent_edits` next to **Single File Review**.
+- `docs/src/ai/agent-panel.md` explains how to enable review in the Settings
+  Editor or JSON, which edits qualify, and when Reject can delete a file.
+
+AE3 leaves review off by default and fixes no upstream Zed bug.

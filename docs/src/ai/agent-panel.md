@@ -251,6 +251,27 @@ You can accept or reject each individual change hunk, or the whole set of change
 Edit diffs can also appear inline in individual files with the same
 keep/reject hunk controls as the multi-buffer review pane. This temporarily overrides the buffer's git diff while review is active. Enable it by setting `agent.single_file_review` to `true` in your settings.
 
+#### Review external agent edits {#review-external-agent-edits}
+
+In local projects, you can use the same **Keep** and **Reject** controls for
+edits that [external agents](./external-agents.md) write directly to disk and
+report through the Agent Client Protocol (ACP). **Reject** deletes a file only
+when Zed can verify that the agent created it.
+
+Review is off by default for these edits. Open the Settings Editor
+({#kb zed::OpenSettings}), go to **AI → Agent Configuration**, and turn on
+**Review External Agent Edits**.
+
+Or add this to your `settings.json`:
+
+```json [settings]
+{
+  "agent": {
+    "review_external_agent_edits": true
+  }
+}
+```
+
 ## Terminal Threads {#terminal-threads}
 
 The Agent Panel can host Terminal Threads alongside your agent threads. For opening, closing, notifications, terminal titles, and CLI/TUI-specific setup, see [Terminal Threads](./terminal-threads.md).

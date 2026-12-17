@@ -9400,6 +9400,25 @@ fn ai_page(cx: &App) -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
+                title: "Review External Agent Edits",
+                description: "Review edits that external ACP agents write directly to disk in local projects.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("agent.review_external_agent_edits"),
+                    pick: |settings_content| {
+                        settings_content.agent.as_ref()?.review_external_agent_edits.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent
+                            .get_or_insert_default()
+                            .review_external_agent_edits = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
                 title: "Enable Feedback",
                 description: "Show voting thumbs up/down icon buttons for feedback on agent edits.",
                 field: Box::new(SettingField {
