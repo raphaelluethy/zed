@@ -208,6 +208,61 @@ async fn graph_rebase_drag_previews_before_switching_to_interactive(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn remote_repository_does_not_start_graph_rebase_drag(cx: &mut TestAppContext) {
+    use project::git_store::GitStore;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [base, head] = [1, 2].map(test_oid);
+    let (project, graph, cx) = open_git_graph_with_history(&fs, &[head, base], cx).await;
+    seed_rebase_plan(&fs, base, &[head]);
+    let repo_id = graph.read_with(cx, |graph, _| graph.repo_id);
+    let (client, worktrees, buffers) = project.read_with(cx, |project, _| {
+        (
+            project.client(),
+            project.worktree_store(),
+            project.buffer_store().clone(),
+        )
+    });
+    let server = client::test::FakeServer::for_client(1, &client, cx).await;
+    let upstream = client::AnyProtoClient::from(client.clone());
+    GitStore::init(&upstream);
+    let store = cx.new(|cx| GitStore::remote(&worktrees, buffers, upstream, 1, cx));
+    let _subscription = client
+        .subscribe_to_entity(1)
+        .expect("remote store")
+        .set_entity(&store, &cx.to_async());
+    server.send(client::proto::UpdateRepository {
+        project_id: 1,
+        id: repo_id.0,
+        abs_path: "/project".into(),
+        is_last_update: true,
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    mount_graph(&graph, cx);
+    let commit_count = graph.read_with(cx, |graph, _| graph.graph_data.commits.len());
+    assert_eq!(commit_count, 2);
+    assert!(!store.read_with(cx, |store, _| store.is_local()));
+    graph.update(cx, |graph, cx| {
+        graph.git_store = store;
+        graph.graph_data.max_commit_count = AllCommitCount::FullyLoaded(commit_count);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(graph.read_with(cx, |graph, cx| graph.get_repository(cx).is_some()));
+
+    let start = cx.debug_bounds("rebase-target-0").expect("head").center();
+    let end = cx.debug_bounds("rebase-target-1").expect("target").center();
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(end, Some(MouseButton::Left), Default::default());
+    assert!(!cx.update(|_, cx| cx.has_active_drag()));
+    cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("start-rebase").is_none());
+}
+
+#[gpui::test]
 async fn interactive_rebase_validates_the_plan_and_keeps_rewords_with_commits(
     cx: &mut TestAppContext,
 ) {

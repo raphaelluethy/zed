@@ -83,16 +83,27 @@ fn action_label(action: &RebaseAction) -> &'static str {
     }
 }
 
+fn ensure_no_merge_commits(mode: &Mode, plan: &RebasePlan) -> anyhow::Result<()> {
+    let message = match mode {
+        Mode::Preview => "Rebasing would flatten merges. Choose a range without merge commits.",
+        Mode::Interactive | Mode::Squash(_) => {
+            "Interactive rebase would flatten merges. Choose a range without merge commits."
+        }
+    };
+    anyhow::ensure!(
+        !plan.commits.iter().any(|commit| commit.is_merge),
+        "{message}"
+    );
+    Ok(())
+}
+
 impl InteractiveRebase {
     fn set_plan(&mut self, plan: RebasePlan) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.mode == Mode::Preview || !plan.commits.is_empty(),
             "There are no commits to replay."
         );
-        anyhow::ensure!(
-            !plan.commits.iter().any(|commit| commit.is_merge),
-            "Interactive rebase would flatten merges. Choose a range without merge commits."
-        );
+        ensure_no_merge_commits(&self.mode, &plan)?;
         let mut rows: Vec<_> = plan
             .commits
             .iter()
@@ -405,5 +416,45 @@ impl Render for InteractiveRebase {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan_with_merge() -> RebasePlan {
+        let sha = Oid::from_bytes(&[1; 20]).expect("commit ID");
+        let upstream_oid = Oid::from_bytes(&[2; 20]).expect("upstream commit ID");
+        RebasePlan {
+            upstream: "main".into(),
+            upstream_oid,
+            head: sha,
+            head_ref: "refs/heads/main".into(),
+            checkout: None,
+            commits: [RebaseCommit {
+                sha,
+                subject: "merge".into(),
+                is_merge: true,
+            }]
+            .into(),
+        }
+    }
+
+    #[test]
+    fn merge_plan_error_matches_the_mode() {
+        let plan = plan_with_merge();
+        let preview =
+            ensure_no_merge_commits(&Mode::Preview, &plan).expect_err("preview rejects merges");
+        assert_eq!(
+            preview.to_string(),
+            "Rebasing would flatten merges. Choose a range without merge commits."
+        );
+        let interactive = ensure_no_merge_commits(&Mode::Interactive, &plan)
+            .expect_err("interactive rejects merges");
+        assert_eq!(
+            interactive.to_string(),
+            "Interactive rebase would flatten merges. Choose a range without merge commits."
+        );
     }
 }

@@ -235,6 +235,7 @@ impl ForkRebase for RealGitRepository {
                 .head_ref
                 .strip_prefix("refs/heads/")
                 .context("Expected a local branch")?;
+            anyhow::ensure!(source != "HEAD", "Cannot rebase a branch named HEAD");
             self.rebase_branch(
                 plan.upstream_oid.to_string(),
                 source.to_owned(),
@@ -284,7 +285,9 @@ impl ForkRebase for RealGitRepository {
                         subject.push('\n');
                         if !body.is_empty() {
                             subject.push('\n');
-                            subject.push_str(std::str::from_utf8(body)?);
+                            subject.push_str(std::str::from_utf8(body).with_context(|| {
+                                format!("Commit body of {sha} is not valid UTF-8")
+                            })?);
                         }
                         *action = RebaseAction::Reword(std::mem::take(subject));
                     }
@@ -494,6 +497,7 @@ impl GitBinary {
             let name = reference
                 .strip_prefix("refs/heads/")
                 .context("Drag a local branch or check one out first")?;
+            anyhow::ensure!(name != "HEAD", "Cannot rebase a branch named HEAD");
             ensure_revision_is_not_an_option(name)?;
             self.run_cancellable(&["check-ref-format", reference])
                 .await?;

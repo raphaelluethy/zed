@@ -76,28 +76,30 @@ impl GitGraph {
         cx: &App,
     ) -> Stateful<Div> {
         // The graph and refs columns each share one hitbox across all visible rows.
+        let element = element.when_some(index.filter(|_| decoration.is_none()), |row, index| {
+            row.debug_selector(move || format!("rebase-target-{index}"))
+        });
+        if !self.git_store.read(cx).is_local() {
+            return element;
+        }
         let source = index
             .or(self.hovered_entry_idx)
             .and_then(|row| self.graph_data.commits.get(row));
-        let element = element
-            .when_some(index.filter(|_| decoration.is_none()), |row, index| {
-                row.debug_selector(move || format!("rebase-target-{index}"))
-            })
-            .when_some(source, |element, commit| {
-                let drag = RebaseDrag {
-                    graph: graph.clone(),
-                    repository: self.repo_id,
-                    sha: commit.data.sha,
-                    decoration,
-                    offset: Point::default(),
-                };
-                element.on_drag(drag, |drag, offset, _, cx| {
-                    cx.new(|_| RebaseDrag {
-                        offset,
-                        ..drag.clone()
-                    })
+        let element = element.when_some(source, |element, commit| {
+            let drag = RebaseDrag {
+                graph: graph.clone(),
+                repository: self.repo_id,
+                sha: commit.data.sha,
+                decoration,
+                offset: Point::default(),
+            };
+            element.on_drag(drag, |drag, offset, _, cx| {
+                cx.new(|_| RebaseDrag {
+                    offset,
+                    ..drag.clone()
                 })
-            });
+            })
+        });
         if !cx.has_active_drag() {
             return element;
         }

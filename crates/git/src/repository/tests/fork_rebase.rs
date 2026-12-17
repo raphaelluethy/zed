@@ -190,6 +190,31 @@ async fn graph_rebase_checks_row_ancestry_and_rejects_stale_sources(cx: &mut Tes
 }
 
 #[gpui::test]
+async fn graph_rebase_rejects_a_branch_named_head(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let oid = |name| {
+        git_command_output(path, ["rev-parse", name])
+            .parse::<Oid>()
+            .expect("revision")
+    };
+    let (main, topic) = (oid("main"), oid("topic"));
+    git_command(path, ["update-ref", "refs/heads/HEAD", &topic.to_string()]);
+    let error = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/HEAD".into()))
+        .await
+        .expect_err("branch named HEAD");
+    assert!(error.to_string().contains("HEAD"), "{error:#}");
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(oid("HEAD"), main);
+    assert_eq!(oid("refs/heads/HEAD"), topic);
+}
+
+#[gpui::test]
 async fn graph_rebase_refuses_to_leave_detached_commits(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
@@ -283,6 +308,37 @@ async fn reword_byte_limits_apply_before_git_starts(cx: &mut TestAppContext) {
     assert!(error.to_string().contains("Reword message for"));
     assert!(!trace.exists());
     assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_identifies_the_commit_with_an_invalid_utf8_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let tree = git_command_output(path, ["rev-parse", "HEAD^{tree}"]);
+    let parent = git_command_output(path, ["rev-parse", "HEAD"]);
+    let mut raw_commit = format!(
+        "tree {tree}\nparent {parent}\nauthor Test <test@zed.dev> 1000000000 +0000\n\
+         committer Test <test@zed.dev> 1000000000 +0000\n\nOriginal\n\nbody "
+    )
+    .into_bytes();
+    raw_commit.extend_from_slice(b"\xff bytes\n");
+    fs::write(path.join(".git/raw-commit"), raw_commit).expect("write raw commit");
+    let sha = git_command_output(
+        path,
+        ["hash-object", "-t", "commit", "-w", ".git/raw-commit"],
+    );
+    git_command(path, ["reset", "--hard", &sha]);
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::RewordSubject("New".into()))];
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("invalid UTF-8 body");
+    assert!(
+        format!("{error:#}").contains(&format!("Commit body of {sha} is not valid UTF-8")),
+        "{error:#}"
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), sha);
 }
 
 #[gpui::test]
