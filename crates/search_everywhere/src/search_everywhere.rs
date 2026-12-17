@@ -414,11 +414,15 @@ impl SearchDelegate {
         let rebuild = previous.count != results.count || picker.delegate.tab == Tab::Types;
         *previous = results;
         if rebuild {
+            let was_moved = picker.delegate.selection_moved;
             let selected = picker.delegate.rebuild(cx);
             if picker.delegate.selection_moved {
                 picker.set_selected_index(selected, None, true, window, cx);
             } else {
                 picker.delegate.selected = selected;
+                if was_moved {
+                    picker.scroll_to_item_index(0);
+                }
             }
         }
         if let Some(secondary) = picker.delegate.pending_confirm.take() {

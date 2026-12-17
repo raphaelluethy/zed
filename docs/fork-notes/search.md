@@ -81,6 +81,9 @@ Check these upstream files when syncing. Counts include tests:
   the visible input drops the symbols picker. `src/detached.rs` tracks the
   latest request through cancellation and clears stale results on failure.
   SE4 should move both `block_on` calls in `filter` off the foreground thread.
+- `crates/picker/src/picker.rs` makes `scroll_to_item_index` public (one
+  line). When live results remove the selected row, Search Everywhere scrolls
+  back to the top without marking the selection as moved.
 - `assets/keymaps/default-linux.json` (eight lines),
   `assets/keymaps/default-macos.json` and `assets/keymaps/default-windows.json`
   (nine each) bind double `Shift` in Workspace and tab navigation inside
