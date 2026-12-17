@@ -238,7 +238,12 @@ impl PullRequestView {
         cx.subscribe(&session.accounts, |view, _, event: &Switched, cx| {
             if view.session.target.origin == event.origin && view.session.login != event.login {
                 view.request = Task::ready(());
-                view.submitting = None;
+                if view.composer.is_none() {
+                    view.submitting = None;
+                    view.message = None;
+                } else if view.submitting.is_some() {
+                    view.message = Some(format!("Submitting as {}…", view.session.login).into());
+                }
                 view.changes = None;
                 view.editor = None;
                 if let Some((_, Some(input))) = &view.composer {
@@ -429,6 +434,9 @@ impl Render for PullRequestView {
                         .clone()
                         .unwrap_or_else(|| "Loading pull request…".into()),
                 ))
+                .when_some(self.message.clone(), |this, message| {
+                    this.child(Label::new(message))
+                })
                 .children(draft);
         };
         let detail = &changes.detail;

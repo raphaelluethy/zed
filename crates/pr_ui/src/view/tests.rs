@@ -73,11 +73,24 @@ async fn only_comment_on_diff_lines_and_context(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
     let reads = Arc::new(AtomicUsize::default());
+    let writes = Arc::new(AtomicUsize::default());
+    let response_gate = Arc::new(async_lock::Semaphore::new(0));
     let client = FakeHttpClient::create({
         let reads = reads.clone();
+        let writes = writes.clone();
+        let response_gate = response_gate.clone();
         move |request| {
             let reads = reads.clone();
+            let writes = writes.clone();
+            let response_gate = response_gate.clone();
             async move {
+                if request.method() == "POST" {
+                    assert_eq!(request.uri().path(), "/repos/org/app/pulls/5/reviews");
+                    assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer sample");
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    let _permit = response_gate.acquire().await;
+                    return Ok(Response::new(AsyncBody::from("{}")));
+                }
                 assert_eq!(request.method(), "GET");
                 let mut response = Response::builder();
                 let path = request.uri().path().trim_start_matches("/repos/org/app/");
@@ -200,6 +213,8 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.simulate_input("Review draft");
+    view.update_in(cx, PullRequestView::submit);
+    cx.run_until_parked();
     connect(&panel, "work", cx);
     view.read_with(cx, |view, cx| {
         let Some((_, Some(draft))) = &view.composer else {
@@ -208,4 +223,12 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
         assert!(draft.read(cx).read_only(cx));
         assert_eq!(draft.read(cx).text(cx), "Review draft");
     });
+    response_gate.add_permits(1);
+    cx.run_until_parked();
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        view.read_with(cx, |view, _| view.message.clone())
+            .as_deref(),
+        Some("Submitted as alice")
+    );
 }

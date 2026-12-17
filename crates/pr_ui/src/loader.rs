@@ -128,6 +128,19 @@ impl Target {
             )
         });
         let switching = choice.is_some();
+        let adding = matches!(choice, Some(Choice::Token(_)));
+        let read_token = async |login: &str, cx: &AsyncApp| {
+            let stored = credentials
+                .read_credentials(&self.credential_key(login), cx)
+                .await
+                .context("Could not read the personal access token")?;
+            anyhow::Ok(
+                stored
+                    .map(|(_, bytes)| String::from_utf8(bytes).map(Zeroizing::new))
+                    .transpose()?
+                    .filter(|token| !token.trim().is_empty()),
+            )
+        };
         let (selected, new_token) = if let Some(Choice::Token(token)) = choice {
             let (login, token) = cx
                 .background_spawn({
@@ -153,12 +166,14 @@ impl Target {
                 .context("Could not save the personal access token")?;
             (Some(login), Some(token))
         } else if let Some(Choice::Login(login)) = choice {
-            (Some(login), None)
+            let token = read_token(&login, cx)
+                .await?
+                .context("Missing personal access token. Reconnect this account.")?;
+            (Some(login), Some(token))
         } else {
             (current, None)
         };
         let origin = self.origin.clone();
-        let adding = new_token.is_some();
         let updates = cx.update(|cx| cx.default_global::<AccountUpdates>().0.clone());
         let logins = cx
             .background_spawn(async move {
@@ -219,17 +234,9 @@ impl Target {
         let token = if let Some(token) = new_token {
             token
         } else {
-            let Some((_, token)) = credentials
-                .read_credentials(&self.credential_key(&login), cx)
-                .await
-                .context("Could not read the personal access token")?
-            else {
+            let Some(token) = read_token(&login, cx).await? else {
                 return Ok(None);
             };
-            let token = Zeroizing::new(String::from_utf8(token)?);
-            if token.trim().is_empty() {
-                return Ok(None);
-            }
             token
         };
         Ok(Some(Session {

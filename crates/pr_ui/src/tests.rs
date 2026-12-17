@@ -591,6 +591,22 @@ async fn restores_the_selected_host_account_per_workspace(cx: &mut TestAppContex
     multi.update_in(cx, |multi, window, cx| {
         multi.activate(workspace.clone(), None, window, cx)
     });
+    cx.run_until_parked();
+    add_repository(&workspace, REMOTE, cx).await;
+    let sibling = panel
+        .read_with(cx, |panel, _| panel.sections.last().cloned())
+        .expect("other repository");
+    loader.update(cx, |loader, cx| {
+        loader.refresh(
+            Some((
+                &"https://github.com".into(),
+                Choice::Login("missing".into()),
+            )),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(visible_to(&sibling, cx), "bob");
     let restored = workspace.update_in(cx, |workspace, window, cx| {
         workspace.remove_panel(&panel, window, cx);
         let panel = PullRequestPanel::new(workspace, cx);

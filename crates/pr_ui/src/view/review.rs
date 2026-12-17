@@ -85,7 +85,7 @@ impl PullRequestView {
         }
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some((action, input)), Some(changes), None) =
             (&self.composer, &self.changes, &self.submitting)
         else {
@@ -126,6 +126,11 @@ impl PullRequestView {
                     view.submitting = None;
                     match result {
                         Err(error) => view.message = Some(error.to_string().into()),
+                        Ok(_) if view.changes.is_none() => {
+                            view.composer = None;
+                            view.message =
+                                Some(format!("Submitted as {}", view.session.login).into());
+                        }
                         Ok(refresh) => {
                             view.composer = None;
                             view.message = Some(match refresh {
