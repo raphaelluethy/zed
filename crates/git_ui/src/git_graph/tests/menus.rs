@@ -110,6 +110,74 @@ async fn commit_menu_checks_out_detached(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn interactive_rebase_validates_the_plan_and_keeps_rewords_with_commits(
+    cx: &mut TestAppContext,
+) {
+    use git::repository::{RebaseAction, RebaseCommit, RebasePlan};
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let [base, first, other, head] = [1, 2, 3, 4].map(test_oid);
+    let (_project, graph, cx) =
+        open_git_graph_with_history(&fs, &[head, other, first, base], cx).await;
+    let path = Path::new("/project/.git");
+    fs.set_branch_name(path, Some("main"));
+    fs.with_git_state(path, false, |state| {
+        state.fork_operations.rebase_plan = Some(RebasePlan {
+            upstream: base.to_string(),
+            upstream_oid: base,
+            head,
+            head_ref: "refs/heads/main".into(),
+            commits: [first, head]
+                .map(|sha| RebaseCommit {
+                    sha,
+                    subject: "Old".into(),
+                    is_merge: false,
+                })
+                .into(),
+        });
+    })
+    .expect("plan");
+    mount_graph(&graph, cx);
+    graph.update_in(cx, |graph, window, cx| {
+        graph.deploy_entry_context_menu(point(px(20.), px(20.)), 3, None, window, cx);
+    });
+    cx.run_until_parked();
+    let click = |selector, cx: &mut gpui::VisualTestContext| {
+        let bounds = cx.debug_bounds(selector).expect(selector);
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    };
+    click("MENU_ITEM-Interactive Rebase onto This Commit…", cx);
+    let row = cx.debug_bounds("rebase-row-0").expect("oldest");
+    let action = point(row.left() + px(28.), row.center().y);
+    cx.simulate_click(action, Default::default());
+    click("MENU_ITEM-Fixup", cx);
+    click("start-rebase", cx);
+    fs.with_git_state(path, false, |state| {
+        assert!(state.fork_operations.started.is_empty())
+    })
+    .expect("no write");
+    cx.simulate_click(action, Default::default());
+    click("MENU_ITEM-Reword", cx);
+    cx.simulate_input("New message");
+    cx.simulate_click(
+        point(row.right() - px(18.), row.center().y),
+        Default::default(),
+    );
+    click("start-rebase", cx);
+    fs.with_git_state(path, false, |state| {
+        assert_eq!(
+            state.fork_operations.rebase_actions,
+            [
+                (head, RebaseAction::Pick),
+                (first, RebaseAction::RewordSubject("New message".into()))
+            ]
+        );
+    })
+    .expect("submitted plan");
+}
+
+#[gpui::test]
 async fn hard_reset_and_drop_name_the_branch_and_require_confirmation(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());

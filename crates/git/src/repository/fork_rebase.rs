@@ -40,10 +40,25 @@ pub struct RebaseCommit {
 pub enum RebaseAction {
     Pick,
     Reword(String),
+    RewordSubject(String),
     Edit,
     Squash,
     Fixup,
     Drop,
+}
+
+fn reword_too_large(sha: Oid) -> anyhow::Error {
+    anyhow::anyhow!("Reword message for {sha} exceeds {MAX_REWORD_MESSAGE_BYTES} bytes")
+}
+
+fn validate_reword_size(sha: Oid, bytes: usize, total: &mut usize) -> Result<()> {
+    anyhow::ensure!(bytes <= MAX_REWORD_MESSAGE_BYTES, reword_too_large(sha));
+    *total += bytes;
+    anyhow::ensure!(
+        *total <= MAX_TOTAL_REWORD_BYTES,
+        "Combined reword messages exceed {MAX_TOTAL_REWORD_BYTES} bytes at {sha}"
+    );
+    Ok(())
 }
 
 impl RebasePlan {
@@ -69,16 +84,8 @@ impl RebasePlan {
                         "Cannot squash or fix up without a previous commit"
                     );
                 }
-                RebaseAction::Reword(message) => {
-                    anyhow::ensure!(
-                        message.len() <= MAX_REWORD_MESSAGE_BYTES,
-                        "Reword message for {sha} exceeds {MAX_REWORD_MESSAGE_BYTES} bytes"
-                    );
-                    total_bytes += message.len();
-                    anyhow::ensure!(
-                        total_bytes <= MAX_TOTAL_REWORD_BYTES,
-                        "Combined reword messages exceed {MAX_TOTAL_REWORD_BYTES} bytes at {sha}"
-                    );
+                RebaseAction::Reword(message) | RebaseAction::RewordSubject(message) => {
+                    validate_reword_size(*sha, message.len(), &mut total_bytes)?;
                     anyhow::ensure!(
                         !message.trim().is_empty() && !message.contains('\0'),
                         "Invalid reword message for {sha}"
@@ -157,7 +164,7 @@ impl ForkRebase for RealGitRepository {
     fn rebase_interactive(
         &self,
         plan: RebasePlan,
-        actions: Vec<(Oid, RebaseAction)>,
+        mut actions: Vec<(Oid, RebaseAction)>,
         environment: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<OperationOutcome>> {
         let git = self.git_binary_in_worktree();
@@ -165,6 +172,42 @@ impl ForkRebase for RealGitRepository {
             .spawn(async move {
                 let git = git?.envs(Arc::unwrap_or_clone(environment));
                 plan.validate_actions(&actions)?;
+                let mut total_bytes = 0;
+                for (sha, action) in &mut actions {
+                    if let RebaseAction::RewordSubject(subject) = action {
+                        let revision = sha.to_string();
+                        ensure_revision_is_not_an_option(&revision)?;
+                        let output = git
+                            .read_rev_list(
+                                &[
+                                    "--max-count=1",
+                                    "--format=%b%x00",
+                                    "--encoding=UTF-8",
+                                    &revision,
+                                    "--",
+                                ],
+                                MAX_REWORD_MESSAGE_BYTES as u64,
+                            )
+                            .await
+                            .map_err(|error| match error.downcast_ref::<RebasePlanTooLarge>() {
+                                Some(RebasePlanTooLarge::Bytes { .. }) => reword_too_large(*sha),
+                                _ => error
+                                    .context(format!("Cannot read the body of {sha} for reword")),
+                            })?;
+                        let body = output
+                            .strip_suffix(b"\0\n")
+                            .context("Missing commit body")?;
+                        subject.push('\n');
+                        if !body.is_empty() {
+                            subject.push('\n');
+                            subject.push_str(std::str::from_utf8(body)?);
+                        }
+                        *action = RebaseAction::Reword(std::mem::take(subject));
+                    }
+                    if let RebaseAction::Reword(message) = action {
+                        validate_reword_size(*sha, message.len(), &mut total_bytes)?;
+                    }
+                }
                 let merge_state = git.git_directory.join(crate::REBASE_MERGE_DIR);
                 let apply_state = git.git_directory.join(crate::REBASE_APPLY_DIR);
                 anyhow::ensure!(
@@ -233,7 +276,7 @@ impl ForkRebase for RealGitRepository {
                         .log_err()
                         .is_some_and(|onto| onto.trim_end() == upstream)
                 {
-                    if let Err(error) = git.run_cancellable(&["rebase", "--abort"]).await {
+                    if let Err(error) = git.abort_operation(GitOperation::Rebase).await {
                         return result.context(format!("Abort failed: {error:#}")).context(
                             "Git rejected the rebase plan and Zed could not abort it. \
                              Abort the rebase before doing anything else. \
@@ -257,6 +300,7 @@ fn write_todo(directory: &Path, run: Uuid, actions: Vec<(Oid, RebaseAction)>) ->
             RebaseAction::Squash => "squash",
             RebaseAction::Fixup => "fixup",
             RebaseAction::Drop => "drop",
+            RebaseAction::RewordSubject(_) => bail!("Missing reword message for {sha}"),
             RebaseAction::Reword(message) => {
                 fs::write(directory.join(sha.to_string()), message)?;
                 // Skip and empty picks still run the next exec. Never amend their predecessor.
@@ -351,42 +395,19 @@ impl GitBinary {
         let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream).await?;
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
-        let mut child = self
-            .build_command(&[
-                "rev-list",
-                "--reverse",
-                "--topo-order",
-                &format!("--max-count={}", max_commits + 1),
-                "--no-commit-header",
-                "--format=%H%x00%P%x00%s%x00",
-                &range,
-                "--",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child.stdout.take().context("git rev-list has no stdout")?;
-        let stderr = child.stderr.take().context("git rev-list has no stderr")?;
-        let read_plan = async {
-            let mut bytes = Vec::new();
-            stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= max_bytes,
-                RebasePlanTooLarge::Bytes { limit: max_bytes }
-            );
-            anyhow::Ok(bytes)
-        };
-        let (bytes, diagnostic, status) =
-            futures::try_join!(read_plan, read_diagnostic(stderr), async {
-                child.status().await.context("waiting for git rev-list")
-            })?;
-        anyhow::ensure!(
-            status.success(),
-            "git rev-list failed ({status}): {}",
-            String::from_utf8_lossy(&diagnostic)
-        );
+        let bytes = self
+            .read_rev_list(
+                &[
+                    "--reverse",
+                    "--topo-order",
+                    &format!("--max-count={}", max_commits + 1),
+                    "--format=%H%x00%P%x00%s%x00",
+                    &range,
+                    "--",
+                ],
+                max_bytes,
+            )
+            .await?;
         let output = decode_git_output(bytes);
         let mut commits = Vec::new();
         for record in output.split_terminator("\0\n") {
@@ -409,5 +430,37 @@ impl GitBinary {
             head_ref,
             commits: commits.into(),
         })
+    }
+
+    async fn read_rev_list(&self, arguments: &[&str], max_bytes: u64) -> Result<Vec<u8>> {
+        let mut child = self
+            .build_command(&["rev-list", "--no-commit-header"])
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().context("git rev-list has no stdout")?;
+        let stderr = child.stderr.take().context("git rev-list has no stderr")?;
+        let read_output = async {
+            let mut bytes = Vec::new();
+            stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= max_bytes,
+                RebasePlanTooLarge::Bytes { limit: max_bytes }
+            );
+            anyhow::Ok(bytes)
+        };
+        let (bytes, diagnostic, status) =
+            futures::try_join!(read_output, read_diagnostic(stderr), async {
+                child.status().await.context("waiting for git rev-list")
+            })?;
+        anyhow::ensure!(
+            status.success(),
+            "git rev-list failed ({status}): {}",
+            String::from_utf8_lossy(&diagnostic)
+        );
+        Ok(bytes)
     }
 }

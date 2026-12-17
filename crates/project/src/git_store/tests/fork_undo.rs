@@ -574,6 +574,40 @@ async fn undo_branch_delete_restores_tracking_and_local_settings(cx: &mut TestAp
 }
 
 #[gpui::test]
+async fn undo_interactive_rebase_after_amending_an_edit(cx: &mut TestAppContext) {
+    use git::repository::RebaseAction;
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    let plan = repository
+        .read_with(cx, |repo, cx| repo.rebase_plan("HEAD^".into(), cx))
+        .await
+        .expect("plan");
+    let actions = vec![(plan.head, RebaseAction::Edit)];
+    let stopped = record(
+        &repository,
+        RecordedOperation::InteractiveRebase(plan, actions),
+        cx,
+    )
+    .await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    git(path, &["commit", "--amend", "-m", "amended"]).await;
+    repository
+        .update(cx, |repo, cx| repo.continue_operation(cx))
+        .await
+        .expect("job")
+        .expect("continue");
+    assert_eq!(git(path, &["log", "-1", "--format=%s"]).await, "amended");
+    let id = stopped.undo.await.expect("undo after edit");
+    repository
+        .update(cx, |repo, cx| repo.undo(Some(id), cx))
+        .await
+        .expect("job")
+        .expect("undo");
+    assert_eq!(git(path, &["rev-parse", "main"]).await, original);
+}
+
+#[gpui::test]
 async fn recorded_rebase_leaves_other_branches_in_place(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();

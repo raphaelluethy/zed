@@ -148,7 +148,10 @@ async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppCon
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
     for subject in ["a", "b"] {
-        git_command(path, ["commit", "--allow-empty", "-m", subject]);
+        git_command(
+            path,
+            ["commit", "--allow-empty", "-m", subject, "-m", "Body"],
+        );
     }
     let git = repository.git_binary_in_worktree().expect("git");
     let oid_length = git_command_output(path, ["rev-parse", "HEAD"]).len() as u64;
@@ -212,6 +215,33 @@ async fn reword_byte_limits_apply_before_git_starts(cx: &mut TestAppContext) {
     assert!(error.to_string().contains("Reword message for"));
     assert!(!trace.exists());
     assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_identifies_the_commit_with_an_oversized_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(
+        path.join(".git/message"),
+        format!("Original\n\n{}", "x".repeat(1024 * 1024)),
+    )
+    .expect("write message");
+    git_command(path, ["commit", "--allow-empty", "-F", ".git/message"]);
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    let sha = plan.head;
+    let actions = vec![(sha, RebaseAction::RewordSubject("New".into()))];
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("oversized body");
+    assert_eq!(
+        format!("{error:#}"),
+        format!("Reword message for {sha} exceeds 1048576 bytes")
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD"]),
+        sha.to_string()
+    );
 }
 
 #[gpui::test]
@@ -344,6 +374,35 @@ async fn interactive_rebase_reorders_combines_drops_and_stops_for_edit(cx: &mut 
         "combine\nfirst\nfix\nlast\nsecond\ntracked"
     );
     assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_replaces_a_wrapped_subject_and_preserves_the_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(
+        path,
+        [
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Fix the thing\nthat broke\n\nBody\n\nDetails",
+        ],
+    );
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    assert_eq!(
+        plan.commits.first().expect("commit").subject.as_str(),
+        "Fix the thing that broke"
+    );
+    let actions = vec![(plan.head, RebaseAction::RewordSubject("New".into()))];
+    repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect("reword");
+    assert_eq!(
+        git_command_output(path, ["log", "-1", "--format=%B"]),
+        "New\n\nBody\n\nDetails"
+    );
 }
 
 #[gpui::test]

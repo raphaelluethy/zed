@@ -4,7 +4,7 @@ use super::*;
 pub use discard::DiscardRefusal;
 use git::repository::{
     DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
-    RebaseAction, RestoreMode, UndoHead,
+    RebaseAction, RebasePlan, RestoreMode, UndoHead,
 };
 
 const MAX_ENTRIES: usize = 50;
@@ -16,6 +16,7 @@ pub enum RecordedOperation {
     DeleteBranch(UndoHead),
     Merge(String),
     Rebase(String),
+    InteractiveRebase(RebasePlan, Vec<(Oid, RebaseAction)>),
     DropCommit(Oid),
     CherryPick(Vec<String>),
     Revert(Vec<String>),
@@ -31,6 +32,7 @@ impl RecordedOperation {
             Self::DeleteBranch(_) => "Delete branch",
             Self::Merge(_) => "Merge",
             Self::Rebase(_) => "Rebase",
+            Self::InteractiveRebase(..) => "Interactive rebase",
             Self::DropCommit(_) => "Drop commit",
             Self::CherryPick(_) => "Cherry-pick",
             Self::Revert(_) => "Revert",
@@ -61,6 +63,9 @@ impl RecordedOperation {
             }
             Self::Merge(branch) => return backend.merge(branch, environment).await,
             Self::Rebase(target) => return backend.rebase(target, environment).await,
+            Self::InteractiveRebase(plan, actions) => {
+                return backend.rebase_interactive(plan, actions, environment).await;
+            }
             Self::DropCommit(sha) => {
                 let plan = backend
                     .rebase_plan(format!("{sha}^"))
@@ -446,7 +451,9 @@ impl Repository {
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
                 let rebase = matches!(
                     operation,
-                    RecordedOperation::Rebase(_) | RecordedOperation::DropCommit(_)
+                    RecordedOperation::Rebase(_)
+                        | RecordedOperation::InteractiveRebase(..)
+                        | RecordedOperation::DropCommit(_)
                 );
                 let outcome = operation.run_single_tip(local, &before).await;
                 let after = backend
@@ -511,7 +518,12 @@ impl Repository {
                 && current.as_ref().is_some_and(|current| {
                     current.operation == stop.operation && current.marker.is_none()
                 });
-            if !sequencer_resume && (current != Some(stop) || head != recorded_head) {
+            // Amending an edit changes detached HEAD while the same rebase step is paused.
+            let amended = stop.operation == GitOperation::Rebase
+                && stop.marker.is_some()
+                && head.reference == "HEAD"
+                && recorded_head.reference == "HEAD";
+            if !sequencer_resume && (current != Some(stop) || (!amended && head != recorded_head)) {
                 log.borrow_mut().pop_back();
                 return job(local).await;
             }

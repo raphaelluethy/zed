@@ -1,0 +1,327 @@
+use super::*;
+use collections::HashMap;
+use git::repository::{OperationOutcome, RebaseAction, RebaseCommit, RebasePlan};
+use gpui::uniform_list;
+use project::git_store::fork_undo::RecordedOperation;
+use std::ops::Range;
+use ui::{Headline, HeadlineSize, PopoverMenu, Tooltip};
+
+pub(super) fn open(
+    workspace: &WeakEntity<Workspace>,
+    repository: &Entity<Repository>,
+    load: Task<anyhow::Result<RebasePlan>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    workspace
+        .update(cx, |workspace, cx| {
+            let handle = cx.weak_entity();
+            workspace.toggle_modal(window, cx, |_, cx| {
+                let task = cx.spawn(async move |this, cx| {
+                    let result = load.await;
+                    this.update(cx, |this: &mut InteractiveRebase, cx| {
+                        this.error = result
+                            .and_then(|plan| this.set_plan(plan))
+                            .err()
+                            .map(|error| error.to_string().into());
+                        cx.notify();
+                    })
+                    .log_err();
+                });
+                InteractiveRebase {
+                    workspace: handle,
+                    repository: repository.clone(),
+                    focus: cx.focus_handle(),
+                    plan: None,
+                    rows: Vec::new(),
+                    editors: HashMap::default(),
+                    error: None,
+                    _load: task,
+                }
+            });
+        })
+        .log_err();
+}
+
+struct InteractiveRebase {
+    workspace: WeakEntity<Workspace>,
+    repository: Entity<Repository>,
+    focus: FocusHandle,
+    plan: Option<RebasePlan>,
+    rows: Vec<(RebaseCommit, RebaseAction)>,
+    editors: HashMap<Oid, Entity<Editor>>,
+    error: Option<SharedString>,
+    _load: Task<()>,
+}
+
+impl ModalView for InteractiveRebase {}
+impl EventEmitter<DismissEvent> for InteractiveRebase {}
+impl Focusable for InteractiveRebase {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+fn action_label(action: &RebaseAction) -> &'static str {
+    match action {
+        RebaseAction::Pick => "Pick",
+        RebaseAction::Reword(_) | RebaseAction::RewordSubject(_) => "Reword",
+        RebaseAction::Edit => "Edit",
+        RebaseAction::Squash => "Squash",
+        RebaseAction::Fixup => "Fixup",
+        RebaseAction::Drop => "Drop",
+    }
+}
+
+impl InteractiveRebase {
+    fn set_plan(&mut self, plan: RebasePlan) -> anyhow::Result<()> {
+        anyhow::ensure!(!plan.commits.is_empty(), "There are no commits to replay.");
+        anyhow::ensure!(
+            !plan.commits.iter().any(|commit| commit.is_merge),
+            "Interactive rebase would flatten merges. Choose a range without merge commits."
+        );
+        self.rows = plan
+            .commits
+            .iter()
+            .cloned()
+            .map(|commit| (commit, RebaseAction::Pick))
+            .collect();
+        self.plan = Some(plan);
+        Ok(())
+    }
+
+    fn set_action(
+        &mut self,
+        index: usize,
+        action: RebaseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((commit, current)) = self.rows.get_mut(index) else {
+            return;
+        };
+        if matches!(action, RebaseAction::RewordSubject(_)) {
+            let editor = self.editors.entry(commit.sha).or_insert_with(|| {
+                cx.new(|cx| {
+                    let mut editor = Editor::single_line(window, cx);
+                    editor.set_text(commit.subject.as_str(), window, cx);
+                    editor.select_all(&Default::default(), window, cx);
+                    editor
+                })
+            });
+            window.focus(&editor.focus_handle(cx), cx);
+        }
+        *current = action;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan) = &self.plan else { return };
+        let actions = self
+            .rows
+            .iter()
+            .map(|(commit, action)| {
+                let action = match action {
+                    RebaseAction::RewordSubject(_) => RebaseAction::RewordSubject(
+                        self.editors
+                            .get(&commit.sha)
+                            .map(|editor| editor.read(cx).text(cx))
+                            .unwrap_or_default(),
+                    ),
+                    other => other.clone(),
+                };
+                (commit.sha, action)
+            })
+            .collect::<Vec<_>>();
+        if let Err(error) = plan.validate_actions(&actions) {
+            self.error = Some(error.to_string().into());
+            cx.notify();
+            return;
+        }
+        let operation = RecordedOperation::InteractiveRebase(plan.clone(), actions);
+        let workspace = self.workspace.clone();
+        let repository = self.repository.clone();
+        let result = undo::run_recorded(workspace.clone(), &repository, operation, cx);
+        cx.emit(DismissEvent);
+        // The repository owns the queued write. Keep its result alive after dismissing the plan.
+        window
+            .spawn(cx, {
+                let workspace = workspace.clone();
+                async move |cx| {
+                    if result.await? == OperationOutcome::Stopped {
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            conflict_resolution::open(workspace, repository, window, cx);
+                        })?;
+                    }
+                    anyhow::Ok(())
+                }
+            })
+            .detach_and_notify_err(workspace, window, cx);
+    }
+
+    fn row(&self, index: usize, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let (commit, action) = self.rows.get(index)?;
+        let modal = cx.weak_entity();
+        let selector = PopoverMenu::new(("action", index))
+            .trigger(
+                Button::new("trigger", action_label(action))
+                    .color(if *action == RebaseAction::Drop {
+                        Color::Error
+                    } else {
+                        Color::Default
+                    })
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+            )
+            .menu(move |window, cx| {
+                Some(ContextMenu::build(window, cx, |mut menu, _, _| {
+                    use RebaseAction::*;
+                    for action in [
+                        Pick,
+                        RewordSubject(String::new()),
+                        Edit,
+                        Squash,
+                        Fixup,
+                        Drop,
+                    ] {
+                        let modal = modal.clone();
+                        menu = menu.entry(action_label(&action), None, move |window, cx| {
+                            modal
+                                .update(cx, |this, cx| {
+                                    this.set_action(index, action.clone(), window, cx)
+                                })
+                                .log_err();
+                        });
+                    }
+                    menu
+                }))
+            });
+        let editor = self
+            .editors
+            .get(&commit.sha)
+            .filter(|_| matches!(action, RebaseAction::RewordSubject(_)));
+        let arrow = |icon, label: &'static str, to: Option<usize>| {
+            IconButton::new(label, icon)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(label))
+                .disabled(to.is_none())
+                .when_some(to, |button, to| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.rows.swap(index, to);
+                        this.error = None;
+                        cx.notify();
+                    }))
+                })
+        };
+        Some(
+            h_flex()
+                .id(("rebase-row", index))
+                .debug_selector(move || format!("rebase-row-{index}"))
+                .w_full()
+                .h(rems(2.25))
+                .px_2()
+                .gap_2()
+                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                .child(div().w(rems(6.)).child(selector))
+                .child(
+                    Label::new(commit.sha.display_short())
+                        .buffer_font(cx)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(div().flex_1().min_w_0().overflow_hidden().map(|cell| {
+                    match editor {
+                        Some(editor) => cell.child(editor.clone()),
+                        None => cell.child(
+                            Label::new(commit.subject.clone())
+                                .truncate()
+                                .when(*action == RebaseAction::Drop, |label| {
+                                    label.strikethrough().color(Color::Muted)
+                                }),
+                        ),
+                    }
+                }))
+                .child(arrow(
+                    IconName::ArrowUp,
+                    "Move Earlier",
+                    index.checked_sub(1),
+                ))
+                .child(arrow(
+                    IconName::ArrowDown,
+                    "Move Later",
+                    (index + 1 < self.rows.len()).then_some(index + 1),
+                )),
+        )
+    }
+}
+
+impl Render for InteractiveRebase {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let height = (window.viewport_size().height * 0.5)
+            .min(window.rem_size() * (2.25 * self.rows.len() as f32));
+        v_flex()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
+            .elevation_2(cx)
+            .w(rems(45.))
+            .max_w(window.viewport_size().width * 0.92)
+            .child(
+                v_flex()
+                    .p_3()
+                    .gap_1()
+                    .child(Headline::new("Interactive Rebase").size(HeadlineSize::XSmall))
+                    .when_some(self.plan.as_ref(), |header, plan| {
+                        let branch = plan.head_ref.trim_start_matches("refs/heads/");
+                        header.child(
+                            Label::new(format!(
+                                "Replay {branch} onto {} · Oldest first",
+                                plan.upstream_oid.display_short()
+                            ))
+                            .truncate()
+                            .color(Color::Muted),
+                        )
+                    }),
+            )
+            .when(self.plan.is_some(), |modal| {
+                modal.child(
+                    uniform_list(
+                        "rebase-plan",
+                        self.rows.len(),
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            range.filter_map(|index| this.row(index, cx)).collect()
+                        }),
+                    )
+                    .w_full()
+                    .h(height)
+                    .border_y_1()
+                    .border_color(cx.theme().colors().border),
+                )
+            })
+            .when_some(self.error.clone(), |modal, error| {
+                modal.child(div().px_3().child(Label::new(error).color(Color::Error)))
+            })
+            .child(
+                h_flex()
+                    .p_3()
+                    .gap_2()
+                    .when(self.plan.is_none() && self.error.is_none(), |footer| {
+                        footer.child(Label::new("Loading commits…").color(Color::Muted))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("cancel", "Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(
+                        div().debug_selector(|| "start-rebase".into()).child(
+                            Button::new("start-rebase", "Start Rebase")
+                                .style(ButtonStyle::Tinted(TintColor::Accent))
+                                .disabled(self.plan.is_none())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.start(window, cx)),
+                                ),
+                        ),
+                    ),
+            )
+    }
+}
