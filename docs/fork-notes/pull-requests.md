@@ -119,7 +119,9 @@ their existing click behavior. `Cargo.lock` records the picker dependency and
 ## PR6: Your pull requests
 
 Each section puts the signed-in author's rows first. When the repository has
-more pages, the loader also queries by author. Visible rows load reviewers
+more pages, the loader also queries by author. On later refreshes the two
+requests run in parallel when a slot is free. GitHub Search omits the head
+SHA, so rows from Search alone have no checks chip. Visible rows load reviewers
 through the same four slots as checks. A refresh reuses up to 100 summaries
 for the same login, pull request number and `updated_at`. No upstream hooks
 changed.

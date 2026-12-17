@@ -135,7 +135,10 @@ async fn add_repository(workspace: &Entity<Workspace>, remote: &str, cx: &mut Vi
 #[gpui::test]
 async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext) {
     let page_two_attempts = AtomicUsize::default();
+    let search_started = Arc::new(async_lock::Semaphore::new(0));
     let client = FakeHttpClient::create(move |request| {
+        let search_started = search_started.clone();
+        let refresh = page_two_attempts.load(Ordering::SeqCst) >= 2;
         let fail = request.uri().query() == Some("page=2")
             && page_two_attempts.fetch_add(1, Ordering::SeqCst) == 0;
         async move {
@@ -145,14 +148,22 @@ async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext
             let mut response = Response::builder();
             let body = match request.uri().path() {
                 "/user" => json!({"login":"alice"}),
+                "/search/issues" if refresh => {
+                    search_started.add_permits(1);
+                    return Ok(response.status(503).body(AsyncBody::empty())?);
+                }
                 "/search/issues" => json!({"items":[],"incomplete_results":false}),
                 "/repos/octo/studio/pulls" => {
                     json!([{"number":9,"title":"Studio","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}])
                 }
                 "/repos/octo/tools/pulls" if request.uri().query() == Some("page=2") => {
-                    json!([{"number":2,"title":"Tools","state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/2"}])
+                    let title = if refresh { "Updated tools" } else { "Tools" };
+                    json!([{"number":2,"title":title,"state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/2"}])
                 }
                 "/repos/octo/tools/pulls" => {
+                    if refresh {
+                        let _permit = search_started.acquire().await;
+                    }
                     response = response.header(
                         header::LINK,
                         "<https://api.github.com/repos/octo/tools/pulls?page=2>; rel=\"next\"",
@@ -202,7 +213,7 @@ async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext
             first.checks.as_ref().map(|(text, _)| text.as_ref()),
             Some("1/2 failed")
         );
-        assert_eq!(second.summary.title, "Tools");
+        assert_eq!(second.summary.title, "Updated tools");
     });
 }
 

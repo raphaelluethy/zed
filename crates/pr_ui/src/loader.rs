@@ -13,6 +13,7 @@ use git_hosting_providers::{Github, Gitlab};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Instant, SharedString, Subscription, Task};
 use project::git_store::Repository;
 use settings::SettingsStore;
+use util::ResultExt as _;
 use zeroize::Zeroizing;
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
@@ -264,6 +265,22 @@ impl Session {
             .provider
             .pull_requests()
             .context("Unsupported host")
+    }
+
+    async fn list(
+        &self,
+        filter: &PullRequestFilter,
+        cursor: Option<&PageCursor>,
+    ) -> Result<Page<PullRequestSummary>> {
+        self.host()?
+            .list_pull_requests(
+                &self.target.remote,
+                filter,
+                cursor,
+                Some(&self.token),
+                self.client.as_ref(),
+            )
+            .await
     }
 
     async fn checks(&self, sha: git::Oid) -> Result<Option<(SharedString, ui::Color)>> {
@@ -663,6 +680,7 @@ impl Loader {
         let source = cx.entity_id();
         let append = cursor.is_some();
         let depth = if append { 1 } else { self.depth };
+        let paged = self.next.is_some() || depth > 1;
         let limits = self.rate_limits.clone();
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = async {
@@ -682,52 +700,41 @@ impl Loader {
                 else {
                     return Ok(None);
                 };
+                // Search has a smaller quota. Only race it with refreshes of known multi-page lists.
+                let author_filter = PullRequestFilter {
+                    author: Some(session.login.clone()),
+                    ..filter.clone()
+                };
+                let search = (!append && paged)
+                    .then(|| limit.try_acquire_arc())
+                    .flatten()
+                    .map(|permit| {
+                        let session = session.clone();
+                        let filter = author_filter.clone();
+                        cx.background_spawn(async move {
+                            let _permit = permit;
+                            session.list(&filter, None).await.log_err()
+                        })
+                    });
                 cx.background_spawn(async move {
-                    let mut page = session
-                        .host()?
-                        .list_pull_requests(
-                            &session.target.remote,
-                            &filter,
-                            cursor.as_ref(),
-                            Some(&session.token),
-                            session.client.as_ref(),
-                        )
-                        .await?;
-                    // On smaller repositories the first page already contains every authored PR.
-                    if !append
-                        && page.next_page.is_some()
-                        && let Ok(own) = session
-                            .host()?
-                            .list_pull_requests(
-                                &session.target.remote,
-                                &PullRequestFilter {
-                                    author: Some(session.login.clone()),
-                                    ..filter.clone()
-                                },
-                                None,
-                                Some(&session.token),
-                                session.client.as_ref(),
-                            )
-                            .await
-                    {
-                        page.items.extend(own.items);
-                    }
+                    let mut page = session.list(&filter, cursor.as_ref()).await?;
+                    let paged = page.next_page.is_some();
                     for _ in 1..depth {
                         let Some(next) = page.next_page.as_ref() else {
                             break;
                         };
-                        let more = session
-                            .host()?
-                            .list_pull_requests(
-                                &session.target.remote,
-                                &filter,
-                                Some(next),
-                                Some(&session.token),
-                                session.client.as_ref(),
-                            )
-                            .await?;
+                        let more = session.list(&filter, Some(next)).await?;
                         page.items.extend(more.items);
                         page.next_page = more.next_page;
+                    }
+                    if !append && paged {
+                        let own = match search {
+                            Some(search) => search.await,
+                            None => session.list(&author_filter, None).await.log_err(),
+                        };
+                        if let Some(own) = own {
+                            page.items.extend(own.items);
+                        }
                     }
                     Ok(Some((session, page)))
                 })
