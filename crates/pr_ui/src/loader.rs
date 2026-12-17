@@ -18,6 +18,40 @@ use zeroize::Zeroizing;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_RATE_LIMITS: usize = 16;
 const ACCOUNTS: &str = "pull_request_panel.accounts";
+const BINDINGS: &str = "pull_request_panel.bindings";
+
+// Two workspaces can add different accounts to the same host concurrently.
+#[derive(Default)]
+struct AccountUpdates(Arc<async_lock::Mutex<()>>);
+impl gpui::Global for AccountUpdates {}
+
+pub(super) enum Choice {
+    Token(Zeroizing<String>),
+    Login(SharedString),
+}
+
+pub(super) struct Accounts {
+    pub workspace: gpui::WeakEntity<workspace::Workspace>,
+    pub hosts: VecDeque<(SharedString, Vec<SharedString>)>,
+}
+
+pub(super) struct Switched {
+    pub origin: SharedString,
+    pub login: SharedString,
+    source: gpui::EntityId,
+}
+
+impl gpui::EventEmitter<Switched> for Accounts {}
+
+impl Accounts {
+    pub fn logins(&self, origin: &SharedString) -> &[SharedString] {
+        self.hosts
+            .iter()
+            .find(|(host, _)| host == origin)
+            .map(|(_, logins)| logins.as_slice())
+            .unwrap_or_default()
+    }
+}
 
 pub(super) struct Target {
     provider: Arc<dyn GitHostingProvider + Send + Sync>,
@@ -64,7 +98,9 @@ impl Target {
 
     async fn connect(
         self: Arc<Self>,
-        new_token: Option<Zeroizing<String>>,
+        choice: Option<Choice>,
+        accounts: Entity<Accounts>,
+        source: gpui::EntityId,
         cx: &mut AsyncApp,
     ) -> Result<Option<Session>> {
         let (credentials, database, client) = cx.update(|cx| {
@@ -74,7 +110,18 @@ impl Target {
                 cx.http_client(),
             )
         });
-        let (login, token) = if let Some(token) = new_token {
+        let (binding, current) = accounts.read_with(cx, |accounts, cx| {
+            let id = accounts
+                .workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).database_id());
+            (
+                id.map(|id| format!("{}:{}", i64::from(id), self.origin)),
+                accounts.logins(&self.origin).first().cloned(),
+            )
+        });
+        let switching = choice.is_some();
+        let (selected, new_token) = if let Some(Choice::Token(token)) = choice {
             let (login, token) = cx
                 .background_spawn({
                     let provider = self.provider.clone();
@@ -85,7 +132,10 @@ impl Target {
                             .context("Unsupported host")?
                             .authenticated_login(Some(&token), client.as_ref())
                             .await?;
-                        ensure!(!login.is_empty(), "Missing account login");
+                        ensure!(
+                            !login.is_empty() && !login.contains(char::is_whitespace),
+                            "Invalid account login"
+                        );
                         anyhow::Ok((login, token))
                     }
                 })
@@ -94,41 +144,90 @@ impl Target {
                 .write_credentials(&self.credential_key(&login), &login, token.as_bytes(), cx)
                 .await
                 .context("Could not save the personal access token")?;
-            database
-                .scoped(ACCOUNTS)
-                .write(self.origin.to_string(), login.to_string())
-                .await
-                .context("Could not save the account login")?;
-            (login, token)
+            (Some(login), Some(token))
+        } else if let Some(Choice::Login(login)) = choice {
+            (Some(login), None)
         } else {
-            let origin = self.origin.clone();
-            let Some(login) = cx
-                .background_spawn(async move { database.scoped(ACCOUNTS).read(&origin) })
-                .await
-                .context("Could not read the account login")?
-            else {
-                return Ok(None);
-            };
+            (current, None)
+        };
+        let origin = self.origin.clone();
+        let adding = new_token.is_some();
+        let updates = cx.update(|cx| cx.default_global::<AccountUpdates>().0.clone());
+        let logins = cx
+            .background_spawn(async move {
+                let _guard = if switching {
+                    Some(updates.lock().await)
+                } else {
+                    None
+                };
+                let names = database.scoped(ACCOUNTS).read(&origin)?.unwrap_or_default();
+                let mut logins = names
+                    .lines()
+                    .map(|name| SharedString::from(name.to_owned()))
+                    .collect::<Vec<_>>();
+                let login = match (selected, &binding) {
+                    (Some(login), _) => Some(login),
+                    (None, Some(key)) => {
+                        database.scoped(BINDINGS).read(key)?.map(SharedString::from)
+                    }
+                    _ => None,
+                };
+                if let Some(login) = login {
+                    if adding && !logins.contains(&login) {
+                        logins.push(login.clone());
+                        database
+                            .scoped(ACCOUNTS)
+                            .write(origin.to_string(), logins.join("\n"))
+                            .await
+                            .context("Could not save the account login")?;
+                    }
+                    if switching && let Some(key) = binding {
+                        database
+                            .scoped(BINDINGS)
+                            .write(key, login.to_string())
+                            .await
+                            .context("Could not save the workspace account")?;
+                    }
+                    logins.retain(|name| name != &login);
+                    logins.insert(0, login);
+                }
+                anyhow::Ok(logins)
+            })
+            .await?;
+        let Some(login) = logins.first().cloned() else {
+            return Ok(None);
+        };
+        accounts.update(cx, |accounts, cx| {
+            accounts.hosts.retain(|(host, _)| host != &self.origin);
+            accounts.hosts.push_front((self.origin.clone(), logins));
+            accounts.hosts.truncate(32);
+            if switching {
+                cx.emit(Switched {
+                    origin: self.origin.clone(),
+                    login: login.clone(),
+                    source,
+                });
+            }
+        });
+        let token = if let Some(token) = new_token {
+            token
+        } else {
             let Some((_, token)) = credentials
                 .read_credentials(&self.credential_key(&login), cx)
                 .await
                 .context("Could not read the personal access token")?
             else {
-                cx.update(|cx| KeyValueStore::global(cx))
-                    .scoped(ACCOUNTS)
-                    .delete(self.origin.to_string())
-                    .await
-                    .context("Could not clear the saved account login")?;
                 return Ok(None);
             };
             let token = Zeroizing::new(String::from_utf8(token)?);
             if token.trim().is_empty() {
                 return Ok(None);
             }
-            (login.into(), token)
+            token
         };
         Ok(Some(Session {
             target: self,
+            accounts,
             login,
             token: Arc::new(token),
             client,
@@ -138,6 +237,7 @@ impl Target {
 
 #[derive(Clone)]
 pub(super) struct Session {
+    pub accounts: Entity<Accounts>,
     pub target: Arc<Target>,
     pub login: SharedString,
     pub token: Arc<Zeroizing<String>>,
@@ -233,6 +333,7 @@ pub(super) enum State {
 }
 
 pub(super) struct Loader {
+    accounts: Entity<Accounts>,
     pub repository: Entity<Repository>,
     limit: Arc<async_lock::Semaphore>,
     pub session: Option<Session>,
@@ -250,8 +351,13 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    pub fn new(repository: Entity<Repository>, limit: Arc<async_lock::Semaphore>) -> Self {
+    pub fn new(
+        repository: Entity<Repository>,
+        limit: Arc<async_lock::Semaphore>,
+        accounts: Entity<Accounts>,
+    ) -> Self {
         Self {
+            accounts,
             repository,
             limit,
             session: None,
@@ -281,6 +387,21 @@ impl Loader {
             self.timer = None;
             self.request = None;
         } else if self.subscriptions.is_empty() {
+            self.subscriptions.push(cx.subscribe(
+                &self.accounts,
+                |this, _, event: &Switched, cx| {
+                    if event.source != cx.entity_id()
+                        && this
+                            .target
+                            .as_ref()
+                            .is_some_and(|target| target.origin == event.origin)
+                    {
+                        this.state = State::Loading;
+                        this.session = None;
+                        this.start_request(None, None, cx);
+                    }
+                },
+            ));
             self.subscriptions
                 .push(cx.observe(&self.repository, |this, _, cx| this.check_remote(cx)));
             self.subscriptions
@@ -347,7 +468,7 @@ impl Loader {
 
     pub fn refresh(
         &mut self,
-        credentials: Option<(&SharedString, Zeroizing<String>)>,
+        credentials: Option<(&SharedString, Choice)>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.subscriptions.is_empty() {
@@ -436,7 +557,7 @@ impl Loader {
 
     fn start_request(
         &mut self,
-        token: Option<Zeroizing<String>>,
+        choice: Option<Choice>,
         cursor: Option<PageCursor>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -457,7 +578,7 @@ impl Loader {
         }
         self.timer = None;
         self.refresh_at = None;
-        if !matches!(self.state, State::Ready(_)) || token.is_some() {
+        if !matches!(self.state, State::Ready(_)) || choice.is_some() {
             self.state = State::Loading;
         }
         let filter = PullRequestFilter {
@@ -465,11 +586,14 @@ impl Loader {
             ..Default::default()
         };
         let limit = self.limit.clone();
+        let accounts = self.accounts.clone();
+        let source = cx.entity_id();
         let append = cursor.is_some();
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let _permit = limit.acquire().await;
-                let Some(session) = target.clone().connect(token, cx).await? else {
+                let Some(session) = target.clone().connect(choice, accounts, source, cx).await?
+                else {
                     return Ok(None);
                 };
                 cx.background_spawn(async move {

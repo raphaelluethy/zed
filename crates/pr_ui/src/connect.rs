@@ -4,7 +4,7 @@ use ui_input::InputField;
 use workspace::ModalView;
 use zeroize::Zeroizing;
 
-use crate::loader::{Loader, State};
+use crate::loader::{Choice, Loader, State};
 
 pub(super) struct ConnectModal {
     loader: Entity<Loader>,
@@ -36,7 +36,7 @@ impl ConnectModal {
         }
         let token = Zeroizing::new(token.trim().to_owned());
         let accepted = self.loader.update(cx, |loader, cx| {
-            loader.refresh(Some((&self.origin, token)), cx)
+            loader.refresh(Some((&self.origin, Choice::Token(token))), cx)
         });
         if !accepted {
             let loader = self.loader.read(cx);

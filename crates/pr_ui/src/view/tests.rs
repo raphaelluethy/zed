@@ -19,6 +19,9 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                 let mut response = Response::builder();
                 let path = request.uri().path().trim_start_matches("/repos/org/app/");
                 let body = match path {
+                    "/user" if request.headers()[header::AUTHORIZATION] == "Bearer work" => {
+                        json!({"login":"bob"})
+                    }
                     "/user" => json!({"login":"alice"}),
                     "pulls" => json!([]),
                     "pulls/5/comments" => json!([
@@ -94,5 +97,18 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
             .map(|(row, _)| row.0)
             .collect::<Vec<_>>();
         assert_eq!(rows, [2], "one thread immediately below line 2");
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.compose(ReviewAction::Approve, window, cx)
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Review draft");
+    connect(&panel, "work", cx);
+    view.read_with(cx, |view, cx| {
+        let Some((_, Some(draft))) = &view.composer else {
+            panic!("lost review draft")
+        };
+        assert!(draft.read(cx).read_only(cx));
+        assert_eq!(draft.read(cx).text(cx), "Review draft");
     });
 }

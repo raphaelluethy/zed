@@ -134,3 +134,12 @@ first, then infers self-hosted instances from hostnames containing `gitlab`.
 Configure a provider for other hostnames or custom ports. Nested namespaces
 form one encoded project ID. `docs/src/git.md` explains how GitLab approvals
 and notes differ from GitHub reviews.
+
+## PR8: Workspace accounts
+
+The panel lists logins by origin in the scoped key-value store. A single PR2a
+login remains the default for workspaces without a selection. Saved workspaces
+bind each origin to a login by workspace database ID. Temporary workspaces
+keep the selection in memory. The panel caches up to 32 origins. Tokens stay
+in the credentials provider under the same origin and login keys as before.
+`docs/src/git.md` describes the account menu and the effect on open tabs.

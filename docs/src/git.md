@@ -364,6 +364,8 @@ Click **Pull Requests** in the status bar or run {#action pull_request_panel::To
 
 Zed stores the token on your computer, even for remote projects. Use **Open**, **Closed** (including merged), or **All** to filter a repository. Click **Load more** for older results. Check counts appear beside visible pull requests. Drag a divider to resize a section or double-click to reset it.
 
+Click your login beside the repository name to switch accounts or choose **Add account…**. Zed remembers your choice for that host in each saved workspace. After switching, you can copy unsent comments from existing tabs. Reopen the pull request to review it with the new account.
+
 The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If the host rate limits requests, the panel waits before retrying.
 
 Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.

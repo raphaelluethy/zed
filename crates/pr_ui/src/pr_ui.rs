@@ -14,14 +14,14 @@ use gpui::{
 use project::git_store::{GitStore, GitStoreEvent};
 use settings::{IntoGpui, PanelSettingsContent, SettingsStore};
 use std::sync::Arc;
-use ui::{Tooltip, prelude::*};
+use ui::{ContextMenu, IconPosition, PopoverMenu, Tooltip, prelude::*};
 use workspace::{
     HideStatusItem, MultiWorkspaceEvent, Panel, Workspace,
     dock::{DockPosition, PanelEvent},
 };
 
 use connect::ConnectModal;
-use loader::{Loader, Row, State};
+use loader::{Accounts, Choice, Loader, Row, State};
 
 actions!(
     pull_request_panel,
@@ -33,6 +33,7 @@ actions!(
 
 pub struct PullRequestPanel {
     workspace: WeakEntity<Workspace>,
+    accounts: Option<Entity<Accounts>>,
     focus_handle: FocusHandle,
     visibility: Vec<Subscription>,
     sections: Vec<Entity<Loader>>,
@@ -139,6 +140,7 @@ impl PullRequestPanel {
         let workspace = cx.weak_entity();
         cx.new(|cx| Self {
             workspace,
+            accounts: None,
             focus_handle: cx.focus_handle(),
             visibility: Vec::new(),
             sections: Vec::new(),
@@ -240,7 +242,13 @@ impl PullRequestPanel {
             false
         });
         for repository in repositories.into_values() {
-            let loader = cx.new(|_| Loader::new(repository, self.limit.clone()));
+            let accounts = self.accounts.get_or_insert_with(|| {
+                cx.new(|_| Accounts {
+                    workspace: self.workspace.clone(),
+                    hosts: Default::default(),
+                })
+            });
+            let loader = cx.new(|_| Loader::new(repository, self.limit.clone(), accounts.clone()));
             cx.observe(&loader, |_, _, cx| cx.notify()).detach();
             self.sections.push(loader);
         }
@@ -265,6 +273,59 @@ impl PullRequestPanel {
                 ConnectModal::new(loader, origin, window, cx)
             });
         });
+    }
+
+    fn account_menu(
+        &self,
+        loader: &Entity<Loader>,
+        origin: SharedString,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let accounts = self.accounts.as_ref()?.clone();
+        let current = accounts.read(cx).logins(&origin).first()?.clone();
+        let panel = cx.weak_entity();
+        let loader = loader.clone();
+        Some(
+            PopoverMenu::new("account-switcher")
+                .trigger(
+                    Button::new("account", current.clone())
+                        .size(ButtonSize::Compact)
+                        .disabled(loader.read(cx).busy())
+                        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall)),
+                )
+                .menu(move |window, cx| {
+                    Some(ContextMenu::build(window, cx, |mut menu, _, cx| {
+                        for login in accounts.read(cx).logins(&origin).iter().cloned() {
+                            let loader = loader.clone();
+                            let origin = origin.clone();
+                            menu = menu.toggleable_entry(
+                                login.clone(),
+                                login == current,
+                                IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    loader.update(cx, |loader, cx| {
+                                        loader.refresh(
+                                            Some((&origin, Choice::Login(login.clone()))),
+                                            cx,
+                                        )
+                                    });
+                                },
+                            );
+                        }
+                        let loader = loader.clone();
+                        let panel = panel.clone();
+                        menu.separator()
+                            .entry("Add account…", None, move |window, cx| {
+                                if let Some(panel) = panel.upgrade() {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.connect(loader.clone(), window, cx)
+                                    });
+                                }
+                            })
+                    }))
+                }),
+        )
     }
 
     fn render_contents(&self, loader: &Entity<Loader>, cx: &Context<Self>) -> AnyElement {
@@ -496,6 +557,7 @@ impl Render for PullRequestPanel {
                                         .truncate()
                                         .flex_1(),
                                 )
+                                .children(self.account_menu(loader, target.origin.clone(), cx))
                                 .child(
                                     IconButton::new("refresh-pull-requests", IconName::RotateCw)
                                         .disabled(state.busy())

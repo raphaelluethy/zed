@@ -16,7 +16,7 @@ use multi_buffer::MultiBuffer;
 use ui::prelude::*;
 use workspace::Item;
 
-use crate::loader::Session;
+use crate::loader::{Session, Switched};
 
 #[derive(Default)]
 struct BlobStore {
@@ -170,6 +170,21 @@ impl PullRequestView {
         cx: &mut Context<Self>,
     ) -> Self {
         let title = format!("{} #{number}", session.target.label).into();
+        // Don't submit a draft under a different identity after switching accounts.
+        cx.subscribe(&session.accounts, |view, _, event: &Switched, cx| {
+            if view.session.target.origin == event.origin && view.session.login != event.login {
+                view.request = Task::ready(());
+                view.submitting = None;
+                view.changes = None;
+                view.editor = None;
+                if let Some((_, Some(input))) = &view.composer {
+                    input.update(cx, |input, _| input.set_read_only(true));
+                }
+                view.error = Some("Account changed. Reopen this pull request to continue.".into());
+                cx.notify();
+            }
+        })
+        .detach();
         let request = cx.spawn_in(window, {
             let session = session.clone();
             async move |this, cx| {
@@ -335,11 +350,14 @@ impl Render for PullRequestView {
             .track_focus(&self.focus)
             .bg(cx.theme().colors().editor_background);
         let Some(changes) = &self.changes else {
-            return root.child(Label::new(
-                self.error
-                    .clone()
-                    .unwrap_or_else(|| "Loading pull request…".into()),
-            ));
+            let draft = self.composer.as_ref().and_then(|(_, input)| input.clone());
+            return root
+                .child(Label::new(
+                    self.error
+                        .clone()
+                        .unwrap_or_else(|| "Loading pull request…".into()),
+                ))
+                .children(draft);
         };
         let detail = &changes.detail;
         let author = detail.summary.author.as_deref().unwrap_or("Unknown author");

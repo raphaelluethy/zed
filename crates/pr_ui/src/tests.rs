@@ -533,6 +533,83 @@ async fn zoom_and_inactive_workspaces_pause_refresh(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn restores_the_selected_host_account_per_workspace(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        let login = match request.headers()[header::AUTHORIZATION].to_str()? {
+            "Bearer personal" => "alice",
+            "Bearer work" => "bob",
+            other => panic!("Unexpected fake credential: {other}"),
+        };
+        let body = match request.uri().path() {
+            "/user" => json!({"login":login}),
+            "/repos/octo/tools/pulls" => {
+                json!([{"number":1,"title":login,"state":"open","updated_at":"now","html_url":"https://github.com/octo/tools/pull/1"}])
+            }
+            path => panic!("Unexpected request {path}"),
+        };
+        Ok(Response::new(AsyncBody::from(body.to_string())))
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    workspace.update(cx, |workspace, _| workspace.set_random_database_id());
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "personal", cx);
+    connect(&panel, "work", cx);
+    let visible_to = |loader: &Entity<Loader>, cx: &VisualTestContext| {
+        loader.read_with(cx, |loader, _| {
+            let State::Ready(rows) = &loader.state else {
+                panic!("expected pull requests")
+            };
+            rows.first().expect("private request").summary.title.clone()
+        })
+    };
+    assert_eq!(visible_to(&loader, cx), "bob");
+    let (multi, filesystem) = workspace.read_with(cx, |workspace, cx| {
+        (
+            workspace
+                .multi_workspace()
+                .and_then(WeakEntity::upgrade)
+                .expect("workspace"),
+            workspace.project().read(cx).fs().as_fake(),
+        )
+    });
+    let project = Project::test(filesystem, [path!("/project").as_ref()], cx).await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let other = multi.update_in(cx, |multi, window, cx| {
+        multi.open_sidebar(cx);
+        multi.test_add_workspace(project, window, cx)
+    });
+    let second = other.update_in(cx, |workspace, window, cx| {
+        workspace.set_random_database_id();
+        let panel = PullRequestPanel::new(workspace, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let second_loader = open(&other, &second, cx);
+    assert_eq!(visible_to(&second_loader, cx), "alice");
+    multi.update_in(cx, |multi, window, cx| {
+        multi.activate(workspace.clone(), None, window, cx)
+    });
+    let restored = workspace.update_in(cx, |workspace, window, cx| {
+        workspace.remove_panel(&panel, window, cx);
+        let panel = PullRequestPanel::new(workspace, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    let restored = open(&workspace, &restored, cx);
+    assert_eq!(visible_to(&restored, cx), "bob");
+    restored.update(cx, |loader, cx| {
+        loader.refresh(
+            Some((&"https://github.com".into(), Choice::Login("alice".into()))),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    assert_eq!(visible_to(&restored, cx), "alice");
+}
+
+#[gpui::test]
 async fn enterprise_authentication_and_reconnect(cx: &mut TestAppContext) {
     let credentials = Arc::new(FakeCredentialsProvider::default());
     let requests = Arc::new(AtomicUsize::new(0));
