@@ -472,6 +472,13 @@ impl GitExplorer {
         }
     }
 
+    fn worktree_is_open(&self, path: &Path, cx: &App) -> bool {
+        self.project
+            .read(cx)
+            .visible_worktrees(cx)
+            .any(|worktree| worktree.read(cx).abs_path().as_ref() == path)
+    }
+
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.dirty || self.filter_dirty {
             return;
@@ -514,9 +521,7 @@ impl GitExplorer {
                 let project = self.project.read(cx);
                 let repository = repository.read(cx);
                 if !project.is_via_collab()
-                    && !project
-                        .visible_worktrees(cx)
-                        .any(|worktree| worktree.read(cx).abs_path().as_ref() == path)
+                    && !self.worktree_is_open(&path, cx)
                     && let Some(worktree) = repository
                         .linked_worktrees
                         .iter()
@@ -552,16 +557,18 @@ impl GitExplorer {
             Target::Branch { name, .. } if self.filtered => name,
             _ => &row.label,
         };
+        let open = matches!(&row.target, Target::Worktree(path) if self.worktree_is_open(path, cx));
         let icon = match &row.target {
             Target::Folder(path) if self.collapsed.contains(path) => IconName::ChevronRight,
             Target::Folder(_) => IconName::ChevronDown,
-            Target::Branch { .. } if row.current => IconName::Check,
+            _ if row.current || open => IconName::Check,
             Target::Branch { remote: true, .. } if self.filtered => IconName::Server,
             Target::Branch { .. } => IconName::GitBranch,
             Target::Worktree(_) => IconName::GitWorktree,
             Target::Stash(_) => IconName::Archive,
         };
         let disabled_reason = match row.target {
+            Target::Worktree(_) if open => Some("Already open in this project"),
             Target::Worktree(_) if self.project.read(cx).is_via_collab() => {
                 Some("Guests can't switch worktrees")
             }
@@ -584,13 +591,17 @@ impl GitExplorer {
                 .indent_step_size(px(TREE_INDENT))
                 .toggle_state(self.selected == index)
                 .when_some(disabled_reason, |item, reason| {
-                    item.disabled(true).tooltip(Tooltip::text(reason))
+                    item.tooltip(Tooltip::text(reason))
                 })
-                .start_slot(Icon::new(icon).size(IconSize::Small).color(if row.current {
-                    Color::Accent
-                } else {
-                    Color::Muted
-                }))
+                .start_slot(
+                    Icon::new(icon)
+                        .size(IconSize::Small)
+                        .color(if row.current || open {
+                            Color::Accent
+                        } else {
+                            Color::Muted
+                        }),
+                )
                 .child(
                     div()
                         .min_w_0()

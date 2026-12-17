@@ -7910,7 +7910,9 @@ impl GitPanel {
             self.changes_count
         };
 
-        let focus_handle = self.list_focus_handle.clone();
+        let focus_handle = self
+            .explorer_focus_handle(cx)
+            .unwrap_or_else(|| self.list_focus_handle.clone());
         let tab = |id: ElementId,
                    active: bool,
                    show_changes: bool,

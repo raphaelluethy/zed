@@ -95,6 +95,23 @@ async fn clicking_active_tab_keeps_navigation_in_explorer(cx: &mut TestAppContex
     let explorer = open_explorer(&workspace, &panel, cx);
     let changes_selection = panel.read_with(cx, |panel, _| panel.selected_entry);
     let tab = cx.debug_bounds("git-explorer-tab").expect("Explorer tab");
+    cx.update(|window, cx| {
+        cx.bind_keys([gpui::KeyBinding::new(
+            "f9",
+            ActivateExplorerTab,
+            Some("GitPanel"),
+        )]);
+        workspace
+            .read(cx)
+            .active_pane()
+            .focus_handle(cx)
+            .focus(window, cx);
+    });
+    draw_panel_frames(cx);
+    cx.simulate_mouse_move(tab.center(), None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    draw_panel_frames(cx);
+    assert!(cx.debug_bounds("KEY_BINDING-f9").is_some());
     cx.simulate_click(tab.center(), Modifiers::default());
     cx.simulate_keystrokes("down");
     assert_eq!(
@@ -422,6 +439,15 @@ async fn branch_tree_and_filter(cx: &mut TestAppContext) {
     draw_panel_frames(cx);
     assert_eq!(rows(cx).len(), 2);
     assert!(rows(cx).iter().all(|(_, label, _, _)| label == "sidebar"));
+    click("git-explorer-row-1", cx);
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
+        Some((1, "sidebar".into()))
+    );
+    assert!(workspace.read_with(cx, |workspace, cx| {
+        workspace.item_of_type::<GitGraph>(cx).is_none()
+    }));
+    cx.dispatch_action(Deploy::find());
     cx.simulate_input("zzz");
     draw_panel_frames(cx);
     assert!(rows(cx).is_empty());
