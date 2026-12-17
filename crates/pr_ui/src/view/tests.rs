@@ -61,8 +61,13 @@ async fn only_comment_on_diff_lines_and_context(cx: &mut TestAppContext) {
             view.comment(window, cx);
             assert_eq!(view.composer.is_some(), enabled, "display row {row}");
         }
+        view.pick_reviewers(window, cx);
     });
     cx.run_until_parked();
+    assert!(view.read_with(cx, |view, _| matches!(
+        view.composer,
+        Some((ReviewAction::Comment { line: 12, .. }, _))
+    )));
 }
 
 #[gpui::test]

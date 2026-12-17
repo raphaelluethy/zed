@@ -46,7 +46,7 @@ impl PullRequestView {
             |this| {
                 this.child(
                     Button::new("reviewers", "Request reviewers")
-                        .disabled(self.submitting.is_some())
+                        .disabled(self.composer.is_some() || self.submitting.is_some())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.pick_reviewers(window, cx)),
                         ),
@@ -87,6 +87,9 @@ impl PullRequestView {
     }
 
     pub(super) fn pick_reviewers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer.is_some() || self.submitting.is_some() {
+            return;
+        }
         let Some(changes) = &self.changes else { return };
         let author = changes.detail.summary.author.clone();
         let session = self.session.clone();
