@@ -1,4 +1,3 @@
-pub(super) mod lathe;
 mod since_v0_0_1;
 mod since_v0_0_4;
 mod since_v0_0_6;
@@ -112,10 +111,6 @@ impl Extension {
         version: Version,
         component: &Component,
     ) -> Result<Self> {
-        if store.data().lathe.is_some() {
-            return lathe::instantiate(executor, store, release_channel, version, component).await;
-        }
-
         // Note: The release channel can be used to stage a new version of the extension API.
         let _ = release_channel;
 

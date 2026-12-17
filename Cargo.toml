@@ -121,7 +121,6 @@ members = [
     "crates/language_selector",
     "crates/language_tools",
     "crates/languages",
-    "crates/lathe_extension_host",
     "crates/line_ending_selector",
     "crates/livekit_api",
     "crates/livekit_client",
@@ -252,8 +251,6 @@ members = [
     "extensions/html",
     "extensions/proto",
     "extensions/test-extension",
-    "extensions/test-lathe-extension",
-    "extensions/test-lathe-extension-v2",
 
     #
     # Tooling
@@ -388,7 +385,6 @@ language_onboarding = { path = "crates/language_onboarding" }
 language_selector = { path = "crates/language_selector" }
 language_tools = { path = "crates/language_tools" }
 languages = { path = "crates/languages" }
-lathe_extension_host = { path = "crates/lathe_extension_host" }
 line_ending_selector = { path = "crates/line_ending_selector" }
 livekit_api = { path = "crates/livekit_api" }
 livekit_client = { path = "crates/livekit_client" }

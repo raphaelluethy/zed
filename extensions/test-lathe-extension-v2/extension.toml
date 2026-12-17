@@ -1,7 +1,0 @@
-id = "test-lathe-extension-v2"
-name = "Lathe 0.2 host test"
-version = "0.1.0"
-schema_version = 1
-authors = []
-requires = ["lathe"]
-lathe_capabilities = ["workspace:manage"]
