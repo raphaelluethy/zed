@@ -34,3 +34,11 @@ Check these upstream files when syncing:
 - `crates/project_symbols/src/project_symbols.rs` exposes
   `ProjectSymbolsDelegate::new` and `symbol_for_match`. The accessor maps
   filtered rows to the language server's results for detached hosts.
+
+## Picker preview dependencies {#picker-preview}
+
+The fork's a792237caf removed the last `util` use from
+`crates/picker_preview/src/picker_preview.rs`, and #31 then dropped `util` from
+`crates/picker_preview/Cargo.toml` so `cargo shear` stays clean. Upstream still
+uses `util::ResultExt` there. If an upstream sync brings that code back, re-add
+`util.workspace = true` to the crate's dependencies.
