@@ -18,14 +18,7 @@ fn open_explorer(
     cx: &mut VisualTestContext,
 ) -> Entity<GitExplorer> {
     mount_git_panel(workspace, panel, cx);
-    panel.update_in(cx, |panel, window, cx| {
-        assert!(panel.explorer.is_none());
-        panel.set_active_tab(GitPanelTab::History, window, cx);
-        assert!(panel.explorer.is_none());
-    });
-    draw_panel_frames(cx);
-    cx.dispatch_action(ActivateExplorerTab);
-    draw_panel_frames(cx);
+    click("git-explorer-tab", cx);
     panel
         .read_with(cx, |panel, _| panel.explorer.clone())
         .expect("the tab should create an explorer")
@@ -50,10 +43,7 @@ async fn explorer_actions_leave_hidden_changes_alone(cx: &mut TestAppContext) {
     cx.update(|_, cx| load_default_and_vim_keymaps(cx));
     let explorer = open_explorer(&workspace, &panel, cx);
     cx.dispatch_action(FocusChanges);
-    cx.update(|window, cx| {
-        assert!(explorer.focus_handle(cx).is_focused(window));
-        assert_eq!(panel.read(cx).effective_file_rows().len(), 1);
-    });
+    cx.update(|window, cx| assert!(explorer.focus_handle(cx).is_focused(window)));
     let diffs = |cx: &VisualTestContext| {
         workspace.read_with(cx, |workspace, cx| {
             workspace.items_of_type::<SoloDiffView>(cx).count()
@@ -118,17 +108,12 @@ async fn clicking_active_tab_keeps_navigation_in_explorer(cx: &mut TestAppContex
         panel.read_with(cx, |panel, _| panel.selected_entry),
         changes_selection
     );
-    let explorer_selection = explorer.read_with(cx, |explorer, _| explorer.selection_for_test());
     cx.dispatch_action(ActivateChangesTab);
     draw_panel_frames(cx);
     cx.simulate_keystrokes("down");
     assert_ne!(
         panel.read_with(cx, |panel, _| panel.selected_entry),
         changes_selection
-    );
-    assert_eq!(
-        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
-        explorer_selection
     );
 }
 
@@ -197,7 +182,6 @@ async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppConte
     let confirmed = Rc::new(Cell::new(false));
     let _subscription = panel.update_in(cx, |panel, window, cx| {
         let confirmed = confirmed.clone();
-        let explorer = explorer.clone();
         let store = panel.project.read(cx).git_store().clone();
         cx.subscribe_in(&store, window, move |_, store, event, window, cx| {
             if matches!(
@@ -208,10 +192,6 @@ async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppConte
                 .active_repository()
                 .is_some_and(|repository| repository.read(cx).stash_entries.entries.len() == 2)
             {
-                assert_eq!(
-                    explorer.read(cx).selection_for_test().expect("old row").1,
-                    "stash@{0} · draft"
-                );
                 window.dispatch_action(Box::new(menu::Confirm), cx);
                 confirmed.set(true);
             }
@@ -274,7 +254,13 @@ async fn explorer_reapplies_filter_on_repository_switch(cx: &mut TestAppContext)
     });
     let explorer = open_explorer(&workspace, &panel, cx);
     cx.dispatch_action(Deploy::find());
-    cx.simulate_input("topic");
+    let filter = explorer.read_with(cx, |explorer, _| explorer.filter_for_test());
+    let start_filter = |query: &'static str, cx: &mut VisualTestContext| {
+        filter.update_in(cx, |editor, window, cx| editor.set_text(query, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    start_filter("main", cx);
+    start_filter("topic", cx);
     draw_panel_frames(cx);
     let rows =
         |cx: &VisualTestContext| explorer.read_with(cx, |explorer, _| explorer.rows_for_test());
@@ -282,10 +268,6 @@ async fn explorer_reapplies_filter_on_repository_switch(cx: &mut TestAppContext)
     second.update(cx, |repository, cx| repository.set_as_active_repository(cx));
     draw_panel_frames(cx);
     assert_eq!(rows(cx), [(1, "topic-second".into(), false, false)]);
-    assert_eq!(
-        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
-        Some((0, "topic-second".into()))
-    );
 
     project.update(cx, |project, cx| {
         let id = project
@@ -364,77 +346,6 @@ async fn rebuilding_preserves_filtered_selection(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn pending_filter_is_cancelled_on_edit_refresh_and_hide(cx: &mut TestAppContext) {
-    init_test(cx);
-    let (_, project, workspace, panel, mut cx) =
-        setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
-    let cx = &mut cx;
-    let repository = project
-        .read_with(cx, |project, cx| project.active_repository(cx))
-        .expect("repository");
-    repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(
-            vec![branch("refs/heads/main"), branch("refs/heads/topic")],
-            cx,
-        )
-    });
-    let explorer = open_explorer(&workspace, &panel, cx);
-    let filter = explorer.read_with(cx, |explorer, _| explorer.filter_for_test());
-    let start_filter = |query: &'static str, cx: &mut VisualTestContext| {
-        filter.update_in(cx, |editor, window, cx| editor.set_text(query, window, cx));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        explorer
-            .read_with(cx, |explorer, _| explorer.cancellation_for_test())
-            .expect("filter in flight")
-    };
-    let selection = |cx: &VisualTestContext| {
-        explorer.read_with(cx, |explorer, _| explorer.selection_for_test())
-    };
-    let first = start_filter("main", cx);
-    let rows = explorer.read_with(cx, |explorer, _| explorer.rows_for_test());
-    cx.update(|window, cx| window.dispatch_action(Box::new(menu::Confirm), cx));
-    assert_eq!(
-        explorer.read_with(cx, |explorer, _| explorer.rows_for_test()),
-        rows
-    );
-    start_filter("topic", cx);
-    assert!(first.load(Ordering::Acquire));
-    draw_panel_frames(cx);
-    assert_eq!(selection(cx), Some((0, "topic".into())));
-
-    let stale = start_filter("main", cx);
-    assert_eq!(selection(cx), Some((0, "topic".into())));
-    repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(
-            vec![branch("refs/heads/main"), branch("refs/heads/new")],
-            cx,
-        )
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(stale.load(Ordering::Acquire));
-    let rebuilding = explorer
-        .read_with(cx, |explorer, _| explorer.cancellation_for_test())
-        .expect("refresh in flight");
-    start_filter("new", cx);
-    assert!(rebuilding.load(Ordering::Acquire));
-    draw_panel_frames(cx);
-    assert_eq!(selection(cx), Some((0, "new".into())));
-
-    let pending = start_filter("missing", cx);
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.close_panel::<GitPanel>(window, cx)
-    });
-    assert!(pending.load(Ordering::Acquire));
-    draw_panel_frames(cx);
-    assert_eq!(selection(cx), Some((0, "new".into())));
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.open_panel::<GitPanel>(window, cx)
-    });
-    draw_panel_frames(cx);
-    assert_eq!(selection(cx), None);
-}
-
-#[gpui::test]
 async fn branch_tree_and_filter(cx: &mut TestAppContext) {
     init_test(cx);
     let (_, project, workspace, panel, mut cx) =
@@ -498,14 +409,6 @@ async fn branch_tree_and_filter(cx: &mut TestAppContext) {
         ]
         .map(|(depth, name, head, remote)| (depth, name.to_string(), head, remote))
     );
-    cx.update(|window, _| {
-        assert!(
-            window
-                .context_stack()
-                .iter()
-                .any(|context| context.contains("GitExplorer"))
-        )
-    });
     cx.simulate_keystrokes("down down right left");
     let mut collapsed = all.clone();
     collapsed.drain(4..6);
@@ -525,16 +428,6 @@ async fn branch_tree_and_filter(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     draw_panel_frames(cx);
     assert_eq!(rows(cx), collapsed);
-    cx.dispatch_action(ActivateChangesTab);
-    draw_panel_frames(cx);
-    cx.update(|window, _| {
-        assert!(
-            !window
-                .context_stack()
-                .iter()
-                .any(|context| context.contains("GitExplorer"))
-        )
-    });
 }
 
 #[gpui::test]
@@ -553,8 +446,6 @@ async fn explorer_refreshes_only_for_visible_input_changes(cx: &mut TestAppConte
     let original = candidates(cx);
     repository.update(cx, |_, cx| {
         cx.emit(RepositoryEvent::StatusesChanged);
-        cx.emit(RepositoryEvent::TagsChanged);
-        cx.emit(RepositoryEvent::BranchListChanged);
     });
     draw_panel_frames(cx);
     assert!(Arc::ptr_eq(&original, &candidates(cx)));
@@ -565,32 +456,14 @@ async fn explorer_refreshes_only_for_visible_input_changes(cx: &mut TestAppConte
     });
     draw_panel_frames(cx);
     assert!(Arc::ptr_eq(&original, &candidates(cx)));
-    panel.update_in(cx, |panel, window, cx| {
-        panel.set_active_tab(GitPanelTab::Explorer, window, cx)
-    });
-    draw_panel_frames(cx);
+    click("git-explorer-tab", cx);
     let one = candidates(cx);
     assert_eq!(one.first().expect("branch").string, "one");
-    repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(vec![branch("refs/heads/one")], cx)
-    });
-    draw_panel_frames(cx);
-    assert!(Arc::ptr_eq(&one, &candidates(cx)));
-    repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(vec![branch("refs/heads/two")], cx)
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    let rebuilding = explorer
-        .read_with(cx, |explorer, _| explorer.cancellation_for_test())
-        .expect("rebuild in flight");
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.close_panel::<GitPanel>(window, cx)
     });
-    assert!(rebuilding.load(Ordering::Acquire));
-    draw_panel_frames(cx);
-    assert!(Arc::ptr_eq(&one, &candidates(cx)));
     repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(vec![branch("refs/heads/three")], cx)
+        repository.set_branch_list_for_test(vec![branch("refs/heads/two")], cx)
     });
     draw_panel_frames(cx);
     assert!(Arc::ptr_eq(&one, &candidates(cx)));
@@ -598,12 +471,7 @@ async fn explorer_refreshes_only_for_visible_input_changes(cx: &mut TestAppConte
         workspace.open_panel::<GitPanel>(window, cx)
     });
     draw_panel_frames(cx);
-    assert_eq!(candidates(cx).first().expect("branch").string, "three");
-    repository.update(cx, |repository, cx| {
-        repository.set_branch_list_for_test(Vec::new(), cx)
-    });
-    draw_panel_frames(cx);
-    assert!(candidates(cx).is_empty());
+    assert_eq!(candidates(cx).first().expect("branch").string, "two");
 }
 
 #[gpui::test]

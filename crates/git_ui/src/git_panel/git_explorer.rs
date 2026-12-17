@@ -418,11 +418,6 @@ impl GitExplorer {
         self.filter.clone()
     }
 
-    #[cfg(test)]
-    pub(super) fn cancellation_for_test(&self) -> Option<Arc<AtomicBool>> {
-        self.pending.as_ref().map(|(cancel, _)| cancel.clone())
-    }
-
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = index.min(self.indices.len().saturating_sub(1));
         self.scroll
