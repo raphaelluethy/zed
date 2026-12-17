@@ -4,7 +4,9 @@ const HEAD: &str = "one\ntwo\nthree\nfour\nfive\n";
 const INDEX: &str = "ONE\ntwo\nthree\nfour\nFIVE\n";
 const WORKTREE: &str = "ONE\nTWO\nthree\nFOUR\nFIVE\n";
 
-async fn partial_file(cx: &mut TestAppContext) -> (Arc<FakeFs>, VisualTestContext) {
+async fn partial_file(
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<GitPanel>, VisualTestContext) {
     init_test(cx);
     let (fs, panel, mut cx) = setup_git_panel_with_index_contents(
         cx,
@@ -19,7 +21,7 @@ async fn partial_file(cx: &mut TestAppContext) -> (Arc<FakeFs>, VisualTestContex
     mount_git_panel(&workspace, &panel, &mut cx);
     workspace.update_in(&mut cx, Workspace::focus_panel::<GitPanel>);
     draw_panel_frames(&mut cx);
-    (fs, cx)
+    (fs, panel, cx)
 }
 
 fn click(selector: &'static str, cx: &mut VisualTestContext) {
@@ -33,7 +35,7 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 
 #[gpui::test]
 async fn keyboard_toggles_hunks_for_the_selected_file(cx: &mut TestAppContext) {
-    let (_, mut cx) = partial_file(cx).await;
+    let (_, _, mut cx) = partial_file(cx).await;
     cx.update(|_, cx| load_default_and_vim_keymaps(cx));
     cx.dispatch_action(FocusChanges);
     cx.dispatch_action(LastEntry);
@@ -49,8 +51,55 @@ async fn keyboard_toggles_hunks_for_the_selected_file(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn hovering_an_unselected_file_shows_its_hunk_toggle(cx: &mut TestAppContext) {
+    let (_, panel, mut cx) = partial_file(cx).await;
+    cx.dispatch_action(FirstEntry);
+    draw_panel_frames(&mut cx);
+    let selected = panel.read_with(&cx, |panel, _| panel.selected_entry);
+    let (row, bounds) = panel.read_with(&cx, |panel, _| {
+        let row = panel
+            .entry_by_path_in_section(&repo_path("file"), Section::Unstaged)
+            .expect("unstaged row");
+        let bounds = panel
+            .scroll_handle
+            .0
+            .borrow()
+            .base_handle
+            .bounds_for_item(row)
+            .expect("row bounds");
+        (row, bounds)
+    });
+    assert_ne!(selected, Some(row));
+    assert!(cx.debug_bounds("git-hunks-Unstaged-file").is_none());
+
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    draw_panel_frames(&mut cx);
+    assert!(cx.debug_bounds("git-hunks-Unstaged-file").is_some());
+
+    let header = cx
+        .debug_bounds("git-panel-changes-header")
+        .expect("changes header");
+    cx.simulate_mouse_move(header.center(), None, Modifiers::default());
+    draw_panel_frames(&mut cx);
+    assert!(cx.debug_bounds("git-hunks-Unstaged-file").is_none());
+    assert!(cx.debug_bounds("git-hunks-Staged-file").is_some());
+
+    cx.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    draw_panel_frames(&mut cx);
+    assert!(cx.debug_bounds("git-hunks-Unstaged-file").is_some());
+
+    panel.update_in(&mut cx, |panel, window, cx| {
+        panel.deploy_panel_context_menu(header.center(), None, false, window, cx);
+    });
+    draw_panel_frames(&mut cx);
+    assert!(cx.debug_bounds("git-hunks-Unstaged-file").is_none());
+    cx.dispatch_action(menu::Cancel);
+    draw_panel_frames(&mut cx);
+}
+
+#[gpui::test]
 async fn stage_only_one_worktree_hunk(cx: &mut TestAppContext) {
-    let (fs, mut cx) = partial_file(cx).await;
+    let (fs, _, mut cx) = partial_file(cx).await;
     cx.dispatch_action(LastEntry);
     click("git-hunks-Unstaged-file", &mut cx);
     click("git-hunk-Stage-Line 4", &mut cx);
@@ -65,7 +114,7 @@ async fn stage_only_one_worktree_hunk(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn unstage_only_one_index_hunk(cx: &mut TestAppContext) {
-    let (fs, mut cx) = partial_file(cx).await;
+    let (fs, _, mut cx) = partial_file(cx).await;
     cx.dispatch_action(FirstEntry);
     click("git-hunks-Staged-file", &mut cx);
     click("git-hunk-Unstage-Line 1", &mut cx);
@@ -80,7 +129,7 @@ async fn unstage_only_one_index_hunk(cx: &mut TestAppContext) {
 
 #[gpui::test]
 async fn collapsing_one_section_leaves_the_other_expanded(cx: &mut TestAppContext) {
-    let (_, mut cx) = partial_file(cx).await;
+    let (_, _, mut cx) = partial_file(cx).await;
     cx.dispatch_action(FirstEntry);
     click("git-hunks-Staged-file", &mut cx);
     cx.dispatch_action(LastEntry);
@@ -95,7 +144,7 @@ async fn collapsing_one_section_leaves_the_other_expanded(cx: &mut TestAppContex
 
 #[gpui::test]
 async fn collapsed_file_stays_closed_when_load_finishes(cx: &mut TestAppContext) {
-    let (_, mut cx) = partial_file(cx).await;
+    let (_, _, mut cx) = partial_file(cx).await;
     cx.dispatch_action(LastEntry);
     draw_panel_frames(&mut cx);
     let bounds = cx.debug_bounds("git-hunks-Unstaged-file").expect("toggle");
@@ -110,7 +159,7 @@ async fn collapsed_file_stays_closed_when_load_finishes(cx: &mut TestAppContext)
 
 #[gpui::test]
 async fn status_refresh_closes_the_previous_diff(cx: &mut TestAppContext) {
-    let (fs, mut cx) = partial_file(cx).await;
+    let (fs, _, mut cx) = partial_file(cx).await;
     cx.dispatch_action(LastEntry);
     click("git-hunks-Unstaged-file", &mut cx);
     assert!(cx.debug_bounds("git-hunk-Stage-Line 2").is_some());

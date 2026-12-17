@@ -99,3 +99,33 @@ async fn pull_all_reports_repositories_without_an_upstream(cx: &mut TestAppConte
         workspace.has_notification(&NotificationId::unique::<repositories::PullAllRepositories>())
     }));
 }
+
+#[gpui::test]
+async fn read_only_repositories_do_not_fetch_or_pull(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}, "nested": {".git": {}}}), &[]).await;
+    project.update(&mut cx, |project, cx| {
+        project.mark_as_read_only_for_testing();
+        assert!(project.is_read_only(cx));
+    });
+    mount_git_panel(&workspace, &panel, &mut cx);
+
+    cx.dispatch_action(repositories::FetchAllRepositories);
+    cx.dispatch_action(repositories::PullAllRepositories);
+    cx.run_until_parked();
+    draw_panel_frames(&mut cx);
+
+    for path in [path!("/project/.git"), path!("/project/nested/.git")] {
+        fs.with_git_state(path.as_ref(), false, |state| {
+            assert!(state.fetches.lock().is_empty());
+        })
+        .expect("fake repository");
+    }
+    assert!(!workspace.read_with(&cx, |workspace, _| {
+        workspace.has_notification(&NotificationId::unique::<repositories::PullAllRepositories>())
+    }));
+    assert!(workspace.read_with(&cx, |workspace, cx| {
+        workspace.active_modal::<AskPassModal>(cx).is_none()
+    }));
+}

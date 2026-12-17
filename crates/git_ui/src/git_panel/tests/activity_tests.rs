@@ -1,5 +1,8 @@
 use super::*;
-use activity::GitActivityPanel;
+use activity::{GitActivityPanel, sort_jobs};
+use gpui::SharedString;
+use project::git_store::JobInfo;
+use std::time::Instant;
 
 #[gpui::test]
 async fn shows_running_jobs_and_ticks_only_while_visible(cx: &mut TestAppContext) {
@@ -79,6 +82,55 @@ async fn shows_running_jobs_and_ticks_only_while_visible(cx: &mut TestAppContext
     workspace.update_in(&mut cx, Workspace::open_panel::<GitActivityPanel>);
     draw_panel_frames(&mut cx);
     assert!(cx.debug_bounds("git-activity-empty").is_some());
+}
+
+#[gpui::test]
+fn jobs_started_at_the_same_instant_sort_deterministically(_cx: &mut TestAppContext) {
+    let start = Instant::now();
+    let expected = vec![
+        (
+            SharedString::from("nested"),
+            JobInfo {
+                start,
+                message: "Fetching".into(),
+            },
+        ),
+        (
+            SharedString::from("nested"),
+            JobInfo {
+                start,
+                message: "Pulling".into(),
+            },
+        ),
+        (
+            SharedString::from("project"),
+            JobInfo {
+                start,
+                message: "Fetching".into(),
+            },
+        ),
+        (
+            SharedString::from("project"),
+            JobInfo {
+                start,
+                message: "Pulling".into(),
+            },
+        ),
+    ];
+    let mut orders = vec![
+        expected.clone(),
+        expected.iter().cloned().rev().collect::<Vec<_>>(),
+        vec![
+            expected[1].clone(),
+            expected[3].clone(),
+            expected[0].clone(),
+            expected[2].clone(),
+        ],
+    ];
+    for jobs in &mut orders {
+        sort_jobs(jobs);
+        assert_eq!(jobs, &expected);
+    }
 }
 
 #[gpui::test]

@@ -232,6 +232,8 @@ pub struct Project {
     remote_client: Option<Entity<RemoteClient>>,
     // todo lw explain the client_state x remote_client matrix, its super confusing
     client_state: ProjectClientState,
+    #[cfg(any(test, feature = "test-support"))]
+    read_only_for_testing: bool,
     git_store: Entity<GitStore>,
     collaborators: HashMap<proto::PeerId, Collaborator>,
     client_subscriptions: Vec<client::Subscription>,
@@ -1479,6 +1481,8 @@ impl Project {
                 context_server_store,
                 join_project_response_message_id: 0,
                 client_state: ProjectClientState::Local,
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 git_store,
                 client_subscriptions: Vec::new(),
                 _subscriptions: vec![cx.on_release(Self::release)],
@@ -1708,6 +1712,8 @@ impl Project {
                 dap_store,
                 join_project_response_message_id: 0,
                 client_state: ProjectClientState::Local,
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 git_store,
                 agent_server_store,
                 client_subscriptions: Vec::new(),
@@ -2030,6 +2036,8 @@ impl Project {
                     remote_id,
                     replica_id,
                 },
+                #[cfg(any(test, feature = "test-support"))]
+                read_only_for_testing: false,
                 bookmark_store: bookmark_store.clone(),
                 breakpoint_store: breakpoint_store.clone(),
                 dap_store: dap_store.clone(),
@@ -2271,6 +2279,12 @@ impl Project {
             remote_id: 0,
             replica_id: clock::ReplicaId::new(1),
         };
+    }
+
+    /// Marks a local test project as read-only without making it a collab project.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn mark_as_read_only_for_testing(&mut self) {
+        self.read_only_for_testing = true;
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3119,6 +3133,10 @@ impl Project {
 
     #[inline]
     pub fn is_read_only(&self, cx: &App) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.read_only_for_testing {
+            return true;
+        }
         self.is_disconnected(cx) || !self.capability().editable()
     }
 

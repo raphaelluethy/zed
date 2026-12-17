@@ -11,6 +11,16 @@ actions!(
     ]
 );
 
+pub(super) fn sort_jobs(jobs: &mut [(SharedString, JobInfo)]) {
+    jobs.sort_by(|(name_a, job_a), (name_b, job_b)| {
+        job_a
+            .start
+            .cmp(&job_b.start)
+            .then_with(|| name_a.cmp(name_b))
+            .then_with(|| job_a.message.cmp(&job_b.message))
+    });
+}
+
 pub(super) struct GitActivityPanel {
     workspace: WeakEntity<Workspace>,
     focus: FocusHandle,
@@ -242,7 +252,7 @@ impl GitActivityPanel {
                     .map(|job| (repository.display_name(), job.clone())),
             );
         }
-        jobs.sort_by_key(|(_, job)| job.start);
+        sort_jobs(&mut jobs);
         if self.jobs == jobs {
             return;
         }

@@ -84,14 +84,21 @@ impl GitPanel {
         window: &Window,
         flat_indices: Option<&[usize]>,
     ) -> Option<usize> {
-        let scroll = &self.scroll_handle.0.borrow().base_handle;
-        let position = window.mouse_position();
-        if !scroll.bounds().contains(&position) {
+        if self.context_menu.is_some() {
             return None;
         }
-        let first = scroll.bounds_for_item(0)?;
-        let offset = position.y - first.top() - scroll.offset().y;
-        let row = (offset / first.size.height).floor() as usize;
+        let scroll = &self.scroll_handle.0.borrow().base_handle;
+        let position = window.mouse_position();
+        let bounds = scroll.bounds();
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let height = self.list_item_height().to_pixels(window.rem_size());
+        let offset = position.y - bounds.top() - scroll.offset().y;
+        if height <= px(0.) || offset < px(0.) {
+            return None;
+        }
+        let row = (offset / height).floor() as usize;
         match &self.view_mode {
             GitPanelViewMode::Tree(state) => state.logical_indices.get(row).copied(),
             GitPanelViewMode::Flat => {

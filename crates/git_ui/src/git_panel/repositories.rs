@@ -62,7 +62,10 @@ impl Section {
 impl GitPanel {
     fn sync_repositories(&mut self, pull: bool, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.project.read(cx).git_store().clone();
-        if !self.can_push_and_pull(cx) || store.read(cx).repositories().len() < 2 {
+        if !self.can_push_and_pull(cx)
+            || !self.has_write_access(cx)
+            || store.read(cx).repositories().len() < 2
+        {
             return;
         }
         let (operation, command, verb) = if pull {
@@ -159,7 +162,9 @@ impl GitPanel {
         if expanded && self.repositories.rows.is_empty() {
             self.repositories.rows = repositories_in_display_order(store, cx);
         }
-        let disabled = !self.can_push_and_pull(cx) || self.pending_remote_operation.is_some();
+        let disabled = !self.can_push_and_pull(cx)
+            || !self.has_write_access(cx)
+            || self.pending_remote_operation.is_some();
         let header = h_flex()
             .px_1()
             .gap_1()
