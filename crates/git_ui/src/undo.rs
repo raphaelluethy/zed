@@ -46,9 +46,7 @@ pub fn run_recorded(
                 .update(cx, |workspace, cx| {
                     let workspace_handle = cx.weak_entity();
                     let toast = StatusToast::new(format!("{label} completed"), cx, |toast, _| {
-                        toast.action("Undo", move |_, cx| {
-                            undo(workspace_handle.clone(), repository.clone(), Some(id), cx);
-                        })
+                        with_undo_action(toast, workspace_handle, repository, id)
                     });
                     workspace.toggle_status_toast(toast, cx);
                 })
@@ -57,6 +55,35 @@ pub fn run_recorded(
         .detach();
         Ok(recorded.outcome)
     })
+}
+
+pub(super) fn with_undo_action(
+    toast: StatusToast,
+    workspace: WeakEntity<Workspace>,
+    repository: WeakEntity<Repository>,
+    id: UndoId,
+) -> StatusToast {
+    toast.action("Undo", move |_, cx| {
+        undo(workspace.clone(), repository.clone(), Some(id), cx);
+    })
+}
+
+// StatusToast doesn't wrap long Git diagnostics. Keep recovery commands visible.
+pub(super) fn error_message(error: &anyhow::Error) -> String {
+    let message = format!("{error:#}");
+    let mut lines = Vec::new();
+    for mut line in message.trim_end().lines() {
+        while let Some((limit, _)) = line.char_indices().nth(90) {
+            let end = line[..limit]
+                .rfind(' ')
+                .filter(|&index| index > 0)
+                .unwrap_or(limit);
+            lines.push(&line[..end]);
+            line = line[end..].trim_start();
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 fn undo(
@@ -72,7 +99,7 @@ fn undo(
             Ok(()) => "Git operation undone".into(),
             Err(error) => {
                 log::error!("Git undo failed: {error:#}");
-                error.to_string()
+                error_message(&error)
             }
         };
         workspace

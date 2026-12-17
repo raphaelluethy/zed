@@ -1,5 +1,7 @@
 use super::*;
-use git::repository::{GitOperation, OperationOutcome, RestoreMode, UndoHead};
+use git::repository::{
+    FlowOperation, FlowUndo, GitOperation, OperationOutcome, RestoreMode, UndoHead,
+};
 
 const MAX_ENTRIES: usize = 50;
 
@@ -9,6 +11,7 @@ pub enum RecordedOperation {
     Merge(String),
     CherryPick(Vec<String>),
     Revert(Vec<String>),
+    Flow(FlowOperation),
 }
 
 impl RecordedOperation {
@@ -19,10 +22,12 @@ impl RecordedOperation {
             Self::Merge(_) => "Merge",
             Self::CherryPick(_) => "Cherry-pick",
             Self::Revert(_) => "Revert",
+            Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
+            Self::Flow(FlowOperation::Finish(_)) => "Git Flow finish",
         }
     }
 
-    async fn run(self, local: LocalRepositoryState) -> Result<OperationOutcome> {
+    async fn run_single_tip(self, local: LocalRepositoryState) -> Result<OperationOutcome> {
         let LocalRepositoryState {
             backend,
             environment,
@@ -40,6 +45,7 @@ impl RecordedOperation {
             Self::Merge(branch) => return backend.merge(branch, environment).await,
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
+            Self::Flow(_) => bail!("Git Flow requires multi-ref undo"),
         }
         Ok(OperationOutcome::Completed)
     }
@@ -47,6 +53,24 @@ impl RecordedOperation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UndoId(JobId);
+
+#[derive(Debug)]
+pub struct PartialFlowError {
+    pub id: UndoId,
+    error: anyhow::Error,
+}
+
+impl std::fmt::Display for PartialFlowError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.error)
+    }
+}
+
+impl std::error::Error for PartialFlowError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
 
 #[derive(Debug)]
 pub struct RecordedOutcome {
@@ -57,9 +81,15 @@ pub struct RecordedOutcome {
 
 pub(super) type UndoLog = Rc<RefCell<VecDeque<UndoEntry>>>;
 
+#[derive(Clone)]
+enum Restore {
+    Tip(RestoreTip),
+    Flow(Box<FlowUndo>),
+}
+
 pub(super) struct UndoEntry {
     id: UndoId,
-    tip: RestoreTip,
+    restore: Restore,
     // A failed sequence can leave both completed commits and a resumable stop.
     stop: Option<Stop>,
     pending: Option<oneshot::Sender<UndoId>>,
@@ -190,7 +220,9 @@ impl UndoEntry {
         if log.pop_back_if(|entry| entry.pending.is_some()).is_some() {
             bail!("Cannot undo: the operation finished outside Zed");
         }
-        log.pop_back_if(|entry| entry.tip.before == entry.tip.after);
+        log.pop_back_if(
+            |entry| matches!(&entry.restore, Restore::Tip(tip) if tip.before == tip.after),
+        );
         if let Some(entry) = log.back_mut() {
             entry.stop = None;
         }
@@ -200,11 +232,12 @@ impl UndoEntry {
     async fn record(
         log: &UndoLog,
         id: UndoId,
-        tip: RestoreTip,
+        restore: Restore,
         backend: &dyn GitRepository,
         outcome: &Result<OperationOutcome>,
         ready: Option<oneshot::Sender<UndoId>>,
     ) -> Result<()> {
+        let unchanged = matches!(&restore, Restore::Tip(tip) if tip.before == tip.after);
         let (stop, pending) = match outcome {
             Ok(OperationOutcome::Stopped) => {
                 let stop = Stop::read(backend)
@@ -212,14 +245,15 @@ impl UndoEntry {
                     .context("Git operation is no longer stopped")?;
                 (Some(stop), ready)
             }
+            Err(_) if matches!(restore, Restore::Flow(_)) => (None, None),
             Err(_) => {
                 let stop = Stop::read(backend).await.log_err().flatten();
-                if stop.is_none() && tip.before == tip.after {
+                if stop.is_none() && unchanged {
                     return Ok(());
                 }
                 (stop, None)
             }
-            Ok(OperationOutcome::Completed) if tip.before == tip.after => return Ok(()),
+            Ok(OperationOutcome::Completed) if unchanged => return Ok(()),
             Ok(OperationOutcome::Completed) => {
                 if let Some(ready) = ready
                     && ready.send(id).is_err()
@@ -235,7 +269,7 @@ impl UndoEntry {
         }
         log.push_back(Self {
             id,
-            tip,
+            restore,
             stop,
             pending,
         });
@@ -265,6 +299,29 @@ impl Repository {
                     "Continue or abort the current Git operation first"
                 );
                 UndoEntry::discard_external_stop(&log)?;
+                let (ready, undo) = oneshot::channel();
+                if let RecordedOperation::Flow(operation) = operation {
+                    let (result, flow) = local.backend.run_flow(operation, local.environment).await;
+                    let outcome = result.map(|()| OperationOutcome::Completed);
+                    if let Some(flow) = flow {
+                        UndoEntry::record(
+                            &log,
+                            id,
+                            Restore::Flow(Box::new(flow)),
+                            &*backend,
+                            &outcome,
+                            Some(ready),
+                        )
+                        .await?;
+                        if let Err(error) = outcome {
+                            return Err(PartialFlowError { id, error }.into());
+                        }
+                    }
+                    return Ok(RecordedOutcome {
+                        outcome: outcome?,
+                        undo,
+                    });
+                }
                 let before = backend
                     .undo_head()
                     .await
@@ -274,7 +331,7 @@ impl Repository {
                     _ => RestoreMode::Hard,
                 };
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
-                let outcome = operation.run(local).await;
+                let outcome = operation.run_single_tip(local).await;
                 let after = backend
                     .undo_head()
                     .await
@@ -288,12 +345,11 @@ impl Repository {
                     after.reference == expected_ref,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
-                let (ready, undo) = oneshot::channel();
-                let tip = RestoreTip {
+                let tip = Restore::Tip(RestoreTip {
                     before,
                     after,
                     mode,
-                };
+                });
                 UndoEntry::record(&log, id, tip, &*backend, &outcome, Some(ready)).await?;
                 Ok(RecordedOutcome {
                     outcome: outcome?,
@@ -316,13 +372,14 @@ impl Repository {
             let Some(log) = log else {
                 return job(local).await;
             };
-            let stopped = log
-                .borrow()
-                .back()
-                .and_then(|entry| Some((entry.stop.clone()?, entry.tip.after.clone())));
-            let Some((stop, recorded_head)) = stopped else {
+            let stopped = log.borrow().back().and_then(|entry| match &entry.restore {
+                Restore::Tip(tip) => Some((entry.stop.clone()?, tip.clone())),
+                Restore::Flow(_) => None,
+            });
+            let Some((stop, tip)) = stopped else {
                 return job(local).await;
             };
+            let recorded_head = tip.after;
             let backend = local.backend.clone();
             let current = Stop::read(&*backend).await?;
             let head = backend.undo_head().await?;
@@ -354,16 +411,12 @@ impl Repository {
                     after.reference == head.reference,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
-                let before = if manual_commit {
-                    head
-                } else {
-                    entry.tip.before
-                };
-                let tip = RestoreTip {
+                let before = if manual_commit { head } else { tip.before };
+                let tip = Restore::Tip(RestoreTip {
                     before,
                     after,
-                    mode: entry.tip.mode,
-                };
+                    mode: tip.mode,
+                });
                 UndoEntry::record(&log, entry.id, tip, &*backend, &outcome, entry.pending).await?;
             }
             outcome
@@ -389,16 +442,21 @@ impl Repository {
                     "Continue or abort the current Git operation before undoing"
                 );
                 UndoEntry::discard_external_stop(&log)?;
-                let tip = {
+                let restore = {
                     let log = log.borrow();
                     let entry = log.back().context("Nothing to undo in this repository")?;
                     anyhow::ensure!(
                         expected.is_none_or(|id| id == entry.id),
                         "This is no longer the latest Git operation"
                     );
-                    entry.tip.clone()
+                    entry.restore.clone()
                 };
-                tip.restore(local).await?;
+                match restore {
+                    Restore::Tip(tip) => tip.restore(local).await?,
+                    Restore::Flow(flow) => {
+                        local.backend.undo_flow(*flow, local.environment).await?
+                    }
+                }
                 log.borrow_mut().pop_back();
                 Ok(())
             },
