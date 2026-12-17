@@ -209,7 +209,7 @@ impl ReleaseChannel {
             ReleaseChannel::Dev => "Zed Dev",
             ReleaseChannel::Nightly => "Zed Nightly",
             // The fork ships as Preview under its own name; the channel itself stays Preview.
-            ReleaseChannel::Preview => "ved",
+            ReleaseChannel::Preview => "Ved",
             ReleaseChannel::Stable => "Zed",
         }
     }

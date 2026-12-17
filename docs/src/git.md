@@ -318,7 +318,7 @@ Click a button to resolve that conflict. The conflict markers are removed and re
 
 > **Tip:** For complex conflicts that need manual editing, you can edit the file directly. Remove the conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) and keep the content you want.
 
-### Use ved as Git's merge tool {#external-merge-tool}
+### Use Ved as Git's merge tool {#external-merge-tool}
 
 To open the local merge editor from `git mergetool`, add this to your Git config:
 

@@ -61,7 +61,7 @@ Support depends on the server’s capabilities. The [LSP coverage notes](./crate
 ### Editor and installation
 
 - Adjust `cursor_bar_thickness` or `cursor_underline_thickness`. Set `"cursor_animation": { "enabled": true, "short_moves_only": true }` to animate small cursor movements while keeping longer jumps immediate.
-- Install the fork as **ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `zed` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
+- Install the fork as **Ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `zed` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
 
 ### Inspired by Lathe
 
@@ -83,7 +83,7 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Back up files you discard in the Git Panel and restore them with **Undo** (off by default; turn on **Stash Before Discard** in the Settings Editor).
 - Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
 - Jump between conflicts and pick a side for each one. Compare both versions with the result using word-level diffs and an optional base pane.
-- Merge text files marked `-merge` even when Git leaves no conflict markers, or [use ved as Git's external merge tool](./docs/src/git.md#use-ved-as-gits-merge-tool-external-merge-tool).
+- Merge text files marked `-merge` even when Git leaves no conflict markers, or [use Ved as Git's external merge tool](./docs/src/git.md#use-ved-as-gits-merge-tool-external-merge-tool).
 - [Review edits that external agents write to disk](./docs/src/ai/agent-panel.md#review-external-agent-edits-review-external-agent-edits) with **Keep** and **Reject** (off by default; turn on **Review External Agent Edits** in the Settings Editor).
 
 ![Zed screenshot](./assets/readme/screenshot.png)

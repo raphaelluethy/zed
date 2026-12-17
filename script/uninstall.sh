@@ -115,7 +115,7 @@ macos() {
         app_id="dev.zed.Zed-Nightly"
         ;;
       preview)
-        app="ved.app"
+        app="Ved.app"
         db_suffix="preview"
         app_id="dev.zed.Zed-Preview"
         ;;

@@ -61,7 +61,7 @@ And to run the tests:
 cargo test --workspace
 ```
 
-The fork installs as **ved** on Zed's Preview channel, alongside Zed Nightly, with its own red icon. `script/bundle-mac` bundles a checkout whose `crates/zed/RELEASE_CHANNEL` is `dev` as Preview, so build the app with `script/bundle-mac -i`. Open **ved** and choose **Install CLI** to add `zed` to your PATH. ved never checks for updates, so upstream's Preview release can't replace it, and it leaves `zed://` links to Nightly. It keeps the Preview bundle identifier, data folders and Zed account sign-in.
+The fork installs as **Ved** on Zed's Preview channel, alongside Zed Nightly, with its own red icon. `script/bundle-mac` bundles a checkout whose `crates/zed/RELEASE_CHANNEL` is `dev` as Preview, so build the app with `script/bundle-mac -i`. Open **Ved** and choose **Install CLI** to add `zed` to your PATH. Ved never checks for updates, so upstream's Preview release can't replace it, and it leaves `zed://` links to Nightly. It keeps the Preview bundle identifier, data folders and Zed account sign-in.
 
 Local Preview builds skip the separate remote server archive. Add `-r` to build that archive too. The Preview app downloads the official Nightly server pinned in [transport.rs](../../../crates/remote/src/transport.rs). When updating the fork, match `UPSTREAM_NIGHTLY` to the upstream commit you merged.
 

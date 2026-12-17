@@ -51,7 +51,7 @@ You can install a local build on your machine with:
 ./script/install-linux
 ```
 
-This builds the editor and CLI in release mode and installs a desktop launcher. The fork installs as ved on Zed's Preview channel and adds `~/.local/bin/zed`, which replaces Nightly's `zed` command. `script/install-linux` bundles a checkout whose `crates/zed/RELEASE_CHANNEL` is `dev` as Preview, so it installs side by side with Nightly.
+This builds the editor and CLI in release mode and installs a desktop launcher. The fork installs as Ved on Zed's Preview channel and adds `~/.local/bin/zed`, which replaces Nightly's `zed` command. `script/install-linux` bundles a checkout whose `crates/zed/RELEASE_CHANNEL` is `dev` as Preview, so it installs side by side with Nightly.
 
 ## Wayland & X11
 
