@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Prepares an orb to build, test and lint this Zed fork: Zed's Linux build
+# packages, the Rust toolchain pinned in rust-toolchain.toml, the tools
+# script/clippy runs, and the nightly toolchain and dylint for tooling/lints.
+set -euo pipefail
+
+step() { printf '\n==> %s (%s)\n' "$1" "$(date +%T)"; }
+
+repo=$PWD
+[[ -f "$repo/rust-toolchain.toml" ]] || repo=/home/user/workspace/repo
+
+step "System packages"
+# The build list from script/linux, minus desktop runtime packages.
+packages=(
+  gcc g++ make cmake clang lld llvm build-essential pkg-config
+  libasound2-dev libfontconfig-dev libgit2-dev libglib2.0-dev libssl-dev
+  libva-dev libvulkan1 libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev
+  libzstd-dev libsqlite3-dev musl-tools musl-dev
+  jq git curl gettext-base elfutils
+)
+if grep -qP 'PRETTY_NAME="Debian.+12' /etc/os-release; then
+  packages+=(libstdc++-12-dev)
+fi
+missing=()
+for package in "${packages[@]}"; do
+  dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed' \
+    || missing+=("$package")
+done
+if ((${#missing[@]})); then
+  echo "Installing: ${missing[*]}"
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+fi
+
+step "Rust toolchain"
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustup >/dev/null; then
+  curl --proto '=https' --tlsv1.2 -sSf --compressed https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain none
+fi
+channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$repo/rust-toolchain.toml")
+# With no arguments, rustup installs the toolchain file's components and targets.
+(cd "$repo" && rustup toolchain install)
+rustup default "$channel"
+
+step "Lint tools"
+if ! command -v cargo-binstall >/dev/null; then
+  curl -L --proto '=https' --tlsv1.2 -sSf --compressed \
+    https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh \
+    | bash
+fi
+cargo binstall -y --locked typos-cli cargo-shear cargo-dylint dylint-link
+
+step "Nightly toolchain for tooling/lints"
+(cd "$repo/tooling/lints" && rustup toolchain install)
+
+step "Done"
