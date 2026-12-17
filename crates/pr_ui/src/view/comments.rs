@@ -80,10 +80,15 @@ pub(super) fn blocks(
     // Expanded deletions carry base-buffer row numbers, not head row numbers.
     if !anchors.is_empty() {
         let mut base_line = 0;
+        let end = snapshot.max_point();
         for row in snapshot.row_infos(MultiBufferRow(0)) {
             let (Some(line), Some(display)) = (row.buffer_row, row.multibuffer_row) else {
                 continue;
             };
+            // Neither an empty fallback buffer nor a final newline creates a reviewable line.
+            if display.0 == end.row && end.column == 0 {
+                break;
+            }
             let deleted = row.diff_status.is_some_and(|status| status.is_deleted());
             let anchor = || snapshot.anchor_before(language::Point::new(display.0, 0));
             if !deleted && let Some(right) = anchors.get_mut(&(false, line + 1)) {
@@ -97,7 +102,8 @@ pub(super) fn blocks(
             }
         }
     }
-    threads
+    let mut outside = false;
+    let mut blocks: Vec<_> = threads
         .into_iter()
         .filter_map(|thread| {
             let root = thread.first()?;
@@ -115,13 +121,12 @@ pub(super) fn blocks(
             let id = root.id;
             let reply = ReviewAction::Reply(root.thread_id.clone());
             let view = view.clone();
+            outside |= anchor.is_none();
             Some(BlockProperties {
-                placement: anchor
-                    .map(BlockPlacement::Below)
-                    .unwrap_or(BlockPlacement::Above(Anchor::Min)),
+                placement: BlockPlacement::Below(anchor.unwrap_or(Anchor::Max)),
                 height: Some((thread.len() as u32 * 3 + 2).min(14)),
                 style: BlockStyle::Sticky,
-                priority: id as usize,
+                priority: if anchor.is_some() { 0 } else { 2 },
                 render: Arc::new(move |cx| {
                     v_flex()
                         .id(("thread", id))
@@ -175,5 +180,19 @@ pub(super) fn blocks(
                 }),
             })
         })
-        .collect()
+        .collect();
+    if outside {
+        blocks.push(BlockProperties {
+            placement: BlockPlacement::Below(Anchor::Max),
+            height: Some(1),
+            style: BlockStyle::Sticky,
+            priority: 1,
+            render: Arc::new(|_| {
+                Label::new("Outside this file’s diff")
+                    .color(Color::Muted)
+                    .into_any_element()
+            }),
+        });
+    }
+    blocks
 }

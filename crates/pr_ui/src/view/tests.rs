@@ -106,8 +106,13 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                     "pulls/5/comments" => json!([
                         {"id":6,"path":"a/new","body":"Context","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":2,"side":"LEFT"},
                         {"id":7,"path":"unchanged","body":"Question","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":2,"side":"RIGHT"},
-                        {"id":8,"in_reply_to_id":7,"path":"unchanged","body":"Answer","created_at":"today","html_url":"https://github.com/org/app/pull/5"}
+                        {"id":8,"in_reply_to_id":7,"path":"unchanged","body":"Answer","created_at":"today","html_url":"https://github.com/org/app/pull/5"},
+                        {"id":9,"path":"vanished","body":"Missing","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":1,"side":"RIGHT"},
+                        {"id":10,"path":"unchanged","body":"Past end","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":4,"side":"RIGHT"}
                     ]),
+                    "contents/vanished" => {
+                        return Ok(response.status(404).body(AsyncBody::empty())?);
+                    }
                     "contents/unchanged" => {
                         json!({"sha":"6".repeat(40),"content":"YQpiCmMK","encoding":"base64"})
                     }
@@ -201,6 +206,23 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
             ))
         ));
     });
+    view.update_in(cx, |view, window, cx| view.select(3, window, cx));
+    cx.run_until_parked();
+    let fallback = view
+        .read_with(cx, |view, _| view.editor.clone())
+        .expect("missing file");
+    fallback.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let rows = snapshot
+            .blocks_in_range(editor::display_map::DisplayRow(0)..snapshot.max_point().row())
+            .map(|(row, _)| row.0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [1, 2],
+            "outside group heading and missing file thread"
+        );
+    });
     view.update_in(cx, |view, window, cx| view.select(2, window, cx));
     cx.run_until_parked();
     let editor = view
@@ -212,7 +234,11 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
             .blocks_in_range(editor::display_map::DisplayRow(0)..snapshot.max_point().row())
             .map(|(row, _)| row.0)
             .collect::<Vec<_>>();
-        assert_eq!(rows, [2], "one thread immediately below line 2");
+        assert_eq!(
+            rows,
+            [2, 12, 13],
+            "line 2 thread, outside group heading and past-end thread"
+        );
     });
     view.update_in(cx, |view, window, cx| {
         view.comment(window, cx);

@@ -96,8 +96,8 @@ the dependencies and `docs/src/git.md` describes the tab.
 
 The view groups inline comments by thread, adds files that only have comments
 and places editor blocks below the corresponding base or head lines. File-level
-and outdated threads appear above the first line, even if the file no longer
-loads. No upstream hooks changed.
+and outdated threads appear together under “Outside this file’s diff” at the
+end, even if the file no longer loads. No upstream hooks changed.
 
 ## PR4: Submit a review
 
