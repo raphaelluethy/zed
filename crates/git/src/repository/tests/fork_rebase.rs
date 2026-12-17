@@ -219,7 +219,7 @@ async fn detached_plan_accepts_non_utf8_subjects(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
     git_command(path, ["checkout", "--detach"]);
-    git_command(path, ["commit", "--allow-empty", "-m", "café"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "Zürich"]);
     git_command(path, ["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
     let plan = repository
         .rebase_plan("main".into())
@@ -230,7 +230,7 @@ async fn detached_plan_accepts_non_utf8_subjects(cx: &mut TestAppContext) {
         panic!("expected one commit")
     };
     assert_eq!(commit.sha, plan.head);
-    assert_eq!(commit.subject.as_str(), "caf�");
+    assert_eq!(commit.subject.as_str(), "Z�rich");
     let actions = vec![(plan.head, RebaseAction::Pick)];
     repository
         .rebase_interactive(plan, actions, operation_environment())

@@ -37,7 +37,7 @@ Check these upstream files when syncing:
 
 ## Picker preview dependencies {#picker-preview}
 
-The fork's a792237caf removed the last `util` use from
+The fork's a792237caf1dde6b8af12f3ebe3a3ffd7cea7adb removed the last `util` use from
 `crates/picker_preview/src/picker_preview.rs`, and #31 then dropped `util` from
 `crates/picker_preview/Cargo.toml` so `cargo shear` stays clean. Upstream still
 uses `util::ResultExt` there. If an upstream sync brings that code back, re-add

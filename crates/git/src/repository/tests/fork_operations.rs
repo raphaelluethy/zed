@@ -987,7 +987,7 @@ async fn range_diff_matches_load_commit(cx: &mut TestAppContext) {
 
     fs::write(path.join("tracked"), "edited\n").expect("edit tracked file");
     fs::write(path.join("binary"), b"data\0bytes").expect("write binary file");
-    fs::write(path.join("latin1"), b"caf\xe9\n").expect("write non-UTF-8 file");
+    fs::write(path.join("latin1"), b"Z\xfcrich\n").expect("write non-UTF-8 file");
     git_command(path, ["rm", "deleted"]);
     git_command(path, ["add", "."]);
     git_command(
