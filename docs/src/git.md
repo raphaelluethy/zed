@@ -122,6 +122,12 @@ In a local repository, open the Git Graph with {#action git_graph::Open}. `Cmd`-
 
 The diff uses the older commit as the base. Choose **Swap** to reverse the comparison in the same tab. To unmark a commit, use the same modifier and click it again. A plain click clears all marks and selects one commit.
 
+## Branch actions in the Git Graph
+
+Right-click a branch name or open its submenu under **+N**. Choose **Branch from Here** to create a branch without checking it out. **Check Out Branch** sets up tracking for a remote branch. Only the current branch offers **Rename Branch**.
+
+In a local project, you can also merge, rebase or delete a branch. **Undo** restores a deleted branch at its previous commit, including its upstream and other local branch settings. It cannot restore the reflog. Deleting a remote-tracking branch affects only your local copy.
+
 ## File History
 
 File History shows the commit history for an individual file. Each entry displays the commit's author, timestamp, and message. Selecting a commit opens a diff view filtered to show only the changes made to that file in that commit.

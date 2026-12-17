@@ -1,5 +1,6 @@
 mod conflict_set;
 pub mod diff_buffer_list;
+mod fork_branches;
 mod fork_operations;
 mod fork_rebase;
 pub mod fork_undo;

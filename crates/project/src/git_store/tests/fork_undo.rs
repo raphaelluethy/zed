@@ -479,6 +479,200 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
 }
 
 #[gpui::test]
+async fn branch_from_commit_validates_the_name_and_never_moves_an_existing_ref(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    let parent = git(path, &["rev-parse", "HEAD^"]).await;
+    let create = |name: &str, cx: &mut TestAppContext| {
+        repository.read_with(cx, |repository, cx| {
+            repository.create_branch_at(name.into(), parent.parse().expect("parent"), cx)
+        })
+    };
+    for name in ["-d", "@{-1}", "bad..name", "HEAD", "main"] {
+        create(name, cx).await.expect_err("refused branch");
+    }
+    let events = cx.events::<RepositoryEvent, _>(&repository);
+    create("topic/one", cx).await.expect("create branch");
+    assert!(
+        events
+            .any(|event| futures::future::ready(event == RepositoryEvent::BranchListChanged))
+            .now_or_never()
+            .expect("branch change")
+    );
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["rev-parse", "topic/one"]).await, parent);
+}
+
+#[gpui::test]
+async fn undo_branch_delete_restores_only_the_missing_tip(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let parent = git(path, &["rev-parse", "HEAD^"]).await;
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    for reference in ["refs/heads/topic", "refs/remotes/origin/topic"] {
+        let delete = RecordedOperation::DeleteBranch(git::repository::UndoHead {
+            reference: reference.into(),
+            oid: parent.parse().expect("parent"),
+        });
+        git(path, &["update-ref", reference, &tip]).await;
+        repository
+            .update(cx, |repo, cx| repo.run_recorded(delete.clone(), cx))
+            .await
+            .expect("job")
+            .expect_err("stale menu");
+        git(path, &["update-ref", reference, &parent]).await;
+        record(&repository, delete, cx)
+            .await
+            .undo
+            .await
+            .expect("undo available");
+        assert_eq!(git(path, &["for-each-ref", reference]).await, "");
+        git(path, &["update-ref", reference, &tip]).await;
+        undo(&repository, cx).await.expect_err("name reused");
+        assert_eq!(git(path, &["rev-parse", reference]).await, tip);
+        git(path, &["update-ref", "-d", reference]).await;
+        undo(&repository, cx).await.expect("retry");
+        assert_eq!(git(path, &["rev-parse", reference]).await, parent);
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    }
+}
+
+#[gpui::test]
+async fn undo_branch_delete_restores_tracking_and_local_settings(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["branch", "--track", "topic", "main"]).await;
+    git(path, &["config", "branch.topic.rebase", "true"]).await;
+    let oid = git(path, &["rev-parse", "topic"])
+        .await
+        .parse()
+        .expect("tip");
+    record(
+        &repository,
+        RecordedOperation::DeleteBranch(git::repository::UndoHead {
+            reference: "refs/heads/topic".into(),
+            oid,
+        }),
+        cx,
+    )
+    .await;
+    git(path, &["config", "branch.topic.rebase", "false"]).await;
+    undo(&repository, cx).await.expect_err("new configuration");
+    assert_eq!(git(path, &["for-each-ref", "refs/heads/topic"]).await, "");
+    git(path, &["config", "--remove-section", "branch.topic"]).await;
+    undo(&repository, cx).await.expect("retry");
+    assert_eq!(
+        git(path, &["rev-parse", "--abbrev-ref", "topic@{upstream}"]).await,
+        "main"
+    );
+    assert_eq!(git(path, &["config", "branch.topic.rebase"]).await, "true");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+}
+
+#[gpui::test]
+async fn recorded_rebase_leaves_other_branches_in_place(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["config", "rebase.updateRefs", "true"]).await;
+    git(path, &["branch", "mid"]).await;
+    let mid = git(path, &["rev-parse", "mid"]).await;
+    git(path, &["switch", "-c", "other", "HEAD^"]).await;
+    git(path, &["commit", "--allow-empty", "-m", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    git(path, &["commit", "--allow-empty", "-m", "last"]).await;
+    record(
+        &repository,
+        RecordedOperation::Rebase("refs/heads/other".into()),
+        cx,
+    )
+    .await;
+    undo(&repository, cx).await.expect("undo rebase");
+    assert_eq!(git(path, &["rev-parse", "mid"]).await, mid);
+}
+
+#[gpui::test]
+async fn recorded_rebase_stopped_by_untracked_file(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["switch", "-c", "other", "HEAD^"]).await;
+    git(path, &["commit", "--allow-empty", "-m", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    let file = path.join("u");
+    std::fs::write(&file, "tracked").expect("write");
+    git(path, &["add", "u"]).await;
+    git(path, &["commit", "-m", "add u"]).await;
+    git(path, &["rm", "u"]).await;
+    git(path, &["commit", "-m", "remove u"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    let operation = RecordedOperation::Rebase("refs/heads/other".into());
+    for abort in [true, false] {
+        std::fs::write(&file, "untracked").expect("obstruct replay");
+        let result = repository
+            .update(cx, |repo, cx| repo.run_recorded(operation.clone(), cx))
+            .await
+            .expect("job");
+        match result {
+            Ok(recorded) => assert_eq!(recorded.outcome, OperationOutcome::Stopped),
+            Err(error) => assert!(!error.to_string().contains("branch changed"), "{error:#}"),
+        }
+        assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+        std::fs::remove_file(&file).expect("unblock replay");
+        if abort {
+            repository
+                .update(cx, |repo, cx| repo.abort_operation(cx))
+                .await
+                .expect("job")
+                .expect("abort");
+            undo(&repository, cx)
+                .await
+                .expect_err("abort needs no undo");
+        } else {
+            repository
+                .update(cx, |repo, cx| repo.continue_operation(cx))
+                .await
+                .expect("job")
+                .expect("continue");
+            assert_ne!(git(path, &["rev-parse", "HEAD"]).await, original);
+            undo(&repository, cx).await.expect("undo continued rewrite");
+        }
+        assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    }
+}
+
+#[gpui::test]
+async fn undo_rebase_after_a_conflict_restores_the_original_branch(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["switch", "-c", "other", "HEAD^"]).await;
+    std::fs::write(path.join("tracked"), "conflict").expect("diverge");
+    git(path, &["commit", "-am", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    let stopped = record(
+        &repository,
+        RecordedOperation::Rebase("refs/heads/other".into()),
+        cx,
+    )
+    .await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    repository
+        .update(cx, |repo, cx| repo.skip_operation(cx))
+        .await
+        .expect("job")
+        .expect("skip");
+    stopped.undo.await.expect("ready");
+    undo(&repository, cx).await.expect("undo");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}
+
+#[gpui::test]
 async fn hard_undo_checks_head_and_tree_and_retries(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();

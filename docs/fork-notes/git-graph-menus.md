@@ -37,3 +37,32 @@ Upstream files to check during a sync:
 - `docs/src/git.md` describes the gestures and comparison direction.
 
 GM1 fixes no upstream bug.
+
+## GM2: Branch actions
+
+Right-click a branch or open its submenu under `+N`. Check Out Branch uses
+Zed's tracking checkout for remote branches. Only the current branch offers
+Rename. Branch from Here creates a ref without switching branches. Local
+repositories check the literal ref with `git check-ref-format`. Remote projects
+use the host's create-only ref edit, so the client doesn't need Git installed.
+
+Merge, rebase and delete require a local project. Before deleting a local
+branch, Zed checks that no worktree uses it and its upstream (or HEAD if the
+upstream is missing) contains its tip. Git checks the expected tip again when
+deleting the ref. Deleting a remote-tracking branch never pushes to the remote.
+Undo recreates the deleted ref at its recorded commit if the name is still
+free. For local branches it also restores tracking and other local branch
+settings using [Git Flow's rollback](./git-operations.md), without switching
+branches. Git deletes the reflog, so Undo cannot restore it. The branch picker
+keeps its own delete command.
+
+Upstream files to check during a sync:
+
+- `crates/git_ui/src/git_ui.rs` registers `branch_context_menu`.
+- `crates/git_ui/src/git_graph.rs` passes the repository and commit to the
+  shared menu for both visible and hidden refs and loads the menu tests.
+- `crates/project/src/git_store.rs` registers `fork_branches` for branch
+  creation and the `BranchListChanged` event.
+- `docs/src/git.md` explains branch actions and what Undo restores.
+
+GM2 fixes no upstream bug.

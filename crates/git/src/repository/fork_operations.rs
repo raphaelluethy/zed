@@ -122,6 +122,13 @@ impl BlobBudget {
 pub trait ForkGitOperations: ForkRebase + ForkUndo {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
+    fn delete_branch_recorded(
+        self: Arc<Self>,
+        _tip: UndoHead,
+    ) -> BoxFuture<'static, Result<FlowUndo>> {
+        async { bail!("Branch deletion requires a local Git repository") }.boxed()
+    }
+
     /// A failed step can still leave earlier steps to undo.
     fn run_flow(
         self: Arc<Self>,
@@ -213,6 +220,16 @@ impl ForkGitOperations for RealGitRepository {
         let git_dir = self.path();
         self.executor
             .spawn(async move { operation_in_progress(&git_dir) })
+            .boxed()
+    }
+
+    fn delete_branch_recorded(
+        self: Arc<Self>,
+        tip: UndoHead,
+    ) -> BoxFuture<'static, Result<FlowUndo>> {
+        self.executor
+            .clone()
+            .spawn(async move { FlowUndo::delete_branch(&self, tip).await })
             .boxed()
     }
 
@@ -463,12 +480,16 @@ impl RealGitRepository {
                     operation_in_progress(&git.git_directory)?.is_none(),
                     "Another Git operation is in progress"
                 );
-                let mut command = git.build_command(&[operation.command()]);
-                if operation == GitOperation::Rebase {
+                let mut command = if operation == GitOperation::Rebase {
                     git.clear_rebase_files()?;
+                    // Undo restores only the current branch.
+                    git.build_command_with_config(
+                        &[("rebase.updateRefs", "false")],
+                        &[operation.command()],
+                    )
                 } else {
-                    command.arg("--no-edit");
-                }
+                    git.build_command(&[operation.command(), "--no-edit"])
+                };
                 command.args(revisions);
                 git.run_operation(command, None).await
             })

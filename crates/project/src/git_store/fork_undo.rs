@@ -9,10 +9,13 @@ use git::repository::{
 
 const MAX_ENTRIES: usize = 50;
 
+#[derive(Clone)]
 pub enum RecordedOperation {
     Reset { commit: String, mode: RestoreMode },
     CheckoutDetached(String),
+    DeleteBranch(UndoHead),
     Merge(String),
+    Rebase(String),
     CherryPick(Vec<String>),
     Revert(Vec<String>),
     Flow(FlowOperation),
@@ -24,7 +27,9 @@ impl RecordedOperation {
         match self {
             Self::Reset { .. } => "Reset",
             Self::CheckoutDetached(_) => "Detached checkout",
+            Self::DeleteBranch(_) => "Delete branch",
             Self::Merge(_) => "Merge",
+            Self::Rebase(_) => "Rebase",
             Self::CherryPick(_) => "Cherry-pick",
             Self::Revert(_) => "Revert",
             Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
@@ -49,9 +54,10 @@ impl RecordedOperation {
                 backend.checkout_detached(commit, environment).await?
             }
             Self::Merge(branch) => return backend.merge(branch, environment).await,
+            Self::Rebase(target) => return backend.rebase(target, environment).await,
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
-            Self::Flow(_) => bail!("Git Flow requires multi-ref undo"),
+            Self::Flow(_) | Self::DeleteBranch(_) => bail!("Operation requires branch undo"),
             Self::Discard(_) => bail!("Discard requires a file backup"),
         }
         Ok(OperationOutcome::Completed)
@@ -248,11 +254,11 @@ impl UndoEntry {
         id: UndoId,
         restore: Restore,
         backend: &dyn GitRepository,
-        outcome: &Result<OperationOutcome>,
+        mut outcome: Result<OperationOutcome>,
         ready: Option<oneshot::Sender<UndoId>>,
-    ) -> Result<()> {
+    ) -> Result<OperationOutcome> {
         let unchanged = matches!(&restore, Restore::Tip(tip) if tip.before == tip.after);
-        let (stop, pending) = match outcome {
+        let (stop, pending) = match &outcome {
             Ok(OperationOutcome::Stopped) => {
                 let stop = Stop::read(backend)
                     .await?
@@ -260,14 +266,17 @@ impl UndoEntry {
                 (Some(stop), ready)
             }
             Err(_) if matches!(restore, Restore::Flow(_)) => (None, None),
-            Err(_) => {
-                let stop = Stop::read(backend).await.log_err().flatten();
-                if stop.is_none() && unchanged {
-                    return Ok(());
+            Err(error) => match Stop::read(backend).await.log_err().flatten() {
+                // Git can reschedule a pick without leaving unmerged index entries.
+                Some(stop) if stop.operation == GitOperation::Rebase => {
+                    log::warn!("Rebase stopped: {error:#}");
+                    outcome = Ok(OperationOutcome::Stopped);
+                    (Some(stop), ready)
                 }
-                (stop, None)
-            }
-            Ok(OperationOutcome::Completed) if unchanged => return Ok(()),
+                None if unchanged => return outcome,
+                stop => (stop, None),
+            },
+            Ok(OperationOutcome::Completed) if unchanged => return outcome,
             Ok(OperationOutcome::Completed) => {
                 if let Some(ready) = ready
                     && ready.send(id).is_err()
@@ -294,7 +303,7 @@ impl UndoEntry {
                 pending,
             },
         );
-        Ok(())
+        outcome
     }
 }
 
@@ -328,42 +337,49 @@ impl Repository {
                 let (ready, undo) = oneshot::channel();
                 if let RecordedOperation::Discard(paths) = operation {
                     let backup = discard::run(local, paths, repository, &mut async_cx).await?;
-                    let outcome = Ok(OperationOutcome::Completed);
-                    UndoEntry::record(
+                    let outcome = UndoEntry::record(
                         &log,
                         id,
                         Restore::Discard(Arc::new(backup)),
                         &*backend,
-                        &outcome,
+                        Ok(OperationOutcome::Completed),
                         Some(ready),
                     )
                     .await?;
-                    return Ok(RecordedOutcome {
-                        outcome: outcome?,
-                        undo,
-                    });
+                    return Ok(RecordedOutcome { outcome, undo });
                 }
                 if let RecordedOperation::Flow(operation) = operation {
                     let (result, flow) = local.backend.run_flow(operation, local.environment).await;
                     let outcome = result.map(|()| OperationOutcome::Completed);
-                    if let Some(flow) = flow {
+                    let outcome = if let Some(flow) = flow {
                         UndoEntry::record(
                             &log,
                             id,
                             Restore::Flow(Box::new(flow)),
                             &*backend,
-                            &outcome,
+                            outcome,
                             Some(ready),
                         )
-                        .await?;
-                        if let Err(error) = outcome {
-                            return Err(PartialFlowError { id, error }.into());
-                        }
-                    }
-                    return Ok(RecordedOutcome {
-                        outcome: outcome?,
-                        undo,
-                    });
+                        .await
+                        .map_err(|error| PartialFlowError { id, error })?
+                    } else {
+                        outcome?
+                    };
+                    return Ok(RecordedOutcome { outcome, undo });
+                }
+                if let RecordedOperation::DeleteBranch(tip) = operation {
+                    let deleted = local.backend.delete_branch_recorded(tip).await?;
+                    let restore = Restore::Flow(Box::new(deleted));
+                    let outcome = UndoEntry::record(
+                        &log,
+                        id,
+                        restore,
+                        &*backend,
+                        Ok(OperationOutcome::Completed),
+                        Some(ready),
+                    )
+                    .await?;
+                    return Ok(RecordedOutcome { outcome, undo });
                 }
                 let before = backend
                     .undo_head()
@@ -374,12 +390,17 @@ impl Repository {
                     _ => RestoreMode::Hard,
                 };
                 let detach = matches!(operation, RecordedOperation::CheckoutDetached(_));
+                let rebase = matches!(operation, RecordedOperation::Rebase(_));
                 let outcome = operation.run_single_tip(local).await;
                 let after = backend
                     .undo_head()
                     .await
                     .context("Operation ran but Git could not read the resulting HEAD for undo")?;
-                let expected_ref = if detach && outcome.is_ok() {
+                let expected_ref = if (detach && outcome.is_ok())
+                    || (rebase
+                        && !matches!(outcome, Ok(OperationOutcome::Completed))
+                        && after.reference == "HEAD")
+                {
                     "HEAD"
                 } else {
                     &before.reference
@@ -393,11 +414,9 @@ impl Repository {
                     after,
                     mode,
                 });
-                UndoEntry::record(&log, id, tip, &*backend, &outcome, Some(ready)).await?;
-                Ok(RecordedOutcome {
-                    outcome: outcome?,
-                    undo,
-                })
+                let outcome =
+                    UndoEntry::record(&log, id, tip, &*backend, outcome, Some(ready)).await?;
+                Ok(RecordedOutcome { outcome, undo })
             },
         )
     }
@@ -450,8 +469,13 @@ impl Repository {
                 .pop_back()
                 .context("Missing undo for stopped operation")?;
             if !abort || outcome.is_err() {
+                let expected = if matches!(outcome, Ok(OperationOutcome::Completed)) {
+                    &tip.before.reference
+                } else {
+                    &head.reference
+                };
                 anyhow::ensure!(
-                    after.reference == head.reference,
+                    after.reference == *expected,
                     "Cannot record undo: the checked-out branch changed during the operation"
                 );
                 let before = if manual_commit { head } else { tip.before };
@@ -460,7 +484,8 @@ impl Repository {
                     after,
                     mode: tip.mode,
                 });
-                UndoEntry::record(&log, entry.id, tip, &*backend, &outcome, entry.pending).await?;
+                return UndoEntry::record(&log, entry.id, tip, &*backend, outcome, entry.pending)
+                    .await;
             }
             outcome
         })
