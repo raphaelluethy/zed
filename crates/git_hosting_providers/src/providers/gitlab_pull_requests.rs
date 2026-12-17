@@ -107,7 +107,7 @@ impl PullRequestHost for Gitlab {
                 previous_path,
                 line,
                 side,
-                ..
+                base_line,
             } => {
                 let field = if *side == DiffSide::Left {
                     "old_line"
@@ -119,13 +119,17 @@ impl PullRequestHost for Gitlab {
                     .start_sha
                     .context("Missing target commit")?
                     .to_string();
+                let mut position = json!({
+                    "position_type":"text", "base_sha":base,"head_sha":head,"start_sha":start,
+                    "old_path":previous_path.as_ref().unwrap_or(path).as_unix_str(),"new_path":path.as_unix_str(),(field):line
+                });
+                if let Some(old_line) = base_line {
+                    position["old_line"] = json!(old_line);
+                }
                 (
                     Method::POST,
                     endpoint("/discussions")?,
-                    json!({"body":body,"position":{
-                        "position_type":"text", "base_sha":base,"head_sha":head,"start_sha":start,
-                        "old_path":previous_path.as_ref().unwrap_or(path).as_unix_str(),"new_path":path.as_unix_str(),(field):line
-                    }}),
+                    json!({"body":body,"position":position}),
                 )
             }
             ReviewAction::Approve | ReviewAction::RequestChanges => {

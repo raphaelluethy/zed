@@ -58,11 +58,23 @@ impl PullRequestView {
         } else {
             DiffSide::Right
         };
+        let line = info.buffer_row?;
+        let base_line = if info.diff_status.is_none() {
+            let buffer = snapshot.as_singleton()?;
+            let diff = snapshot.diff_for_buffer_id(buffer.remote_id())?;
+            Some(
+                diff.buffer_point_to_base_text_point(language::Point::new(line, 0), buffer)
+                    .row
+                    + 1,
+            )
+        } else {
+            None
+        };
         Some(ReviewAction::Comment {
             path: file.path.clone(),
             previous_path: file.previous_path.clone(),
-            line: info.buffer_row? + 1,
-            base_line: None,
+            line: line + 1,
+            base_line,
             side,
         })
     }

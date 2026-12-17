@@ -161,6 +161,24 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
             .map(|(row, _)| row.0)
             .collect::<Vec<_>>();
         assert_eq!(rows, [3], "base line 2 is head line 3 after inserting x");
+        let point = language::Point::new(2, 0);
+        editor.change_selections(Default::default(), window, cx, |selections| {
+            selections.select_ranges([point..point])
+        });
+    });
+    view.update_in(cx, |view, window, cx| {
+        view.comment(window, cx);
+        assert!(matches!(
+            view.composer.take(),
+            Some((
+                ReviewAction::Comment {
+                    line: 3,
+                    base_line: Some(2),
+                    ..
+                },
+                _
+            ))
+        ));
     });
     view.update_in(cx, |view, window, cx| view.select(2, window, cx));
     cx.run_until_parked();
@@ -176,6 +194,8 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
         assert_eq!(rows, [2], "one thread immediately below line 2");
     });
     view.update_in(cx, |view, window, cx| {
+        view.comment(window, cx);
+        assert!(view.composer.is_none());
         view.compose(ReviewAction::Approve, window, cx)
     });
     cx.run_until_parked();
