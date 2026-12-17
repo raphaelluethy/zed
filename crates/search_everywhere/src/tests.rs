@@ -310,6 +310,7 @@ async fn deferred_symbols_with_same_name_keep_their_identity(cx: &mut TestAppCon
         async move {
             wait.await?;
             Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![
+                deferred_symbol("new", Some("A"), lsp::SymbolKind::FUNCTION),
                 deferred_symbol("newer", Some("C"), lsp::SymbolKind::FUNCTION),
             ])))
         }
@@ -352,11 +353,23 @@ async fn deferred_symbols_with_same_name_keep_their_identity(cx: &mut TestAppCon
         for right in left + 1..symbols.len() {
             assert!(!same_symbol(&symbols[left], &symbols[right]));
             assert!(
-                !(PreviewTarget::Symbol(symbols[left].clone())
-                    == PreviewTarget::Symbol(symbols[right].clone()))
+                PreviewTarget::Symbol(symbols[left].clone())
+                    != PreviewTarget::Symbol(symbols[right].clone())
             );
         }
     }
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(0, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, cx| {
+        assert!(picker.delegate.try_get_preview_data_for_match(cx).is_some());
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(1, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, cx| {
+        assert!(picker.delegate.try_get_preview_data_for_match(cx).is_some());
+    });
     search.update_in(cx, |picker, window, cx| {
         picker.set_selected_index(target_index, None, true, window, cx);
     });
@@ -379,6 +392,36 @@ async fn deferred_symbols_with_same_name_keep_their_identity(cx: &mut TestAppCon
         assert!(same_symbol(&symbol, &selected));
         assert_eq!(symbol.container_name, selected.container_name);
         assert_eq!(symbol.kind, selected.kind);
+
+        let source = &picker
+            .delegate
+            .symbols
+            .as_ref()
+            .expect("symbols picker")
+            .0
+            .read(cx)
+            .delegate;
+        let same_container_symbols = (0..source.match_count())
+            .filter_map(|index| source.symbol_for_match(index).cloned())
+            .filter(|symbol| {
+                symbol.name == "new"
+                    && symbol.container_name.as_deref() == Some("A")
+                    && symbol.kind == SymbolKind::Function
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(same_container_symbols.len(), 2);
+        assert_ne!(
+            same_container_symbols[0].source_language_server_id,
+            same_container_symbols[1].source_language_server_id
+        );
+        assert!(!same_symbol(
+            &same_container_symbols[0],
+            &same_container_symbols[1]
+        ));
+        assert!(
+            PreviewTarget::Symbol(same_container_symbols[0].clone())
+                != PreviewTarget::Symbol(same_container_symbols[1].clone())
+        );
     });
 }
 
