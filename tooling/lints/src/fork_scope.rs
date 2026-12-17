@@ -52,14 +52,17 @@ impl ForkScope {
 
 pub(crate) fn is_async_command(cx: &LateContext<'_>, method: DefId) -> bool {
     // smol re-exports async_process; the path printed by rustc depends on imports.
+    matches!(
+        cx.tcx.crate_name(method.krate).as_str(),
+        "async_process" | "tokio" | "util"
+    ) && is_inherent_method_on(cx, method, "Command")
+}
+
+pub(crate) fn is_inherent_method_on(cx: &LateContext<'_>, method: DefId, name: &str) -> bool {
     let Some(implementation) = cx.tcx.inherent_impl_of_assoc(method) else {
         return false;
     };
     let ty = cx.tcx.type_of(implementation).skip_binder();
-    matches!(
-        cx.tcx.crate_name(method.krate).as_str(),
-        "async_process" | "tokio" | "util"
-    ) && ty
-        .ty_adt_def()
-        .is_some_and(|ty| cx.tcx.item_name(ty.did()).as_str() == "Command")
+    ty.ty_adt_def()
+        .is_some_and(|ty| cx.tcx.item_name(ty.did()).as_str() == name)
 }

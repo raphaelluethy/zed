@@ -1,0 +1,39 @@
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:9:5
+   |
+LL |     Command::new().arg().spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `-D fork-missing-kill-on-drop` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(fork_missing_kill_on_drop)]`
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:13:5
+   |
+LL |     command.spawn();
+   |     ^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:20:5
+   |
+LL |     conditional.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:21:5
+   |
+LL | /     match condition {
+LL | |         true => Command::new(),
+LL | |         false => configured(),
+LL | |     }
+LL | |     .status();
+   | |_____________^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:26:5
+   |
+LL |     GitBinary::output_bounded(&mut Command::new(), 1, 2);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to 5 previous errors
+
