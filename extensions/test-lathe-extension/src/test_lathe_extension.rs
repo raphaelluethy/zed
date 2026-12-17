@@ -20,6 +20,14 @@ impl zed::Extension for Probe {
             })
             .is_ok()
         );
+        #[cfg(not(feature = "v2"))]
+        assert!(
+            commands::register_command(&commands::CommandSpec {
+                id: "write".into(),
+                title: "Write Buffer".into(),
+            })
+            .is_ok()
+        );
         Self
     }
 
@@ -59,8 +67,37 @@ mod wit {
 
     impl exports::lathe::extension::command_handler::Guest for super::Probe {
         fn run_command(id: String) -> Result<(), String> {
+            use lathe::extension::buffers::*;
             match id.as_str() {
-                "read" => lathe::extension::buffers::active_buffer().map(drop),
+                "read" => active_buffer().map(drop),
+                "write" => {
+                    let read = || active_buffer()?.ok_or_else(|| "expected an editor".to_string());
+                    let edit = |start, end, text: &str| BufferEdit {
+                        range: ByteRange { start, end },
+                        text: text.into(),
+                    };
+                    let first = read()?;
+                    assert_eq!(first.text, "aéz");
+                    let current = read()?;
+                    assert_ne!(current.version, first.version);
+                    assert!(edit_active_buffer(first.version, &[edit(0, 1, "!")]).is_err());
+                    for edits in [
+                        vec![edit(0, 1, "!"), edit(2, 3, "?")],
+                        vec![edit(1, 4, "!"), edit(3, 4, "?")],
+                        vec![edit(3, 5, "!")],
+                    ] {
+                        assert!(edit_active_buffer(read()?.version, &edits).is_err());
+                        assert_eq!(read()?.text, first.text);
+                    }
+                    edit_active_buffer(read()?.version, &[edit(0, 1, "AB"), edit(3, 4, "C")])?;
+                    select_in_active_buffer(read()?.version, &[ByteRange { start: 2, end: 4 }])?;
+                    let selected = read()?;
+                    assert!(matches!(
+                        selected.selections.as_slice(),
+                        [ByteRange { start: 2, end: 4 }]
+                    ));
+                    Ok(())
+                }
                 "late" => lathe::extension::commands::register_command(
                     &lathe::extension::commands::CommandSpec {
                         id: "late".into(),

@@ -1,5 +1,7 @@
+use futures::channel::oneshot;
+
 use crate::{
-    Capability, Slot,
+    Capability, Reply, Request, Slot,
     bindings::{
         v1::lathe::extension::{buffers, commands, events, extension_settings, tasks, ui},
         v2::lathe::extension0_2_0::{
@@ -48,25 +50,51 @@ impl commands::Host for Slot {
     }
 }
 
+async fn request<T>(
+    slot: &mut Slot,
+    capability: Capability,
+    build: impl FnOnce(Reply<T>) -> Request,
+) -> Result<T, String> {
+    let state = slot.as_mut().ok_or("permission denied")?;
+    state.require(capability)?;
+    let (reply, result) = oneshot::channel();
+    state
+        .requests
+        .as_ref()
+        .ok_or("no workspace")?
+        .unbounded_send(build(reply))
+        .map_err(|_| "workspace closed")?;
+    result
+        .await
+        .map_err(|_| "request cancelled")?
+        .map_err(|error| error.to_string())
+}
+
 impl buffers::Host for Slot {
     async fn active_buffer(&mut self) -> Result<Option<buffers::BufferSnapshot>, String> {
-        unavailable(self, Capability::BufferRead)
+        request(self, Capability::BufferRead, Request::Read).await
     }
 
     async fn edit_active_buffer(
         &mut self,
-        _: u64,
-        _: Vec<buffers::BufferEdit>,
+        version: u64,
+        edits: Vec<buffers::BufferEdit>,
     ) -> Result<(), String> {
-        unavailable(self, Capability::BufferWrite)
+        request(self, Capability::BufferWrite, |reply| {
+            Request::Edit(version, edits, reply)
+        })
+        .await
     }
 
     async fn select_in_active_buffer(
         &mut self,
-        _: u64,
-        _: Vec<buffers::ByteRange>,
+        version: u64,
+        ranges: Vec<buffers::ByteRange>,
     ) -> Result<(), String> {
-        unavailable(self, Capability::BufferWrite)
+        request(self, Capability::BufferWrite, |reply| {
+            Request::Select(version, ranges, reply)
+        })
+        .await
     }
 }
 

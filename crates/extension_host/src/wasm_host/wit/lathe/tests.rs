@@ -109,7 +109,12 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let extension = load(&directory).await?;
     drop(extension.clone());
     assert!(probe(&extension, "late").await?.is_err());
-    assert!(extension.run_lathe_command("unknown".into()).await.is_err());
+    assert!(
+        extension
+            .run_lathe_command("unknown".into(), None)
+            .await
+            .is_err()
+    );
     let denied = probe(&extension, "read").await?;
     assert!(
         denied
@@ -125,11 +130,11 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     );
     assert_eq!(
         extension
-            .run_lathe_command("read".into())
+            .run_lathe_command("read".into(), None)
             .await
-            .expect_err("buffer stub")
+            .expect_err("headless")
             .to_string(),
-        "not available yet"
+        "no workspace"
     );
     let bytes = fs.load_bytes(&directory.join("extension.wasm")).await?;
     let bytes_only = host
@@ -249,7 +254,12 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let upstream = host
         .load_extension(upstream, &Arc::new(manifest), &cx)
         .await?;
-    assert!(upstream.run_lathe_command("read".into()).await.is_err());
+    assert!(
+        upstream
+            .run_lathe_command("read".into(), None)
+            .await
+            .is_err()
+    );
     upstream
         .call(|_, store| async move { assert!(store.data().lathe.is_none()) }.boxed())
         .await?;

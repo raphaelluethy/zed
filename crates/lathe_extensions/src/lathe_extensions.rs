@@ -1,3 +1,4 @@
+mod buffers;
 mod permissions;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,7 @@ use extension_host::{
     ExtensionStore,
     wasm_host::{LatheInitializer, WasmExtension},
 };
+use futures::channel::mpsc;
 use gpui::{App, Context, Global, Subscription, Task, Window, actions};
 use lathe_extension_host::HookHandle;
 use permissions::{PermissionPicker, Permissions};
@@ -177,7 +179,7 @@ fn refresh(cx: &mut App) {
 fn run_command(
     workspace: &mut Workspace,
     action: &RunCommand,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     let extension = installed(cx)
@@ -199,12 +201,18 @@ fn run_command(
         Permissions::retry_prompt(&action.extension_id, cx);
     }
     let command = action.command_id.clone();
-    let task = cx.spawn(async move |workspace, cx| {
-        if let Err(error) = extension.run_lathe_command(command.clone()).await {
+    let mut call = buffers::Call::command(workspace, cx);
+    let task = cx.spawn_in(window, async move |workspace, cx| {
+        let (sender, requests) = mpsc::unbounded();
+        let (result, ()) = futures::join!(
+            extension.run_lathe_command(command.clone(), Some(sender)),
+            call.serve(requests, cx),
+        );
+        if let Err(error) = result {
             let denied = error.to_string().starts_with("permission denied:");
             if denied {
                 // The guest can finish before the UI drains its permission requests.
-                cx.update(Permissions::refresh);
+                cx.update(|_, cx| Permissions::refresh(cx)).log_err();
             }
             workspace
                 .update(cx, |workspace, cx| {

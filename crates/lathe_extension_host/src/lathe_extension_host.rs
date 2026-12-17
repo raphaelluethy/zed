@@ -8,7 +8,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
+pub use bindings::v1::lathe::extension::buffers;
 pub use bindings::{Bindings, Linkers, with_bindings};
+use futures::channel::{mpsc, oneshot};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
@@ -133,6 +135,15 @@ impl Hooks for Grants {
 
 pub type Slot = Option<Box<State>>;
 
+pub type Requests = mpsc::UnboundedSender<Request>;
+pub type Reply<T> = oneshot::Sender<Result<T>>;
+
+pub enum Request {
+    Read(Reply<Option<buffers::BufferSnapshot>>),
+    Edit(u64, Vec<buffers::BufferEdit>, Reply<()>),
+    Select(u64, Vec<buffers::ByteRange>, Reply<()>),
+}
+
 #[derive(Debug)]
 pub struct Contributions {
     pub commands: BTreeMap<Arc<str>, Arc<str>>,
@@ -148,6 +159,7 @@ pub struct State {
     commands: Option<BTreeMap<Arc<str>, Arc<str>>>,
     pub hooks: HookHandle,
     pub in_command: bool,
+    pub requests: Option<Requests>,
     bindings: Option<Bindings>,
 }
 
@@ -168,6 +180,7 @@ impl State {
             commands: Some(BTreeMap::new()),
             hooks,
             in_command: false,
+            requests: None,
             bindings: None,
         }))
     }

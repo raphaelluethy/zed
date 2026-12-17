@@ -96,3 +96,21 @@ Upstream files to check when syncing EA1b:
 - `crates/extension_host/src/wasm_host.rs` (+19/−2) prepares marked loads,
   retains their declarations and commands, and leaves their channel open until
   unload. Ordinary Zed extensions keep the upstream drop behavior.
+
+## EA2: Read and edit the invoking buffer {#ea2}
+
+Each command captures the editor and its single buffer before it enters the
+extension queue. Changing tabs won't redirect an edit. `active-buffer` returns
+`none` for other items and for editors with multiple excerpts. The UI clones
+Zed's text snapshot and collects file metadata and selections. A background
+task copies the text for Wasm and checks edit and selection ranges against
+UTF-8 boundaries. Zed refuses reads over 16 MiB before copying the text.
+Lathe copied the text on the UI thread.
+
+Read with `buffer:read` before using `buffer:write`. An edit or selection
+change consumes the latest snapshot. The UI checks the buffer version again
+immediately before applying the change. It rejects overlapping edits and
+read-only writes and isolates each edit batch as one undo step.
+
+The only upstream change is `Cargo.lock` (+3/−0). The host uses `futures` for
+per-call requests. Only the UI links `editor`, `language` and `text` for them.

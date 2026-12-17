@@ -392,6 +392,10 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
                 .expect("keymap action");
             assert!(command.action.partial_eq(&*action));
         }
+        assert_eq!(
+            commands.next().expect("write").name.as_ref(),
+            "Lathe host test: Write Buffer"
+        );
         assert!(commands.next().is_none());
         drop(commands);
         CommandPaletteFilter::global_mut(cx).hide_namespace("extension");
@@ -505,7 +509,7 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     cx.run_until_parked();
     assert!(
         extension
-            .run_lathe_command("read".into())
+            .run_lathe_command("read".into(), None)
             .await
             .expect_err("revoked")
             .to_string()
@@ -515,11 +519,11 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     cx.run_until_parked();
     assert_eq!(
         extension
-            .run_lathe_command("read".into())
+            .run_lathe_command("read".into(), None)
             .await
-            .expect_err("granted stub")
+            .expect_err("headless")
             .to_string(),
-        "not available yet"
+        "no workspace"
     );
 
     let unload = |cx: &mut VisualTestContext| {
@@ -549,6 +553,88 @@ async fn exercise_extension(cx: &mut TestAppContext) -> Result<()> {
     assert_eq!(database.read_kvp(&key(ID))?, None);
     cx.update(|window, _| window.remove_window());
     cx.run_until_parked();
+    Ok(())
+}
+
+#[gpui::test]
+async fn edit_invoking_buffer(cx: &mut TestAppContext) {
+    exercise_buffer(cx).await.expect("buffer command");
+}
+
+async fn exercise_buffer(cx: &mut TestAppContext) -> Result<()> {
+    use gpui::AppContext as _;
+    let (app, store) = setup(cx);
+    let fs = RealFs::new(None, cx.executor());
+    let work = tempfile::tempdir()?;
+    let host = test_host(&app, &store, &fs, work.path(), cx);
+    let source = work.path().join(ID);
+    std::fs::create_dir(&source)?;
+    std::fs::write(
+        source.join("extension.toml"),
+        MANIFEST.replace("ui:status", "buffer:write"),
+    )?;
+    std::fs::copy(
+        build_fixtures().await?.join("test_lathe_extension.wasm"),
+        source.join("extension.wasm"),
+    )?;
+    let manifest = Arc::new(ExtensionManifest::load(fs.clone(), &source).await?);
+    let extension = WasmExtension::load(&source, &manifest, host.clone(), &cx.to_async()).await?;
+    host.lathe_hooks
+        .get()
+        .context("permissions")?
+        .grants()
+        .set(ID.into(), [BufferRead, BufferWrite].into());
+    store.update(cx, |store, cx| {
+        store.wasm_extensions.push((manifest, extension.clone()));
+        cx.emit(extension_host::Event::ExtensionsUpdated);
+    });
+    let project = Project::test(app.fs.clone(), [], cx).await;
+    let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
+    let buffer = cx.new(|cx| language::Buffer::local("aé", cx));
+    let editor = workspace.update_in(cx, |workspace, window, cx| {
+        let editor = cx.new(|cx| editor::Editor::for_buffer(buffer.clone(), None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        buffer.update(cx, |buffer, cx| buffer.edit([(3..3, "z")], None, cx));
+        run_command(
+            workspace,
+            &RunCommand {
+                extension_id: ID.into(),
+                command_id: "write".into(),
+            },
+            window,
+            cx,
+        );
+        let oversized = "a".repeat(1023) + "\n";
+        let other = cx.new(|cx| language::Buffer::local(oversized.repeat(16384) + "x", cx));
+        let other = cx.new(|cx| editor::Editor::for_buffer(other, None, window, cx));
+        workspace.add_item_to_active_pane(Box::new(other), None, true, window, cx);
+        editor
+    });
+    cx.update(|_, cx| cx.global::<LatheExtensions>().running.borrow_mut().pop())
+        .context("command")?
+        .await;
+    editor.update(cx, |editor, cx| {
+        editor::test::assert_text_with_selections(editor, "AB«éˇ»C", cx)
+    });
+    assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+    buffer.update(cx, |buffer, cx| {
+        buffer.undo(cx);
+        assert_eq!(buffer.text(), "aéz");
+    });
+    let mut call = workspace.read_with(cx, buffers::Call::command);
+    let mut window = cx.update(|window, cx| window.to_async(cx));
+    let (sender, requests) = mpsc::unbounded();
+    let (read, ()) = futures::join!(
+        extension.run_lathe_command("read".into(), Some(sender)),
+        call.serve(requests, &mut window),
+    );
+    assert!(
+        read.expect_err("16 MiB + 1 byte")
+            .to_string()
+            .contains("16 MiB")
+    );
+    cx.update(|window, _| window.remove_window());
     Ok(())
 }
 

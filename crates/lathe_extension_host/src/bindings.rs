@@ -113,6 +113,7 @@ pub async fn with_bindings<T: 'static, R>(
         fn drop(&mut self) {
             if let Some(state) = (self.slot)(self.store.data_mut()) {
                 state.in_command = false;
+                state.requests = None;
                 state.bindings = self.bindings.take();
             }
         }

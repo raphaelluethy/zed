@@ -6,7 +6,9 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{Context as _, Result, bail};
 use futures::FutureExt as _;
 use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, Global};
-use lathe_extension_host::{ApiVersion, Bindings, HookHandle, Linkers, State, with_bindings};
+use lathe_extension_host::{
+    ApiVersion, Bindings, HookHandle, Linkers, Requests, State, with_bindings,
+};
 use release_channel::ReleaseChannel;
 use semver::Version;
 use wasmtime::{Store, component::Component};
@@ -46,7 +48,11 @@ impl WasmExtension {
         }
     }
 
-    pub async fn run_lathe_command(&self, command_id: Arc<str>) -> Result<()> {
+    pub async fn run_lathe_command(
+        &self,
+        command_id: Arc<str>,
+        requests: Option<Requests>,
+    ) -> Result<()> {
         anyhow::ensure!(
             self.lathe
                 .as_ref()
@@ -59,12 +65,13 @@ impl WasmExtension {
                 store,
                 |state| &mut state.lathe,
                 async move |bindings, store| {
-                    store
+                    let state = store
                         .data_mut()
                         .lathe
                         .as_mut()
-                        .context("missing Lathe state")?
-                        .in_command = true;
+                        .context("missing Lathe state")?;
+                    state.in_command = true;
+                    state.requests = requests;
                     let result = match bindings {
                         Bindings::V0_1(guest) => {
                             guest

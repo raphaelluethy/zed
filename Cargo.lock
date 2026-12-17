@@ -10136,6 +10136,7 @@ name = "lathe_extension_host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures 0.3.34",
  "log",
  "parking_lot",
  "pollster 0.4.0",
@@ -10160,6 +10161,7 @@ dependencies = [
  "fuzzy",
  "gpui",
  "gpui_tokio",
+ "language",
  "lathe_extension_host",
  "log",
  "menu",
@@ -10174,6 +10176,7 @@ dependencies = [
  "serde_json",
  "settings",
  "tempfile",
+ "text",
  "ui",
  "util",
  "vim",
