@@ -134,24 +134,24 @@ impl DiscardBackup {
 
         // Writing the real index fails if an unrelated file has conflicts.
         // Stash creation also runs filters on unrelated working files.
+        let temporary = tempfile::tempdir()?;
+        git.index_file_path = Some(temporary.path().join("index"));
+        let staged = git.discard_tree(&initial_index).await?;
+        let parent = git
+            .run(&["commit-tree", &staged, "-m", "Zed discard index"])
+            .await?;
+        ensure_revision_is_not_an_option(&parent)?;
+        let tree = git.discard_tree(&before).await?;
+        git.index_file_path = None;
         let commit = git
-            .with_temp_index(async |git| {
-                let staged = git.discard_tree(&initial_index).await?;
-                let parent = git
-                    .run(&["commit-tree", &staged, "-m", "Zed discard index"])
-                    .await?;
-                ensure_revision_is_not_an_option(&parent)?;
-                let tree = git.discard_tree(&before).await?;
-                git.run(&[
-                    "commit-tree",
-                    &tree,
-                    "-p",
-                    &parent,
-                    "-m",
-                    "Zed discard backup",
-                ])
-                .await
-            })
+            .run(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                &parent,
+                "-m",
+                "Zed discard backup",
+            ])
             .await?;
         let oid = commit.parse()?;
         ensure!(
