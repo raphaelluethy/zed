@@ -6140,7 +6140,6 @@ dependencies = [
  "gpui_tokio",
  "language",
  "language_extension",
- "lathe_extension_host",
  "log",
  "lsp",
  "managed_resources",
@@ -10129,19 +10128,6 @@ dependencies = [
  "unindent",
  "url",
  "util",
-]
-
-[[package]]
-name = "lathe_extension_host"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "log",
- "parking_lot",
- "pollster 0.4.0",
- "serde",
- "toml 0.9.8",
- "wasmtime",
 ]
 
 [[package]]
@@ -18884,22 +18870,6 @@ dependencies = [
  "util",
  "workspace",
  "zed_actions",
-]
-
-[[package]]
-name = "test_lathe_extension"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen 0.41.0",
- "zed_extension_api 0.7.0",
-]
-
-[[package]]
-name = "test_lathe_extension_v2"
-version = "0.1.0"
-dependencies = [
- "wit-bindgen 0.41.0",
- "zed_extension_api 0.8.0",
 ]
 
 [[package]]
