@@ -38,6 +38,59 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+async fn explorer_actions_leave_hidden_changes_alone(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+        cx,
+        json!({".git": {}, "a.txt": "changed"}),
+        &[("a.txt", StatusCode::Modified)],
+    )
+    .await;
+    let cx = &mut cx;
+    cx.update(|_, cx| load_default_and_vim_keymaps(cx));
+    let explorer = open_explorer(&workspace, &panel, cx);
+    cx.update(|window, cx| {
+        assert!(explorer.focus_handle(cx).is_focused(window));
+        assert_eq!(panel.read(cx).effective_file_rows().len(), 1);
+    });
+    let diffs = |cx: &VisualTestContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.items_of_type::<SoloDiffView>(cx).count()
+        })
+    };
+    cx.dispatch_action(menu::SecondaryConfirm);
+    draw_panel_frames(cx);
+    assert_eq!(diffs(cx), 0);
+    cx.dispatch_action(Deploy::find());
+    cx.simulate_keystrokes("a space b");
+    assert_eq!(
+        explorer.read_with(cx, |explorer, cx| explorer
+            .filter_for_test()
+            .read(cx)
+            .text(cx)),
+        "a b"
+    );
+    cx.dispatch_action(menu::SecondaryConfirm);
+    cx.dispatch_action(git::ToggleStaged);
+    cx.dispatch_action(CopyRelativePath);
+    draw_panel_frames(cx);
+    assert_eq!(diffs(cx), 0);
+    assert!(cx.read_from_clipboard().is_none());
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel
+            .effective_status_entries()
+            .first()
+            .map(|entry| entry.staging)),
+        Some(StageStatus::Unstaged)
+    );
+    cx.dispatch_action(ActivateChangesTab);
+    draw_panel_frames(cx);
+    cx.dispatch_action(menu::SecondaryConfirm);
+    draw_panel_frames(cx);
+    assert_eq!(diffs(cx), 1);
+}
+
+#[gpui::test]
 async fn clicking_active_tab_keeps_navigation_in_explorer(cx: &mut TestAppContext) {
     init_test(cx);
     let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
@@ -193,6 +246,48 @@ async fn selection_follows_stash_when_a_new_stash_is_added(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+async fn explorer_reapplies_filter_on_repository_switch(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (_, project, workspace, panel, mut cx) =
+        setup_git_panel_with_changes(cx, json!({".git": {}, "nested": {".git": {}}}), &[]).await;
+    let cx = &mut cx;
+    let (first, second) = project.read_with(cx, |project, cx| {
+        project
+            .git_store()
+            .read(cx)
+            .repositories()
+            .values()
+            .cloned()
+            .collect_tuple()
+            .expect("two repositories")
+    });
+    first.update(cx, |repository, cx| {
+        repository.set_as_active_repository(cx);
+        repository.set_branch_list_for_test(vec![branch("refs/heads/topic-first")], cx);
+    });
+    second.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(
+            vec![branch("refs/heads/main"), branch("refs/heads/topic-second")],
+            cx,
+        );
+    });
+    let explorer = open_explorer(&workspace, &panel, cx);
+    cx.dispatch_action(Deploy::find());
+    cx.simulate_input("topic");
+    draw_panel_frames(cx);
+    let rows =
+        |cx: &VisualTestContext| explorer.read_with(cx, |explorer, _| explorer.rows_for_test());
+    assert_eq!(rows(cx), [(1, "topic-first".into(), false, false)]);
+    second.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+    draw_panel_frames(cx);
+    assert_eq!(rows(cx), [(1, "topic-second".into(), false, false)]);
+    assert_eq!(
+        explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
+        Some((0, "topic-second".into()))
+    );
+}
+
+#[gpui::test]
 async fn rebuilding_preserves_filtered_selection(cx: &mut TestAppContext) {
     init_test(cx);
     let (_, project, workspace, panel, mut cx) =
@@ -224,6 +319,15 @@ async fn rebuilding_preserves_filtered_selection(cx: &mut TestAppContext) {
     };
     let (index, label) = selection(cx);
     assert_eq!(index, 2);
+    cx.dispatch_action(ActivateChangesTab);
+    draw_panel_frames(cx);
+    repository.update(cx, |repository, cx| {
+        repository.set_branch_list_for_test(branches.clone(), cx)
+    });
+    draw_panel_frames(cx);
+    cx.dispatch_action(ActivateExplorerTab);
+    draw_panel_frames(cx);
+    assert_eq!(selection(cx), (index, label.clone()));
     let _subscription = cx.update(|_, cx| {
         cx.observe(&explorer, |explorer, cx| {
             assert!(

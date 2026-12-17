@@ -667,6 +667,29 @@ impl Render for GitExplorer {
             .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
                 this.activate(this.selected, window, cx)
             }))
+            // GitPanel handles these against the Changes selection even when its list is hidden.
+            .on_action(|_: &menu::SecondaryConfirm, _, _| {})
+            .on_action(|_: &ViewFile, _, _| {})
+            .on_action(|_: &git::FileHistory, _, _| {})
+            .on_action(|_: &CopyPath, _, _| {})
+            .on_action(|_: &CopyRelativePath, _, _| {})
+            .on_action(|_: &ViewUnstagedChanges, _, _| {})
+            .on_action(|_: &ViewStagedChanges, _, _| {})
+            .on_action(|_: &git::ToggleStaged, _, _| {})
+            .on_action(|_: &git::StageRange, _, _| {})
+            .on_action(|_: &git::StageFile, _, _| {})
+            .on_action(|_: &git::UnstageFile, _, _| {})
+            .on_action(|_: &git::StageSection, _, _| {})
+            .on_action(|_: &git::UnstageSection, _, _| {})
+            .on_action(|_: &RestoreFile, _, _| {})
+            .on_action(|_: &git::AddToGitignore, _, _| {})
+            .on_action(|_: &git::AddToGitInfoExclude, _, _| {})
+            .on_action(|_: &CollapseSelectedEntry, _, _| {})
+            .on_action(|_: &ExpandSelectedEntry, _, _| {})
+            .on_action(|_: &FirstEntry, _, _| {})
+            .on_action(|_: &NextEntry, _, _| {})
+            .on_action(|_: &PreviousEntry, _, _| {})
+            .on_action(|_: &LastEntry, _, _| {})
             .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
                 if this.filtered || this.filter.read(cx).is_focused(window) {
                     this.filter
