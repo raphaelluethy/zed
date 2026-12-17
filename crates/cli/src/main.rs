@@ -145,6 +145,7 @@ struct Args {
     diff: Vec<String>,
     /// Resolve a local merge and wait for the merge tab to close.
     #[arg(long, num_args = 4, value_names = ["REMOTE", "LOCAL", "BASE", "MERGED"], value_hint = clap::ValueHint::FilePath,
+        allow_hyphen_values = true,
         conflicts_with_all = ["diff", "paths_with_position", "dev_container", "debug_state", "foreground"])]
     #[cfg_attr(target_os = "windows", arg(conflicts_with = "wsl"))]
     merge: Vec<PathBuf>,
@@ -357,6 +358,25 @@ mod tests {
         let result =
             with_cwd(temp_tree.path(), || parse_path_with_position("symlink.txt")).unwrap();
         assert_eq!(result, target_path.to_string_lossy());
+    }
+
+    #[test]
+    fn test_parse_merge_paths_with_leading_hyphens() {
+        use clap::Parser as _;
+
+        let args = Args::try_parse_from([
+            "zed",
+            "--merge",
+            "-notes.txt",
+            "--weird.txt",
+            "-local.txt",
+            "base.txt",
+        ])
+        .expect("parse merge paths");
+        assert_eq!(
+            args.merge,
+            ["-notes.txt", "--weird.txt", "-local.txt", "base.txt"].map(PathBuf::from)
+        );
     }
 
     #[cfg(not(windows))]

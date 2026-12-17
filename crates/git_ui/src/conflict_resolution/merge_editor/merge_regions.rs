@@ -111,7 +111,7 @@ pub(super) fn merge_regions(
             changed[side] = true;
         }
         let ranges = std::array::from_fn(|index| {
-            let rows = diff::project_rows(rows.clone(), &changes[index]);
+            let rows = diff::project_rows(rows.clone(), &changes[index], true);
             let offset = |row| sides[index].point_to_offset(Point::new(row, 0));
             offset(rows.start)..offset(rows.end)
         });

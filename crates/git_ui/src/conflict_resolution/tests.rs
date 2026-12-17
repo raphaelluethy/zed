@@ -223,6 +223,50 @@ async fn merge_tool_keeps_whitespace_template_and_reports_discard(cx: &mut TestA
 }
 
 #[gpui::test]
+async fn merge_tool_ours_preserves_user_line_after_conflict(cx: &mut TestAppContext) {
+    let (workspace, mut cx, wait) = tool(
+        [
+            "a\nb\nc\n",
+            "A\nb\nc\n",
+            "a\nb\nc\n",
+            "a\nUSER_LINE\nb\nc\n",
+        ],
+        cx,
+    )
+    .await;
+    let merged = merged_buffer(&workspace, &mut cx).await;
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(
+        merged.read_with(&cx, |buffer, _| buffer.text()),
+        "A\nUSER_LINE\nb\nc\n"
+    );
+    close_tool(&workspace, SaveIntent::Skip, &mut cx).await;
+    assert!(wait.await.is_err());
+}
+
+#[gpui::test]
+async fn merge_tool_ours_preserves_user_line_before_conflict(cx: &mut TestAppContext) {
+    let (workspace, mut cx, wait) = tool(
+        [
+            "a\nb\nc\n",
+            "a\nB\nc\n",
+            "a\nb\nc\n",
+            "a\nUSER_LINE\nb\nc\n",
+        ],
+        cx,
+    )
+    .await;
+    let merged = merged_buffer(&workspace, &mut cx).await;
+    click("merge-Ours-0", &mut cx);
+    assert_eq!(
+        merged.read_with(&cx, |buffer, _| buffer.text()),
+        "a\nUSER_LINE\nB\nc\n"
+    );
+    close_tool(&workspace, SaveIntent::Skip, &mut cx).await;
+    assert!(wait.await.is_err());
+}
+
+#[gpui::test]
 async fn merge_tool_checkbox_preserves_an_edit_inside_markers(cx: &mut TestAppContext) {
     let (workspace, mut cx, wait) = tool(["theirs", "ours", "base", &MARKERS.repeat(2)], cx).await;
     let merged = merged_buffer(&workspace, &mut cx).await;
@@ -486,6 +530,89 @@ async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppCont
             .iter()
             .any(|(range, _)| range.start.column() == 6)
     );
+}
+
+#[gpui::test]
+async fn stage_highlights_include_insertions_adjacent_to_conflict_boundaries(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/b.txt"), MARKERS.as_bytes().to_vec())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.fork_operations.conflict_stages.insert(
+            repo_path("b.txt"),
+            ConflictStages {
+                base: Some(b"base\n".to_vec()),
+                ours: Some(format!("before\n{MARKERS}after\n").into_bytes()),
+                theirs: Some(MARKERS.as_bytes().to_vec()),
+                ..Default::default()
+            },
+        );
+    })
+    .expect("set stages");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let ours = view.read_with(&cx, |view, cx| {
+        let Some(SidePanes::Ready([ours, _], _)) = &view.selected_merge(cx).expect("merge").sides
+        else {
+            panic!("stage editors")
+        };
+        ours.clone()
+    });
+    let starts = ours
+        .update_in(&mut cx, |editor, window, cx| {
+            editor.all_text_background_highlights(window, cx)
+        })
+        .into_iter()
+        .map(|(range, _)| range.start.row())
+        .collect::<Vec<_>>();
+    assert!(starts.contains(&DisplayRow(0)), "{starts:?}");
+    assert!(starts.contains(&DisplayRow(6)), "{starts:?}");
+}
+
+#[gpui::test]
+async fn navigating_with_unloaded_side_ranges_arms_scroll_sync(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/b.txt"), MARKERS.repeat(2).into_bytes())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let merge = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .clone()
+    });
+    merge.update_in(&mut cx, |merge, window, cx| {
+        if let Some(SidePanes::Ready(_, navigation)) = merge.sides.as_mut() {
+            navigation.clear_side_ranges_for_test();
+        } else {
+            panic!("side panes not ready");
+        }
+        merge.navigate_for_test(1, window, cx);
+        let Some(SidePanes::Ready(_, navigation)) = merge.sides.as_ref() else {
+            panic!("side panes not ready");
+        };
+        assert!(navigation.is_syncing_for_test());
+    });
+    cx.run_until_parked();
+    merge.read_with(&cx, |merge, _| {
+        let Some(SidePanes::Ready(_, navigation)) = merge.sides.as_ref() else {
+            panic!("side panes not ready");
+        };
+        assert!(!navigation.is_syncing_for_test());
+    });
 }
 
 #[gpui::test]

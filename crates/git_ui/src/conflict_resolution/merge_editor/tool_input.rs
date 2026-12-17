@@ -40,7 +40,7 @@ impl ToolInput {
         };
         let mut offset = 0;
         for region in merge_regions(stages, &result_changes) {
-            let rows = diff::project_rows(region.base.clone(), &result_changes);
+            let rows = diff::project_rows(region.base.clone(), &result_changes, false);
             let range = result.point_to_offset(Point::new(rows.start, 0))
                 ..result.point_to_offset(Point::new(rows.end, 0));
             let current = result.slice(range.clone());

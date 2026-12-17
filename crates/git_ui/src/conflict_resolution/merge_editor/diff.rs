@@ -66,7 +66,7 @@ impl Navigation {
                                             choice_range(&original, choices[index].range.clone())
                                         }
                                     };
-                                    project_rows(navigation::rows(&range, &original), hunks)
+                                    project_rows(navigation::rows(&range, &original), hunks, false)
                                 })
                                 .collect();
                         }
@@ -123,10 +123,18 @@ impl Navigation {
     }
 }
 
-pub(super) fn project_rows(rows: Range<u32>, changes: &[(Range<u32>, Range<u32>)]) -> Range<u32> {
+pub(super) fn project_rows(
+    rows: Range<u32>,
+    changes: &[(Range<u32>, Range<u32>)],
+    include_boundary_insertions: bool,
+) -> Range<u32> {
+    // Inclusive projection absorbs touching empty insertions; exclusive
+    // projection leaves them outside so they keep their own highlight or edit.
+    let inclusive = include_boundary_insertions || rows.is_empty();
     let boundary = |row, end| {
+        let step_past_insertion = end == inclusive;
         let index = changes.partition_point(|(old, _)| {
-            old.start < row || (end && old.start == row && old.is_empty())
+            old.start < row || (step_past_insertion && old.start == row && old.is_empty())
         });
         let Some((old, new)) = index.checked_sub(1).and_then(|index| changes.get(index)) else {
             return row;
@@ -188,4 +196,25 @@ fn changed_ranges(
         }
     }
     Some((lines, words))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_rows_inclusive_and_exclusive_boundary_insertions() {
+        let insertion_at_end = [(1..1, 1..2)];
+        assert_eq!(project_rows(0..1, &insertion_at_end, true), 0..2);
+        assert_eq!(project_rows(0..1, &insertion_at_end, false), 0..1);
+        assert_eq!(project_rows(1..2, &insertion_at_end, true), 1..3);
+        assert_eq!(project_rows(1..2, &insertion_at_end, false), 2..3);
+        assert_eq!(project_rows(1..1, &insertion_at_end, false), 1..2);
+
+        let insertion_at_start = [(0..0, 0..2)];
+        assert_eq!(project_rows(0..1, &insertion_at_start, false), 2..3);
+
+        let interior_insertion = [(1..1, 1..2)];
+        assert_eq!(project_rows(0..2, &interior_insertion, false), 0..3);
+    }
 }

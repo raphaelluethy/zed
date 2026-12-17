@@ -39,6 +39,16 @@ fn display_row(snapshot: &DisplaySnapshot, row: u32) -> f64 {
 }
 
 impl Navigation {
+    #[cfg(test)]
+    pub(in crate::conflict_resolution) fn clear_side_ranges_for_test(&mut self) {
+        self.sides = Default::default();
+    }
+
+    #[cfg(test)]
+    pub(in crate::conflict_resolution) fn is_syncing_for_test(&self) -> bool {
+        self.syncing
+    }
+
     pub(super) fn connect(
         &mut self,
         merge: &MergeEditor,
@@ -242,7 +252,7 @@ impl Navigation {
             } else if let Some(active) = self.range(merge, pane, merge.active, cx) {
                 f64::from(active.start)
             } else {
-                return;
+                continue;
             };
             editor.update(cx, |editor, cx| {
                 let snapshot = editor.display_snapshot(cx);
@@ -337,6 +347,16 @@ impl MergeView {
             navigation.highlight(merge, sides, cx);
             navigation.scroll(merge, sides, None, window, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub(in crate::conflict_resolution) fn navigate_for_test(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(index, window, cx);
     }
 
     pub(in crate::conflict_resolution) fn navigation(
