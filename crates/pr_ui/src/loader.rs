@@ -66,22 +66,23 @@ impl Target {
         let (provider, mut remote) =
             parse_git_remote_url(GitHostingProviderRegistry::global(cx), url).or_else(|| {
                 // Remote projects don't register inferred enterprise providers on the client.
-                if let Ok(gitlab) = Gitlab::from_remote_url(url) {
-                    let remote = gitlab.parse_remote_url(url)?;
-                    return Some((Arc::new(gitlab), remote));
-                }
-                let github = Github::from_remote_url(url).ok()?;
-                let base = github.base_url();
-                if base.path() != "/" || base.query().is_some() || base.fragment().is_some() {
+                let provider: Arc<dyn GitHostingProvider + Send + Sync> =
+                    if let Ok(gitlab) = Gitlab::from_remote_url(url) {
+                        Arc::new(gitlab)
+                    } else {
+                        Arc::new(Github::from_remote_url(url).ok()?)
+                    };
+                // Only explicitly configured providers can specify an instance path.
+                if provider.base_url().path() != "/" {
                     return None;
                 }
-                let remote = github.parse_remote_url(url)?;
-                Some((Arc::new(github), remote))
+                let remote = provider.parse_remote_url(url)?;
+                Some((provider, remote))
             })?;
         provider.pull_requests()?;
         let base = provider.base_url();
         Github::validate_pull_request_base_url(&base).ok()?;
-        if base.scheme() != "https" || base.query().is_some() || base.fragment().is_some() {
+        if base.scheme() != "https" {
             return None;
         }
         let prefix = base.path().trim_matches('/');

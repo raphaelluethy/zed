@@ -288,6 +288,8 @@ async fn invalid_enterprise_base_is_unsupported(cx: &mut TestAppContext) {
     });
     let loader = open(&workspace, &panel, cx);
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Unsupported)));
+    change_remote(&workspace, "git@corp.example/gitlab:team/app.git", cx);
+    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Unsupported)));
     credentials.assert_reads(&[]);
 }
 

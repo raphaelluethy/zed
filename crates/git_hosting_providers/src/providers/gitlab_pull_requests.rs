@@ -206,10 +206,12 @@ impl PullRequestHost for Gitlab {
                     format!("Draft: {}", current.title)
                 } else {
                     let lower = current.title.to_ascii_lowercase();
-                    let prefix = ["draft:", "[draft]", "(draft)", "wip:", "[wip]", "(wip)"]
-                        .into_iter()
-                        .find(|prefix| lower.starts_with(prefix))
-                        .context("Unknown GitLab draft prefix")?;
+                    let prefix = [
+                        "draft:", "draft ", "[draft]", "(draft)", "wip:", "wip ", "[wip]", "(wip)",
+                    ]
+                    .into_iter()
+                    .find(|prefix| lower.starts_with(prefix))
+                    .context("Unknown GitLab draft prefix")?;
                     current.title[prefix.len()..].trim_start().to_owned()
                 };
                 (Method::PUT, url, json!({"title":title}))
@@ -377,6 +379,19 @@ impl PullRequestHost for Gitlab {
             remote,
             &format!("merge_requests/{number}/discussions?per_page=100"),
         )?;
+        // The web route needs separate namespace segments, unlike the API's single project ID.
+        let mut discussion_url = self.base_url();
+        discussion_url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid GitLab instance URL"))?
+            .pop_if_empty()
+            .extend(remote.owner.split('/'))
+            .extend([
+                remote.repo.as_ref(),
+                "-",
+                "merge_requests",
+                &number.to_string(),
+            ]);
         let (discussions, next_page) = api.page::<Vec<Discussion>>(&url, cursor).await?;
         let mut items = Vec::new();
         for discussion in discussions {
@@ -398,10 +413,8 @@ impl PullRequestHost for Gitlab {
                 DiffSide::Left
             };
             for note in discussion.notes.into_iter().filter(|note| !note.system) {
-                let url = self.base_url().join(&format!(
-                    "{}/{}/-/merge_requests/{number}#note_{}",
-                    remote.owner, remote.repo, note.id
-                ))?;
+                let mut url = discussion_url.clone();
+                url.set_fragment(Some(&format!("note_{}", note.id)));
                 items.push(ReviewComment {
                     id: note.id,
                     thread_id: discussion.id.clone(),

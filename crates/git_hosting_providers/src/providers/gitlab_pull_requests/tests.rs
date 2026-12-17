@@ -73,8 +73,38 @@ fn closed_merge_requests_skip_open_pages_under_the_instance_path() -> Result<()>
         client.as_ref(),
     ))?;
     assert!(matches!(page.items.as_slice(), [item] if item.state == PullRequestState::Merged));
-    let insecure = Gitlab::new("GitLab", "http://localhost/gitlab".parse()?);
-    assert!(block_on(insecure.authenticated_login(Some("sample"), client.as_ref())).is_err());
+    for url in [
+        "http://localhost/gitlab",
+        "https://corp.example/gitlab?project=1",
+        "https://corp.example/gitlab#fragment",
+    ] {
+        let invalid = Gitlab::new("GitLab", url.parse()?);
+        assert!(block_on(invalid.authenticated_login(Some("sample"), client.as_ref())).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn discussion_links_preserve_the_instance_and_nested_project() -> Result<()> {
+    let provider = Gitlab::new("GitLab", "https://corp.example/gitlab".parse()?);
+    let remote = ParsedGitRemote {
+        owner: "team/group".into(),
+        repo: "app#1".into(),
+    };
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(
+            request.uri().path(),
+            "/gitlab/api/v4/projects/team%2Fgroup%2Fapp%231/merge_requests/7/discussions"
+        );
+        let body = json!([{"id":"abc","notes":[{"id":9,"body":"Note","system":false,"created_at":"today","position":{"new_path":"app","new_line":1}}]}]);
+        Ok(Response::new(AsyncBody::from(body.to_string())))
+    });
+    let comments =
+        block_on(provider.review_comments(&remote, 7, None, Some("sample"), client.as_ref()))?;
+    assert_eq!(
+        comments.items.first().context("note")?.url.as_str(),
+        "https://corp.example/gitlab/team/group/app%231/-/merge_requests/7#note_9"
+    );
     Ok(())
 }
 
@@ -107,7 +137,7 @@ fn review_a_nested_self_hosted_merge_request() -> Result<()> {
                     match request.uri().path() {
                         "/api/v4/user" => json!({"username":"bob","id":3}),
                         PREFIX => {
-                            json!({"iid":7,"title":if draft {"[Draft] Fix"}else{"Fix"},"draft":draft,"updated_at":"now","created_at":"today","web_url":"https://gitlab.example:8443/org/group/app/-/merge_requests/7","state":"opened","target_branch":"main","source_branch":"topic","sha":HEAD,"diff_refs":{"head_sha":HEAD,"base_sha":BASE,"start_sha":START},"reviewers":[{"username":"carol","id":5}]})
+                            json!({"iid":7,"title":if draft {"Draft Fix"}else{"Fix"},"draft":draft,"updated_at":"now","created_at":"today","web_url":"https://gitlab.example:8443/org/group/app/-/merge_requests/7","state":"opened","target_branch":"main","source_branch":"topic","sha":HEAD,"diff_refs":{"head_sha":HEAD,"base_sha":BASE,"start_sha":START},"reviewers":[{"username":"carol","id":5}]})
                         }
                         path if path.ends_with("/approvals") => {
                             json!({"approved_by":[{"user":{"username":"bob","id":3}}]})

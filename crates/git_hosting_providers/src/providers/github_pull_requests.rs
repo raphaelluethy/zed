@@ -57,6 +57,8 @@ impl Github {
         ensure!(
             (instance.scheme() == "https" || (instance.scheme() == "http" && loopback))
                 && instance.has_host()
+                && instance.query().is_none()
+                && instance.fragment().is_none()
                 && instance.username().is_empty()
                 && instance.password().is_none(),
             "Invalid GitHub instance URL"
@@ -73,12 +75,7 @@ impl<'a> Api<'a> {
     ) -> Result<Self> {
         let instance = provider.base_url();
         Github::validate_pull_request_base_url(&instance).context("Invalid GitLab instance URL")?;
-        ensure!(
-            instance.scheme() == "https"
-                && instance.query().is_none()
-                && instance.fragment().is_none(),
-            "Invalid GitLab instance URL"
-        );
+        ensure!(instance.scheme() == "https", "Invalid GitLab instance URL");
         let mut base = instance.clone();
         base.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("Invalid GitLab instance URL"))?
