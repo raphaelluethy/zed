@@ -1,4 +1,5 @@
 mod marks;
+mod reveal;
 
 pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitView};
 use crate::{
@@ -1269,13 +1270,28 @@ pub fn open_or_reuse_graph(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    open_or_reuse_graph_with_focus(
+        workspace, repo_id, git_store, log_source, sha, true, window, cx,
+    );
+}
+
+pub(crate) fn open_or_reuse_graph_with_focus(
+    workspace: &mut Workspace,
+    repo_id: RepositoryId,
+    git_store: Entity<GitStore>,
+    log_source: LogSource,
+    sha: Option<String>,
+    focus: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let existing = workspace.items_of_type::<GitGraph>(cx).find(|graph| {
         let graph = graph.read(cx);
         graph.repo_id == repo_id && graph.log_source == log_source
     });
 
     let git_graph = if let Some(existing) = existing {
-        workspace.activate_item(&existing, true, true, window, cx);
+        workspace.activate_item(&existing, focus, focus, window, cx);
         existing
     } else {
         let workspace_handle = workspace.weak_handle();
@@ -1289,13 +1305,16 @@ pub fn open_or_reuse_graph(
                 cx,
             )
         });
-        workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, true, window, cx);
+        workspace.add_item_to_active_pane(Box::new(git_graph.clone()), None, focus, window, cx);
         git_graph
     };
 
     if let Some(sha) = sha {
         cx.defer(move |cx| {
             git_graph.update(cx, |graph, cx| {
+                if !focus {
+                    graph.reveal_if_selected(&sha, cx);
+                }
                 graph.select_commit_by_sha(sha.as_str(), cx);
             });
         });

@@ -1,4 +1,5 @@
 mod branch_mode;
+mod git_explorer;
 mod stash_selected;
 
 use git_ui_core::askpass_modal::AskPassModal;
@@ -652,6 +653,7 @@ struct SerializedCommitMessage {
 enum GitPanelTab {
     Changes,
     History,
+    Explorer,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1361,6 +1363,7 @@ pub struct GitPanel {
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
     active_tab: GitPanelTab,
+    explorer: Option<Entity<git_explorer::GitExplorer>>,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
@@ -1812,6 +1815,7 @@ impl GitPanel {
                 bulk_staging: None,
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
+                explorer: None,
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
@@ -2464,6 +2468,7 @@ impl GitPanel {
         match tab {
             GitPanelTab::Changes => dispatch_context.add("ChangesList"),
             GitPanelTab::History => dispatch_context.add("HistoryList"),
+            GitPanelTab::Explorer => dispatch_context.add("GitExplorer"),
         }
         dispatch_context
     }
@@ -7905,7 +7910,9 @@ impl GitPanel {
             self.changes_count
         };
 
-        let focus_handle = self.list_focus_handle.clone();
+        let focus_handle = self
+            .explorer_focus_handle(cx)
+            .unwrap_or_else(|| self.list_focus_handle.clone());
         let tab = |id: ElementId,
                    active: bool,
                    show_changes: bool,
@@ -7965,12 +7972,13 @@ impl GitPanel {
             )
             .child(tab(
                 ElementId::Name("history-tab".into()),
-                active_tab != GitPanelTab::Changes,
+                active_tab == GitPanelTab::History,
                 false,
                 "History".into(),
                 GitPanelTab::History,
                 ActivateHistoryTab.boxed_clone(),
             ))
+            .children(self.explorer_tab(tab))
     }
 
     fn render_history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8157,9 +8165,11 @@ impl GitPanel {
         if self.active_tab == tab {
             return;
         }
+        self.hide_explorer(cx);
         self.active_tab = tab;
         self.activation_focus_handle(cx).focus(window, cx);
         match tab {
+            GitPanelTab::Explorer => self.open_explorer(window, cx),
             GitPanelTab::History => {
                 self.cancel_pending_branch_changes();
                 self.load_commit_history(cx);
@@ -10314,6 +10324,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::reset_font_size))
             .on_action(cx.listener(Self::activate_changes_tab))
             .on_action(cx.listener(Self::activate_history_tab))
+            .on_action(cx.listener(Self::activate_explorer_tab))
             .size_full()
             .overflow_hidden()
             .bg(cx.theme().colors().panel_background)
@@ -10357,6 +10368,7 @@ impl Render for GitPanel {
                                 this.children(self.render_previous_commit(window, cx))
                             }),
                         GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
+                        GitPanelTab::Explorer => this.children(self.explorer.clone()),
                     })
                     .into_any_element(),
             )
@@ -10408,7 +10420,16 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.hide_explorer(cx);
+        }
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
+        if let Some(focus) = self.explorer_focus_handle(cx) {
+            return focus;
+        }
         let focus_commit_editor = match self.commit_editor_layout {
             CommitEditorLayout::Collapsed => false,
             CommitEditorLayout::Expanded => true,
@@ -11010,6 +11031,7 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod git_explorer_tests;
     mod stash_selected_tests;
 
     use editor::SplittableEditor;

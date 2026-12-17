@@ -44,3 +44,30 @@ Upstream passes paths to `git stash push` as pathspecs, so a filename such as
 starts with `:` or contains `*`, `?`, `[` or a backslash. This includes Next.js
 paths such as `pages/[id].tsx` until upstream's `stash_paths` passes paths
 literally on both local and remote repositories.
+
+## GE2: Git Explorer tab {#ge2-git-explorer}
+
+Explorer builds its tree from the active repository's branch list, linked
+worktrees and stash entries. It waits for the first visit to create the view.
+While another tab is active or the dock is closed, repository updates only mark
+the tree dirty. The next render picks up the latest snapshot. The filter searches
+full names independently of folder expansion.
+
+Explorer splits remote refs at the first slash after `refs/remotes/`, just as
+`Branch::remote_name` does. If a remote name contains `/`, Explorer displays
+the remaining parts of that name as folders under the first part.
+
+Upstream files to check during a sync:
+
+- `crates/git_ui/src/git_panel.rs` adds the tab, action, focus routing, dock
+  visibility hook and test module. History must test for its own tab explicitly.
+  Branch mode still belongs to Changes.
+  Check `GitPanel::render` for new Changes-row actions and add them to Explorer's swallow list.
+- `crates/git_ui/src/git_graph.rs` lets Explorer reveal a commit without moving
+  focus, including when the selected commit has scrolled out of view. Existing
+  callers keep the original focus behavior.
+- `docs/src/git.md` describes the indicators, navigation and filter.
+
+The view reuses the worktree picker's `SwitchWorktree` action and the stash
+picker's `CommitView`. Guests can browse the replicated snapshot but cannot
+switch worktrees. Explorer makes no separate Git requests.
