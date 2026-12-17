@@ -39,6 +39,7 @@ pub struct PullRequestPanel {
     sections: Vec<Entity<Loader>>,
     repositories: Option<Subscription>,
     limit: Arc<async_lock::Semaphore>,
+    rate_limits: loader::RateLimits,
 }
 
 impl Focusable for PullRequestPanel {
@@ -146,6 +147,7 @@ impl PullRequestPanel {
             sections: Vec::new(),
             repositories: None,
             limit: Arc::new(async_lock::Semaphore::new(4)),
+            rate_limits: Default::default(),
         })
     }
 
@@ -248,7 +250,14 @@ impl PullRequestPanel {
                     hosts: Default::default(),
                 })
             });
-            let loader = cx.new(|_| Loader::new(repository, self.limit.clone(), accounts.clone()));
+            let loader = cx.new(|_| {
+                Loader::new(
+                    repository,
+                    self.limit.clone(),
+                    self.rate_limits.clone(),
+                    accounts.clone(),
+                )
+            });
             cx.observe(&loader, |_, _, cx| cx.notify()).detach();
             self.sections.push(loader);
         }
@@ -587,6 +596,19 @@ impl Render for PullRequestPanel {
                             .flex_1()
                             .min_h_0()
                             .child(self.render_contents(loader, cx)),
+                    )
+                    .when_some(
+                        state
+                            .page_error
+                            .clone()
+                            .filter(|_| matches!(state.state, State::Ready(_))),
+                        |this, error| {
+                            this.child(
+                                Label::new(error)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Warning),
+                            )
+                        },
                     )
                     .when(
                         state.next.is_some() && matches!(state.state, State::Ready(_)),

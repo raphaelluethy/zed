@@ -134,39 +134,55 @@ async fn add_repository(workspace: &Entity<Workspace>, remote: &str, cx: &mut Vi
 
 #[gpui::test]
 async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext) {
-    let client = FakeHttpClient::create(|request| async move {
-        let mut response = Response::builder();
-        let body = match request.uri().path() {
-            "/user" => json!({"login":"alice"}),
-            "/search/issues" => json!({"items":[],"incomplete_results":false}),
-            "/repos/octo/studio/pulls" => {
-                json!([{"number":9,"title":"Studio","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}])
+    let page_two_attempts = AtomicUsize::default();
+    let client = FakeHttpClient::create(move |request| {
+        let fail = request.uri().query() == Some("page=2")
+            && page_two_attempts.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if fail {
+                return Ok(Response::builder().status(500).body(AsyncBody::empty())?);
             }
-            "/repos/octo/tools/pulls" if request.uri().query() == Some("page=2") => {
-                json!([{"number":2,"title":"Tools","state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/2"}])
-            }
-            "/repos/octo/tools/pulls" => {
-                response = response.header(
-                    header::LINK,
-                    "<https://api.github.com/repos/octo/tools/pulls?page=2>; rel=\"next\"",
-                );
-                json!([{"number":1,"title":"Update","head":{"sha":"1111111111111111111111111111111111111111"},"state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/1"}])
-            }
-            path if path.ends_with("/check-runs") => {
-                json!({"check_runs":[{"name":"test","status":"in_progress"}]})
-            }
-            path if path.ends_with("/status") => {
-                json!({"statuses":[{"context":"build","state":"failure"}]})
-            }
-            path => panic!("Unexpected request {path}"),
-        };
-        Ok(response.body(AsyncBody::from(body.to_string()))?)
+            let mut response = Response::builder();
+            let body = match request.uri().path() {
+                "/user" => json!({"login":"alice"}),
+                "/search/issues" => json!({"items":[],"incomplete_results":false}),
+                "/repos/octo/studio/pulls" => {
+                    json!([{"number":9,"title":"Studio","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}])
+                }
+                "/repos/octo/tools/pulls" if request.uri().query() == Some("page=2") => {
+                    json!([{"number":2,"title":"Tools","state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/2"}])
+                }
+                "/repos/octo/tools/pulls" => {
+                    response = response.header(
+                        header::LINK,
+                        "<https://api.github.com/repos/octo/tools/pulls?page=2>; rel=\"next\"",
+                    );
+                    json!([{"number":1,"title":"Update","head":{"sha":"1111111111111111111111111111111111111111"},"state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/1"}])
+                }
+                path if path.ends_with("/check-runs") => {
+                    json!({"check_runs":[{"name":"test","status":"in_progress"}]})
+                }
+                path if path.ends_with("/status") => {
+                    json!({"statuses":[{"context":"build","state":"failure"}]})
+                }
+                path => panic!("Unexpected request {path}"),
+            };
+            Ok(response.body(AsyncBody::from(body.to_string()))?)
+        }
     });
     let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
     let tools = open(&workspace, &panel, cx);
-    connect(&panel, "sample", cx);
     add_repository(&workspace, "git@github.com:octo/studio.git", cx).await;
+    connect(&panel, "sample", cx);
     tools.update(cx, Loader::load_more);
+    cx.run_until_parked();
+    assert!(tools.read_with(
+        cx,
+        |loader, _| matches!(&loader.state, State::Ready(rows) if rows.len() == 1)
+    ));
+    tools.update(cx, Loader::load_more);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(301));
     cx.run_until_parked();
     panel.read_with(cx, |panel, cx| {
         let [tools, studio] = panel.sections.as_slice() else {
@@ -840,6 +856,32 @@ async fn reconnect_keeps_the_token_when_a_refresh_hits_the_rate_limit(cx: &mut T
     }));
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
     assert_eq!(requests.load(Ordering::SeqCst), 6);
+}
+
+#[gpui::test]
+async fn rate_limits_pause_other_repositories_on_the_same_host(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        match request.uri().path() {
+            "/user" => Ok(Response::new(AsyncBody::from(r#"{"login":"alice"}"#))),
+            "/repos/octo/tools/pulls" => {
+                Ok(Response::builder().status(429).body(AsyncBody::empty())?)
+            }
+            _ => panic!("request during rate limit: {}", request.uri()),
+        }
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    add_repository(&workspace, "git@github.com:octo/studio.git", cx).await;
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.sections.len(), 2);
+        assert!(
+            panel
+                .sections
+                .iter()
+                .all(|section| matches!(section.read(cx).state, State::RateLimited))
+        );
+    });
 }
 
 #[gpui::test]

@@ -1,4 +1,4 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
 use db::kvp::KeyValueStore;
@@ -346,6 +346,43 @@ pub(super) enum State {
     Ready(Vec<Row>),
 }
 
+#[derive(Default, Clone)]
+pub(super) struct RateLimits(Rc<RefCell<VecDeque<(SharedString, Instant)>>>);
+
+impl RateLimits {
+    fn deadline(&self, origin: &SharedString, now: Instant) -> Option<Instant> {
+        let mut limits = self.0.borrow_mut();
+        limits.retain(|(_, deadline)| *deadline > now);
+        limits
+            .iter()
+            .find(|(host, _)| host == origin)
+            .map(|(_, deadline)| *deadline)
+    }
+
+    fn record(
+        &self,
+        origin: &SharedString,
+        now: Instant,
+        error: &anyhow::Error,
+    ) -> Option<Instant> {
+        let PullRequestError::RateLimited { retry_after, .. } = error.downcast_ref()? else {
+            return None;
+        };
+        let deadline = now
+            + retry_after
+                .unwrap_or(REFRESH_INTERVAL)
+                .clamp(Duration::from_secs(30), Duration::from_secs(3600));
+        let deadline = self
+            .deadline(origin, now)
+            .map_or(deadline, |old| old.max(deadline));
+        let mut limits = self.0.borrow_mut();
+        limits.retain(|(host, _)| host != origin);
+        limits.push_front((origin.clone(), deadline));
+        limits.truncate(MAX_RATE_LIMITS);
+        Some(deadline)
+    }
+}
+
 pub(super) struct Loader {
     accounts: Entity<Accounts>,
     pub repository: Entity<Repository>,
@@ -361,13 +398,16 @@ pub(super) struct Loader {
     request: Option<Task<()>>,
     timer: Option<Task<()>>,
     refresh_at: Option<Instant>,
-    rate_limits: VecDeque<(SharedString, Instant)>,
+    rate_limits: RateLimits,
+    pub page_error: Option<SharedString>,
+    depth: usize,
 }
 
 impl Loader {
     pub fn new(
         repository: Entity<Repository>,
         limit: Arc<async_lock::Semaphore>,
+        rate_limits: RateLimits,
         accounts: Entity<Accounts>,
     ) -> Self {
         Self {
@@ -385,7 +425,9 @@ impl Loader {
             request: None,
             timer: None,
             refresh_at: None,
-            rate_limits: VecDeque::new(),
+            rate_limits,
+            page_error: None,
+            depth: 1,
         }
     }
 
@@ -514,7 +556,12 @@ impl Loader {
         let (Some(session), State::Ready(rows)) = (&self.session, &mut self.state) else {
             return;
         };
-        if self.subscriptions.is_empty() {
+        if self.subscriptions.is_empty()
+            || self
+                .rate_limits
+                .deadline(&session.target.origin, cx.background_executor().now())
+                .is_some()
+        {
             return;
         }
         for index in range {
@@ -530,33 +577,43 @@ impl Loader {
             }
             let session = session.clone();
             let limit = self.limit.clone();
+            let limits = self.rate_limits.clone();
             row.task = Some(cx.spawn(async move |this, cx| {
+                let _permit = limit.acquire().await;
+                let origin = session.target.origin.clone();
+                if limits.deadline(&origin, cx.background_executor().now()).is_some() {
+                    return;
+                }
                 let (checks, reviewers) = cx
                     .background_spawn(async move {
-                        let _permit = limit.acquire().await;
                         let reviewers = if authored {
                             Some(session.reviewers(number).await)
                         } else {
                             None
                         };
                         let checks = match sha {
-                            Some(sha) => session.checks(sha).await.unwrap_or_else(|_| {
-                                Some(("Checks unavailable".into(), ui::Color::Muted))
-                            }),
-                            None => None,
+                            Some(sha) if !matches!(&reviewers, Some(Err(error)) if matches!(error.downcast_ref(), Some(PullRequestError::RateLimited { .. }))) => session.checks(sha).await,
+                            _ => Ok(None),
                         };
                         (checks, reviewers)
                     })
                     .await;
                 if let Some(this) = this.upgrade() {
                     this.update(cx, |this, cx| {
+                        let now = cx.background_executor().now();
+                        if let Some(deadline) = checks.as_ref().err().or_else(|| reviewers.as_ref()?.as_ref().err()).and_then(|error| limits.record(&origin, now, error)) {
+                            this.page_error = Some("Rate limit reached. Refresh will retry automatically.".into());
+                            this.schedule(deadline, cx);
+                            cx.notify();
+                            return;
+                        }
                         if let State::Ready(rows) = &mut this.state
                             && let Some(row) = rows
                                 .iter_mut()
                                 .find(|row| row.summary.pull_request.number == number)
                         {
                             if sha.is_some() {
-                                row.checks = checks;
+                                row.checks = checks.unwrap_or_else(|_| Some(("Checks unavailable".into(), ui::Color::Muted)));
                             }
                             if authored {
                                 row.reviewers = reviewers;
@@ -579,21 +636,23 @@ impl Loader {
             return false;
         };
         let now = cx.background_executor().now();
-        self.rate_limits.retain(|(_, deadline)| *deadline > now);
-        if let Some((_, deadline)) = self
-            .rate_limits
-            .iter()
-            .find(|(origin, _)| *origin == target.origin)
-        {
-            self.state = State::RateLimited;
-            self.schedule(*deadline, cx);
+        if let Some(deadline) = self.rate_limits.deadline(&target.origin, now) {
+            if matches!(self.state, State::Ready(_)) {
+                self.page_error =
+                    Some("Rate limit reached. Refresh will retry automatically.".into());
+            } else {
+                self.state = State::RateLimited;
+            }
+            self.schedule(deadline, cx);
             cx.notify();
             return false;
         }
+        self.page_error = None;
         self.timer = None;
         self.refresh_at = None;
         if !matches!(self.state, State::Ready(_)) || choice.is_some() {
             self.state = State::Loading;
+            self.depth = 1;
         }
         let filter = PullRequestFilter {
             state: self.filter,
@@ -603,9 +662,22 @@ impl Loader {
         let accounts = self.accounts.clone();
         let source = cx.entity_id();
         let append = cursor.is_some();
+        let depth = if append { 1 } else { self.depth };
+        let limits = self.rate_limits.clone();
         self.request = Some(cx.spawn(async move |this, cx| {
             let result = async {
                 let _permit = limit.acquire().await;
+                if let Some(deadline) =
+                    limits.deadline(&target.origin, cx.background_executor().now())
+                {
+                    return Err(PullRequestError::RateLimited {
+                        host: target.origin.to_string(),
+                        retry_after: Some(
+                            deadline.saturating_duration_since(cx.background_executor().now()),
+                        ),
+                    }
+                    .into());
+                }
                 let Some(session) = target.clone().connect(choice, accounts, source, cx).await?
                 else {
                     return Ok(None);
@@ -630,7 +702,7 @@ impl Loader {
                                 &session.target.remote,
                                 &PullRequestFilter {
                                     author: Some(session.login.clone()),
-                                    ..filter
+                                    ..filter.clone()
                                 },
                                 None,
                                 Some(&session.token),
@@ -639,6 +711,23 @@ impl Loader {
                             .await
                     {
                         page.items.extend(own.items);
+                    }
+                    for _ in 1..depth {
+                        let Some(next) = page.next_page.as_ref() else {
+                            break;
+                        };
+                        let more = session
+                            .host()?
+                            .list_pull_requests(
+                                &session.target.remote,
+                                &filter,
+                                Some(next),
+                                Some(&session.token),
+                                session.client.as_ref(),
+                            )
+                            .await?;
+                        page.items.extend(more.items);
+                        page.next_page = more.next_page;
                     }
                     Ok(Some((session, page)))
                 })
@@ -663,11 +752,26 @@ impl Loader {
         self.request = None;
         let now = cx.background_executor().now();
         let mut deadline = now + REFRESH_INTERVAL;
+        if let Err(error) = &result {
+            let limited = self.rate_limits.record(&target.origin, now, error);
+            deadline = limited.unwrap_or(deadline);
+            if (append || self.depth > 1 || limited.is_some())
+                && matches!(self.state, State::Ready(_))
+            {
+                self.page_error = Some(error.to_string().into());
+                self.schedule(deadline, cx);
+                cx.notify();
+                return;
+            }
+        }
         self.next = None;
         let previous = self.session.take();
         self.state = match result {
             Ok(None) => State::Disconnected,
             Ok(Some((session, page))) => {
+                if append {
+                    self.depth += 1;
+                }
                 let mut rows = if previous.is_some_and(|old| old.login == session.login)
                     && let State::Ready(rows) = &mut self.state
                 {
@@ -711,18 +815,7 @@ impl Loader {
             Err(error) => match error.downcast_ref::<PullRequestError>() {
                 Some(PullRequestError::Authentication { .. }) => State::Authentication,
                 Some(PullRequestError::NotFound { .. }) => State::NotFound,
-                Some(PullRequestError::RateLimited { retry_after, .. }) => {
-                    deadline = now
-                        + retry_after
-                            .unwrap_or(REFRESH_INTERVAL)
-                            .clamp(Duration::from_secs(30), Duration::from_secs(3600));
-                    if self.rate_limits.len() == MAX_RATE_LIMITS {
-                        self.rate_limits.pop_front();
-                    }
-                    self.rate_limits
-                        .push_back((target.origin.clone(), deadline));
-                    State::RateLimited
-                }
+                Some(PullRequestError::RateLimited { .. }) => State::RateLimited,
                 None => State::Failed(error.to_string().into()),
             },
         };
