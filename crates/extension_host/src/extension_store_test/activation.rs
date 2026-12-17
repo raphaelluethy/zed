@@ -2,6 +2,7 @@ use super::*;
 use crate::{ExtensionSettings, ExtensionStatus};
 use settings::Settings;
 
+mod debug_sessions;
 mod language_servers;
 pub(super) use language_servers::check_language_server_reenable;
 

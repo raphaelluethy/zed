@@ -79,3 +79,16 @@ If the disabled IDs changed while Zed was closed, the store rebuilds once before
 - `crates/extension_host/src/extension_host.rs` (+12/−12) filters watcher events before enqueueing, captures settings before the background scan and saves `displaced`. Both callers pass only the index and context to `extensions_updated` again.
 - `crates/extension_host/src/extension_store_test.rs` (+5/−0) initializes the optional field in upstream fixtures.
 - The fork's `extension_activation.rs` (+67/−46) shares the disabled map with the watcher and consumes `displaced` during activation. `extension_store_test/activation.rs` (+197/−26) covers directory changes, skipped edits, offline re-enable, upgrades, cache migration and fallbacks.
+
+## EM1: Stop local debug sessions when their provider disappears {#em1-debug-sessions}
+
+Disabling or uninstalling an extension stops its running local debug sessions if no extension still provides the adapter name. This fixes an upstream bug: uninstall removed the adapter but left its sessions running. The debug console names the provider and adapter before the session takes the same shutdown path as Stop. Local changes leave remote and collaboration sessions alone.
+
+The session starts listening at `boot`. If the user disables the extension while `get_binary` downloads the adapter, the session can miss the removal and start anyway. An upgrade keeps sessions running if an extension registers the adapter again. If the new WASM drops the adapter or fails to load, sessions stop.
+
+Upstream's `DapRegistry` stores only the last adapter registered under each name. Installing a second provider keeps the first provider's session running. Disabling the first provider then removes the second provider's registration too, because upstream unregisters by name.
+
+- `crates/dap/src/adapters.rs` (+4/−0) gives `DebugAdapter::extension_id()` a default of `None`. Built-in adapters need no changes.
+- `crates/debug_adapter_extension/src/extension_dap_adapter.rs` (+4/−0) returns the manifest ID. `crates/debug_adapter_extension/src/debug_adapter_extension.rs` (+6/−2) protects a same-name built-in only when the extension declared the adapter but never registered it.
+- `crates/project/src/debugger/session.rs` (+13/−0, including two test-only lines) subscribes at boot and drops the subscription on shutdown. A child or restarted session can finish connecting after shutdown because it doesn't store its boot task. The session closes that client before it can enter `Running`. The fork's `session/extension_adapter.rs` waits for `ExtensionsInstalledChanged` before checking for a provider and lets tests pause a connected client before initialization.
+- `crates/extension_host/Cargo.toml` and `Cargo.lock` (+1/−0 each) add the existing debug adapter proxy to tests only. `crates/extension_host/src/extension_store_test.rs` (+3/−3) lets the fake extension take an ID. The fork's `extension_store_test/activation/debug_sessions.rs` exercises disable, uninstall, provider replacement and a built-in name collision.

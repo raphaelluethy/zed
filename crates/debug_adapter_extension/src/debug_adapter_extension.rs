@@ -56,8 +56,12 @@ impl ExtensionDebugAdapterProviderProxy for DebugAdapterRegistryProxy {
     }
 
     fn unregister_debug_adapter(&self, debug_adapter_name: Arc<str>) {
-        self.debug_adapter_registry
-            .remove_adapter(&debug_adapter_name);
+        let registry = &self.debug_adapter_registry;
+        if let Some(adapter) = registry.adapter(&debug_adapter_name)
+            && adapter.extension_id().is_some()
+        {
+            registry.remove_adapter(&debug_adapter_name);
+        }
     }
 
     fn unregister_debug_locator(&self, locator_name: Arc<str>) {

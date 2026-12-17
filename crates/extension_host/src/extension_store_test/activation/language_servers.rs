@@ -143,7 +143,11 @@ async fn disabling_extension_keeps_same_name_builtin_server_running(cx: &mut Tes
     let _store = create_extension_store_with(fs, proxy.clone(), cx);
     let language = LanguageName::new_static("Rust");
     let name = LanguageServerName("builtin".into());
-    proxy.register_language_server(Arc::new(FakeExtension), name.clone(), language.clone());
+    proxy.register_language_server(
+        Arc::new(FakeExtension("fake-extension")),
+        name.clone(),
+        language.clone(),
+    );
     assert_eq!(languages.lsp_adapters(&language).len(), 1);
     set_disabled("fake-extension", true, cx);
     assert_eq!(server_ids(cx), original);
