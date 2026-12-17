@@ -150,15 +150,105 @@ async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut 
         assert_eq!(ours.read(cx).text(cx), "café\n");
         assert_eq!(theirs.read(cx).text(cx), "日本語\n");
     });
+    assert!(cx.debug_bounds("toggle-base").is_none());
+}
+
+#[gpui::test]
+async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(
+        path!("/project/b.txt"),
+        format!("color blue\nkeep\n{MARKERS}").into_bytes(),
+    )
+    .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.fork_operations.conflict_stages.insert(
+            repo_path("b.txt"),
+            ConflictStages {
+                base: Some(b"color white\nkeep\nbase\n".to_vec()),
+                ours: Some(b"color green\nextra\nkeep\nours\n".to_vec()),
+                theirs: Some(b"color blue\nkeep\ntheirs\n".to_vec()),
+                is_binary: false,
+            },
+        );
+    })
+    .expect("set stages");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let (ours, theirs, result) = view.read_with(&cx, |view, _| {
+        let Some(SidePanes::Ready([ours, theirs], _)) = &view.sides else {
+            panic!("stage editors")
+        };
+        (
+            ours.clone(),
+            theirs.clone(),
+            view.editors
+                .get(&repo_path("b.txt"))
+                .expect("result")
+                .buffer
+                .clone(),
+        )
+    });
+    let highlights = |pane: &Entity<Editor>, cx: &mut VisualTestContext| {
+        pane.update_in(cx, |editor, window, cx| {
+            editor.all_text_background_highlights(window, cx)
+        })
+    };
+    assert!(
+        highlights(&ours, &mut cx)
+            .iter()
+            .any(|(range, _)| range.start.column() == 6)
+    );
+    assert!(highlights(&theirs, &mut cx).is_empty());
+    click("toggle-base", &mut cx);
+    let base = view.read_with(&cx, |view, _| {
+        let Some(SidePanes::Ready(_, navigation)) = &view.sides else {
+            panic!("stage editors")
+        };
+        navigation.base_editor.clone().expect("base editor")
+    });
+    base.update_in(&mut cx, |editor, window, cx| {
+        assert!(editor.focus_handle(cx).is_rendered(window));
+        assert!(editor.read_only(cx));
+        assert_eq!(editor.text(cx), "color white\nkeep\nbase\n");
+    });
+    click("toggle-base", &mut cx);
+    base.update_in(&mut cx, |editor, window, cx| {
+        assert!(!editor.focus_handle(cx).is_rendered(window))
+    });
+    result.update(&mut cx, |buffer, cx| {
+        buffer.edit([(6..10, "green\nextra")], None, cx)
+    });
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    assert!(highlights(&ours, &mut cx).is_empty());
+    assert!(
+        highlights(&theirs, &mut cx)
+            .iter()
+            .any(|(range, _)| range.start.column() == 6)
+    );
 }
 
 #[gpui::test]
 async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppContext) {
     let (fs, project) = project(cx).await;
     let gap = "unchanged\n".repeat(60);
+    let longer = format!(
+        "{}{}{}",
+        "unchanged\n".repeat(30),
+        "added\n".repeat(40),
+        "unchanged\n".repeat(30)
+    );
     fs.insert_file(
         path!("/project/b.txt"),
-        format!("{MARKERS}{gap}{MARKERS}{gap}").into_bytes(),
+        format!("{MARKERS}{longer}{MARKERS}{gap}").into_bytes(),
     )
     .await;
     conflict(&fs, GitOperation::Merge);
@@ -169,7 +259,7 @@ async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppC
             .get_mut(&repo_path("b.txt"))
             .expect("stages");
         stages.ours = Some(format!("ours\n{gap}").repeat(2).into_bytes());
-        stages.theirs = Some(format!("theirs\n{gap}").repeat(2).into_bytes());
+        stages.theirs = Some(format!("theirs\n{longer}theirs\n{gap}").into_bytes());
     })
     .expect("set stages");
     cx.run_until_parked();
@@ -194,7 +284,7 @@ async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppC
     });
     click("next-conflict", &mut cx);
     assert!(cx.debug_bounds("merge-Ours-1").is_some());
-    for pane in [&ours, &theirs] {
+    for (pane, row) in [(&ours, 61), (&theirs, 101)] {
         pane.update_in(&mut cx, |editor, window, cx| {
             let snapshot = editor.display_snapshot(cx);
             let stripes = editor.gutter_highlights_in_range(
@@ -205,7 +295,7 @@ async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppC
             assert!(
                 stripes
                     .iter()
-                    .any(|(range, _)| range.start.row() == DisplayRow(61))
+                    .any(|(range, _)| range.start.row() == DisplayRow(row))
             );
             assert!(
                 editor
@@ -219,18 +309,35 @@ async fn navigating_and_scrolling_align_conflicts_across_panes(cx: &mut TestAppC
             );
         });
     }
+    // The second conflict starts on Result row 105, display row 109 after both control blocks.
+    let mut previous = 60.;
+    for step in 0..=6 {
+        result.update_in(&mut cx, |editor, window, cx| {
+            let mut position = editor.scroll_position(cx);
+            position.y = 106.5 + f64::from(step) / 2.;
+            editor.set_scroll_position(position, window, cx);
+        });
+        cx.run_until_parked();
+        let top = ours.update(&mut cx, |editor, cx| editor.scroll_position(cx).y);
+        assert!(
+            (previous..62.).contains(&top) && (step == 0 || top - previous < 0.2),
+            "step {step}: {previous} -> {top}"
+        );
+        previous = top;
+    }
+    assert!(previous >= 61.);
     ours.update_in(&mut cx, |editor, window, cx| {
-        editor.set_scroll_top_row(DisplayRow(11), window, cx)
+        editor.set_scroll_top_row(DisplayRow(71), window, cx)
     });
     cx.run_until_parked();
     assert_eq!(
         theirs.update(&mut cx, |editor, cx| editor.scroll_position(cx).y),
-        11.
+        111.
     );
-    // Result includes four extra marker lines and two rows of controls.
+    // Result includes four extra marker lines and two control rows per conflict.
     assert_eq!(
         result.update(&mut cx, |editor, cx| editor.scroll_position(cx).y),
-        17.
+        123.
     );
     click("previous-conflict", &mut cx);
     assert!(cx.debug_bounds("merge-Ours-0").is_some());

@@ -5,6 +5,7 @@ use editor::{
 };
 use gpui::HighlightStyle;
 use language::{Bias, Point, ToPoint as _};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct ActiveConflict;
 const DIMMED: HighlightKey =
@@ -12,12 +13,22 @@ const DIMMED: HighlightKey =
 
 #[derive(Default)]
 pub(in crate::conflict_resolution) struct Navigation {
-    sides: Vec<[Range<u32>; 2]>,
+    pub(super) sides: [Arc<[Range<u32>]>; 3],
+    pub(super) base: Option<Rope>,
+    pub(in crate::conflict_resolution) base_editor: Option<Entity<Editor>>,
+    pub(super) diff: Option<Task<()>>,
+    pub(super) generation: Arc<AtomicUsize>,
     syncing: bool,
     subscriptions: Vec<Subscription>,
 }
 
-fn rows(range: &Range<Anchor>, buffer: &TextBufferSnapshot) -> Range<u32> {
+impl Drop for Navigation {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) fn rows(range: &Range<Anchor>, buffer: &TextBufferSnapshot) -> Range<u32> {
     let end = range.end.to_point(buffer);
     range.start.to_point(buffer).row..end.row + u32::from(end.column > 0)
 }
@@ -29,14 +40,19 @@ fn display_row(snapshot: &DisplaySnapshot, row: u32) -> f64 {
 
 impl Navigation {
     pub(super) fn connect(
+        &mut self,
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
         window: &mut Window,
         cx: &mut Context<ConflictResolutionView>,
-    ) -> Self {
-        let mut navigation = Self::default();
-        for (source, editor) in std::iter::once(&merge.result).chain(sides).enumerate() {
-            navigation.subscriptions.push(cx.subscribe_in(
+    ) {
+        self.subscriptions.clear();
+        for (source, editor) in std::iter::once(&merge.result)
+            .chain(sides)
+            .chain(&self.base_editor)
+            .enumerate()
+        {
+            self.subscriptions.push(cx.subscribe_in(
                 editor,
                 window,
                 move |view, editor, event, window, cx| {
@@ -44,6 +60,9 @@ impl Navigation {
                         return;
                     };
                     match event {
+                        EditorEvent::BufferEdited if source == 0 => {
+                            navigation.compare(merge, sides, true, cx)
+                        }
                         EditorEvent::ScrollPositionChanged { local: true, .. }
                             if !navigation.syncing =>
                         {
@@ -84,8 +103,7 @@ impl Navigation {
                 },
             ));
         }
-        navigation.refresh(merge, sides, cx);
-        navigation
+        self.refresh(merge, sides, cx);
     }
 
     fn refresh(
@@ -94,24 +112,8 @@ impl Navigation {
         sides: &[Entity<Editor>; 2],
         cx: &mut Context<ConflictResolutionView>,
     ) {
-        self.sides.clear();
-        let mut removed = [0; 2];
-        for region in merge.regions.iter() {
-            let original = rows(&region.range, &merge.original);
-            let [ours, theirs] = std::array::from_fn(|side| {
-                let content = if side == 0 {
-                    &region.ours
-                } else {
-                    &region.theirs
-                };
-                let length = rows(content, &merge.original).len() as u32;
-                let start = original.start.saturating_sub(removed[side]);
-                removed[side] += (original.len() as u32).saturating_sub(length);
-                start..start + length
-            });
-            self.sides.push([ours, theirs]);
-        }
-        self.highlight(merge, sides, cx);
+        self.sides = Default::default();
+        self.compare(merge, sides, false, cx);
     }
 
     fn range(
@@ -127,7 +129,7 @@ impl Navigation {
                 merge.buffer.read(cx),
             ))
         } else {
-            Some(self.sides.get(index)?[pane - 1].clone())
+            self.sides[pane - 1].get(index).cloned()
         }
     }
 
@@ -138,19 +140,22 @@ impl Navigation {
                 .choices
                 .partition_point(|choice| choice.range.start.to_point(buffer).row <= row)
         } else {
-            self.sides
-                .partition_point(|ranges| ranges[pane - 1].start <= row)
+            self.sides[pane - 1].partition_point(|range| range.start <= row)
         };
         end.checked_sub(1)
     }
 
-    fn highlight(
+    pub(super) fn highlight(
         &self,
         merge: &MergeEditor,
         sides: &[Entity<Editor>; 2],
         cx: &mut Context<ConflictResolutionView>,
     ) {
-        for (pane, editor) in std::iter::once(&merge.result).chain(sides).enumerate() {
+        for (pane, editor) in std::iter::once(&merge.result)
+            .chain(sides)
+            .chain(&self.base_editor)
+            .enumerate()
+        {
             editor.update(cx, |editor, cx| {
                 editor.clear_gutter_highlights::<ActiveConflict>(cx);
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
@@ -165,12 +170,10 @@ impl Navigation {
                 }
                 // Result already distinguishes the two sides with the inline conflict colors.
                 if pane > 0 {
-                    let dimmed = self
-                        .sides
+                    let dimmed = self.sides[pane - 1]
                         .iter()
                         .enumerate()
-                        .filter_map(|(index, ranges)| {
-                            let range = &ranges[pane - 1];
+                        .filter_map(|(index, range)| {
                             (index != merge.active
                                 && !range.is_empty()
                                 && range.start <= snapshot.max_point().row)
@@ -204,7 +207,11 @@ impl Navigation {
             let index = self.previous(merge, source, row as u32, cx)?;
             Some((index, self.range(merge, source, index, cx)?))
         });
-        for (pane, editor) in std::iter::once(&merge.result).chain(sides).enumerate() {
+        for (pane, editor) in std::iter::once(&merge.result)
+            .chain(sides)
+            .chain(&self.base_editor)
+            .enumerate()
+        {
             let target = if let Some((source, row)) = source {
                 if pane == source {
                     continue;
@@ -265,7 +272,7 @@ impl Navigation {
 }
 
 impl ConflictResolutionView {
-    fn active_merge(
+    pub(super) fn active_merge(
         &mut self,
     ) -> Option<(&mut MergeEditor, &[Entity<Editor>; 2], &mut Navigation)> {
         let SidePanes::Ready(sides, navigation) = self.sides.as_mut()? else {
@@ -282,6 +289,41 @@ impl ConflictResolutionView {
         if let Some((merge, sides, navigation)) = self.active_merge() {
             navigation.refresh(merge, sides, cx);
         }
+    }
+
+    pub(in crate::conflict_resolution) fn base_toggle(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let SidePanes::Ready(_, navigation) = self.sides.as_ref()? else {
+            return None;
+        };
+        navigation.base.as_ref()?;
+        Some(
+            div().debug_selector(|| "toggle-base".into()).child(
+                Button::new(
+                    "toggle-base",
+                    if navigation.base_editor.is_some() {
+                        "Hide Base"
+                    } else {
+                        "Show Base"
+                    },
+                )
+                .size(ButtonSize::Compact)
+                .on_click(cx.listener(|view, _, window, cx| {
+                    if let Some((merge, sides, navigation)) = view.active_merge() {
+                        if navigation.base_editor.take().is_none() {
+                            navigation.base_editor = navigation
+                                .base
+                                .clone()
+                                .map(|text| merge.side_editor(text, window, cx));
+                        }
+                        navigation.connect(merge, sides, window, cx);
+                        cx.notify();
+                    }
+                })),
+            ),
+        )
     }
 
     pub(super) fn refresh_highlights(&mut self, cx: &mut Context<Self>) {

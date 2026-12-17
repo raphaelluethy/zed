@@ -174,7 +174,9 @@ enum Preview {
 }
 
 impl Preview {
-    fn from_stages(stages: Result<ConflictStages>) -> Result<(SharedString, [Vec<u8>; 2]), Self> {
+    fn from_stages(
+        stages: Result<ConflictStages>,
+    ) -> Result<(SharedString, merge_editor::Stages<Vec<u8>>), Self> {
         let stages = match stages {
             Ok(stages) => stages,
             Err(error) if error.is::<ConflictStagesTooLarge>() => {
@@ -208,7 +210,7 @@ impl Preview {
                 format!("Binary file   ·   {summary}").into(),
             ))
         } else if let (Some(ours), Some(theirs)) = (stages.ours, stages.theirs) {
-            Ok((summary.into(), [ours, theirs]))
+            Ok((summary.into(), ([ours, theirs], stages.base)))
         } else {
             Err(Self::WholeFile(
                 format!("{summary}. Choosing the absent side deletes the file.").into(),

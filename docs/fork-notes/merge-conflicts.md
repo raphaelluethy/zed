@@ -101,6 +101,22 @@ marker and control rows. Each editor keeps its own horizontal position.
 
 MC3b changes no upstream files and fixes no upstream bug.
 
+## MC3c: Compare stages with Result
+
+**Show Base** opens a fourth read-only pane when Git has a common ancestor.
+Each visible stage highlights changes from Result outside conflict regions.
+The editor compares snapshots after the first draw and waits 150 ms after
+an edit before comparing again. Switching files or reloading drops the task.
+
+An inverted `BufferDiff` on a singleton multibuffer preserved the stage text,
+but the spike returned no changed words for replacements with unequal line
+counts and empty stage ranges for marker lines. The panes use
+`language::line_diff` instead. For replacements of at most eight lines and
+512 bytes on each side, `language::word_diff_ranges` adds word highlights.
+Larger changes keep the line highlight.
+
+MC3c changes no upstream files and fixes no upstream bug.
+
 ## `git_store` follow-up: Consecutive conflicts in the same file
 
 If a rebase or cherry-pick stops on the same file in two consecutive commits,

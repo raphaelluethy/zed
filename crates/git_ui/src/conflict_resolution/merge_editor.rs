@@ -11,12 +11,15 @@ use project::ConflictRegion;
 use std::{collections::VecDeque, ops::Range, sync::Arc};
 use ui::{Checkbox, ToggleState};
 
+mod diff;
 mod navigation;
 use navigation::Navigation;
 
+pub(super) type Stages<T> = ([T; 2], Option<T>);
+
 pub(super) enum SidePanes {
-    Pending { ropes: [Rope; 2], queued: bool },
-    Ready([Entity<Editor>; 2], Navigation),
+    Pending { ropes: Stages<Rope>, queued: bool },
+    Ready([Entity<Editor>; 2], Box<Navigation>),
 }
 
 #[derive(Clone, Copy)]
@@ -287,10 +290,14 @@ pub(super) struct MergeEditor {
 }
 
 impl MergeEditor {
-    pub(super) fn decode(buffer: &Buffer, stages: [Vec<u8>; 2], cx: &App) -> Task<[Rope; 2]> {
+    pub(super) fn decode(
+        buffer: &Buffer,
+        (stages, base): Stages<Vec<u8>>,
+        cx: &App,
+    ) -> Task<Stages<Rope>> {
         let encoding = buffer.encoding();
         cx.background_spawn(async move {
-            stages.map(|bytes| {
+            let decode = |bytes: Vec<u8>| {
                 let (text, _, _) = encoding.decode(&bytes);
                 if text.contains('\r') {
                     let mut text = text.into_owned();
@@ -299,7 +306,8 @@ impl MergeEditor {
                 } else {
                     Rope::from(text.as_ref())
                 }
-            })
+            };
+            (stages.map(decode), base.map(decode))
         })
     }
 
@@ -357,22 +365,15 @@ impl MergeEditor {
         }
     }
 
-    fn side_editors(
-        &self,
-        sides: [Rope; 2],
-        window: &mut Window,
-        cx: &mut App,
-    ) -> [Entity<Editor>; 2] {
+    fn side_editor(&self, text: Rope, window: &mut Window, cx: &mut App) -> Entity<Editor> {
         let language = self.buffer.read(cx).language().cloned();
-        sides.map(|text| {
-            let buffer = cx.new(|cx| {
-                let mut buffer = Buffer::local_normalized(text, LineEnding::Unix, cx);
-                buffer.set_capability(language::Capability::ReadOnly, cx);
-                buffer.set_language_async(language.clone(), cx);
-                buffer
-            });
-            cx.new(|cx| Editor::for_buffer(buffer, None, window, cx))
-        })
+        let buffer = cx.new(|cx| {
+            let mut buffer = Buffer::local_normalized(text, LineEnding::Unix, cx);
+            buffer.set_capability(language::Capability::ReadOnly, cx);
+            buffer.set_language_async(language, cx);
+            buffer
+        });
+        cx.new(|cx| Editor::for_buffer(buffer, None, window, cx))
     }
 
     fn reloaded(&mut self, cx: &mut Context<ConflictResolutionView>) {
@@ -632,79 +633,89 @@ impl MergeEditor {
         view: &ConflictResolutionView,
         cx: &Context<ConflictResolutionView>,
     ) -> impl IntoElement + use<> {
-        let (ours, theirs) = match sides {
-            SidePanes::Pending { .. } => (None, None),
-            SidePanes::Ready([ours, theirs], _) => (Some(ours), Some(theirs)),
+        let (ours, theirs, base) = match sides {
+            SidePanes::Pending { .. } => (None, None, None),
+            SidePanes::Ready([ours, theirs], navigation) => {
+                (Some(ours), Some(theirs), navigation.base_editor.as_ref())
+            }
         };
         let id = self.result.entity_id();
         let disabled = view.choosable_editor(id, cx).is_none();
         h_flex().size_full().children(
-            [
-                (Some(Side::Ours), ours),
-                (None, Some(&self.result)),
-                (Some(Side::Theirs), theirs),
-            ]
-            .map(|(side, editor)| {
-                let header = h_flex()
-                    .h_8()
-                    .flex_none()
-                    .px_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant);
-                let header = if let Some(side) = side {
-                    header.child(
-                        div()
-                            .debug_selector(move || format!("merge-all-{}", side.label(None)))
+            base.map(|editor| (None, Some(editor)))
+                .into_iter()
+                .chain([
+                    (Some(Side::Ours), ours),
+                    (None, Some(&self.result)),
+                    (Some(Side::Theirs), theirs),
+                ])
+                .map(|(side, editor)| {
+                    let is_result = editor == Some(&self.result);
+                    let header = h_flex()
+                        .h_8()
+                        .flex_none()
+                        .px_2()
+                        .gap_1()
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant);
+                    let header = if let Some(side) = side {
+                        header.child(
+                            div()
+                                .debug_selector(move || format!("merge-all-{}", side.label(None)))
+                                .child(
+                                    Checkbox::new(side.label(None), self.headers[side as usize])
+                                        .label(side.label(view.repository.read(cx).merge.operation))
+                                        .disabled(disabled)
+                                        .tooltip(ui::Tooltip::text(
+                                            "Toggle this side in all conflicts",
+                                        ))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.choose(id, Change::ToggleAll(side), window, cx)
+                                        })),
+                                ),
+                        )
+                    } else if !is_result {
+                        header.child(Label::new("Base"))
+                    } else {
+                        header
+                            .child(Label::new("Result"))
+                            .child(div().flex_1())
                             .child(
-                                Checkbox::new(side.label(None), self.headers[side as usize])
-                                    .label(side.label(view.repository.read(cx).merge.operation))
-                                    .disabled(disabled)
-                                    .tooltip(ui::Tooltip::text("Toggle this side in all conflicts"))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.choose(id, Change::ToggleAll(side), window, cx)
-                                    })),
-                            ),
-                    )
-                } else {
-                    header
-                        .child(Label::new("Result"))
-                        .child(div().flex_1())
-                        .child(
-                            div().debug_selector(|| "merge-reset".into()).child(
-                                Button::new("merge-reset", "Reset")
-                                    .size(ButtonSize::Compact)
-                                    .disabled(
-                                        disabled || self.headers == [ToggleState::Unselected; 2],
-                                    )
-                                    .tooltip(ui::Tooltip::text(
-                                        "Restore conflict markers for checkbox resolutions",
-                                    ))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.choose(id, Change::Reset, window, cx)
-                                    })),
-                            ),
-                        )
-                };
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .when(side.is_none(), |pane| {
-                        pane.flex_basis(rems(2.))
-                            .border_x_1()
-                            .border_color(cx.theme().colors().border)
-                    })
-                    .child(header)
-                    .child(div().flex_1().min_h_0().when_some(editor, |body, editor| {
-                        body.child(
-                            editor
-                                .clone()
-                                .cached(StyleRefinement::default().size_full()),
-                        )
-                    }))
-            }),
+                                div().debug_selector(|| "merge-reset".into()).child(
+                                    Button::new("merge-reset", "Reset")
+                                        .size(ButtonSize::Compact)
+                                        .disabled(
+                                            disabled
+                                                || self.headers == [ToggleState::Unselected; 2],
+                                        )
+                                        .tooltip(ui::Tooltip::text(
+                                            "Restore conflict markers for checkbox resolutions",
+                                        ))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.choose(id, Change::Reset, window, cx)
+                                        })),
+                                ),
+                            )
+                    };
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .when(is_result, |pane| {
+                            pane.flex_basis(rems(2.))
+                                .border_x_1()
+                                .border_color(cx.theme().colors().border)
+                        })
+                        .child(header)
+                        .child(div().flex_1().min_h_0().when_some(editor, |body, editor| {
+                            body.child(
+                                editor
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            )
+                        }))
+                }),
         )
     }
 }
@@ -733,8 +744,11 @@ impl ConflictResolutionView {
                         queued: true,
                     }) = &mut view.sides
                 {
-                    let editors = editor.side_editors(std::mem::take(ropes), window, cx);
-                    let navigation = Navigation::connect(editor, &editors, window, cx);
+                    let (sides, base) = std::mem::take(ropes);
+                    let editors = sides.map(|text| editor.side_editor(text, window, cx));
+                    let mut navigation = Box::new(Navigation::default());
+                    navigation.base = base;
+                    navigation.connect(editor, &editors, window, cx);
                     view.sides = Some(SidePanes::Ready(editors, navigation));
                     cx.notify();
                 }

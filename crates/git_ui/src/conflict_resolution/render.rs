@@ -139,6 +139,7 @@ impl ConflictResolutionView {
                     .gap_2()
                     .child(Label::new(path.as_unix_str().to_owned()).truncate_start())
                     .child(div().flex_1())
+                    .children(self.base_toggle(cx))
                     .children(self.navigation(cx)),
             )
             .child(
