@@ -830,15 +830,16 @@ impl<H: GraphHost> Render for CodeGraph<H> {
             .overflow_hidden()
             .bg(colors.panel_background)
             .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
-                // The child scroll listener runs first. Pass the wheel back to
-                // the transcript when the viewport hits a boundary.
+                // The child scroll listener has already applied and clamped
+                // this delta, so the offset is the post-scroll position. Pass
+                // the wheel back to the transcript once the viewport rests at
+                // the edge it is scrolling toward.
                 let delta = event.delta.pixel_delta(window.line_height()).y;
                 let offset = this.scroll.offset().y;
                 let limit = this.scroll.max_offset().y;
                 if limit > px(0.)
                     && this.scroll.bounds().contains(&event.position)
-                    && ((delta < px(0.) && offset - delta > -limit)
-                        || (delta > px(0.) && offset - delta < px(0.)))
+                    && ((delta < px(0.) && offset > -limit) || (delta > px(0.) && offset < px(0.)))
                 {
                     cx.stop_propagation();
                 }

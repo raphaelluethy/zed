@@ -14649,6 +14649,59 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_code_graph_returns_wheel_to_transcript_at_its_edge(cx: &mut TestAppContext) {
+        let (workspace, panel, mut cx) = setup_workspace_panel(cx).await;
+        cx.simulate_resize(size(px(900.), px(500.)));
+        let connection = StubAgentConnection::new();
+        let nodes = (0..64)
+            .map(|index| json!({"id": index.to_string(), "label": "Bar", "value": index}))
+            .collect::<Vec<_>>();
+        let graph = json!({"kind": "bar", "nodes": nodes});
+        let response = format!("```zed-graph\n{graph}\n```");
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new(response.as_str().into()),
+        )]);
+        open_thread_with_connection(&panel, connection, &mut cx);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        send_message(&panel, &mut cx);
+
+        let scroll = |position, delta_y: f32, cx: &mut VisualTestContext| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta_y))),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            cx.run_until_parked();
+        };
+        let bars = cx.debug_bounds("code-graph-bars").expect("bar chart");
+        let first_bar = cx.debug_bounds("code-graph-node-0").expect("first bar");
+
+        // Inside its range, the chart keeps the wheel for itself.
+        scroll(bars.center(), -20., &mut cx);
+        assert_eq!(cx.debug_bounds("code-graph-bars"), Some(bars));
+        assert!(
+            cx.debug_bounds("code-graph-node-0")
+                .expect("first bar")
+                .top()
+                < first_bar.top()
+        );
+
+        // Once the chart rests at its top, further wheel input scrolls the transcript.
+        scroll(bars.center(), 20., &mut cx);
+        let at_top = cx.debug_bounds("code-graph-bars").expect("bar chart");
+        scroll(at_top.center(), 40., &mut cx);
+        let moved = cx.debug_bounds("code-graph-bars").expect("bar chart");
+        assert!(
+            moved.top() > at_top.top(),
+            "the transcript should scroll up once the chart is at its top"
+        );
+    }
+
+    #[gpui::test]
     async fn test_agent_panel_tab_preserves_conversation_and_restores_dock(
         cx: &mut TestAppContext,
     ) {
