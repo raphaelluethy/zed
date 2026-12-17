@@ -11,7 +11,7 @@ impl std::fmt::Display for DiscardRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "{:#}. Backup kept at {}",
+            "{:#}. Choose Drop Undo Entry to keep the backup at {}",
             self.error, self.reference
         )
     }

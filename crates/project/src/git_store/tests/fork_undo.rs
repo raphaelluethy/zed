@@ -329,6 +329,18 @@ async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
         .await
         .expect_err("later worktree edit");
     assert!(error.to_string().contains("tracked"));
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty());
+    assert!(
+        error.to_string().ends_with(&format!(
+            "Choose Drop Undo Entry to keep the backup at {reference}"
+        )),
+        "{error:#}"
+    );
     assert_eq!(read("full"), "original");
     assert_eq!(read("tracked"), "later");
     git(path, &["add", "tracked"]).await;
