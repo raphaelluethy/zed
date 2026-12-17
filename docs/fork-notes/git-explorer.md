@@ -115,3 +115,21 @@ panel and loads the tests. The item reads the active branch and pending
 operation during rendering. It uses the same remote button as the panel, with
 its own menu handle so the two popovers open independently. `docs/src/git.md`
 explains the counts and actions.
+
+## GE6: Git Activity {#ge6-git-activity}
+
+The fork registers `git_panel::ToggleActivityFocus` in upstream's `git_panel`
+namespace. Check for a name collision if upstream adds an action with that name.
+
+- `crates/project/src/git_store.rs` exposes `Repository::active_jobs()` as a
+  borrowed iterator without changing `current_job`.
+- `crates/git_ui/src/git_panel.rs` registers the panel and its tests. The panel
+  observes repositories while visible because job updates notify the repository
+  without emitting `JobsUpdated`. Its one-second timer stops when the list is
+  empty or the panel is hidden.
+- `crates/settings_content/src/settings_content.rs` registers the separate
+  `git_activity_panel` settings and includes them in deserialization. The dock
+  observes settings changes to move the panel.
+- `crates/settings/src/vscode_import.rs` leaves these settings at their defaults
+  when importing a VS Code configuration.
+- `docs/src/git.md` describes the panel, dock and initial size.

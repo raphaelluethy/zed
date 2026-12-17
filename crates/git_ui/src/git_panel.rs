@@ -1,3 +1,4 @@
+mod activity;
 mod branch_mode;
 mod branch_status;
 mod fork_discard;
@@ -1521,6 +1522,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Entity<Self> {
+        activity::register(workspace, window, cx);
         let project = workspace.project().clone();
         let app_state = workspace.app_state().clone();
         let fs = app_state.fs.clone();
@@ -11087,6 +11089,7 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod activity_tests;
     mod branch_status_tests;
     mod fork_discard_tests;
     mod git_explorer_tests;

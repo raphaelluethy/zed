@@ -36,6 +36,12 @@ If a project has multiple repositories, expand **Repositories** above the tabs a
 
 Both commands process one repository at a time in list order. If an operation fails, Zed continues and reports all failures together at the end. Cancelling a credential prompt stops the whole batch.
 
+### Git Activity {#git-activity}
+
+Click **Git Activity** in the status bar or run {#action git_panel::ToggleActivityFocus} to see running operations across your repositories. Each row shows the repository, the operation, and how long it has been running. Completed operations disappear from the list.
+
+The panel opens in the bottom dock. Right-click its button to move it to either side, or set `git_activity_panel.dock` to `"left"`, `"right"`, or `"bottom"`. `git_activity_panel.default_size` sets the initial height or width in pixels (default: 240).
+
 ### Git Explorer {#git-explorer}
 
 Open **Explorer** next to **History** in the Git Panel to browse the active repository. Under **Local**, a checkmark marks the current branch. A globe means a remote has a branch with the same name or the branch tracks an existing remote branch. **Remote** groups branches by remote.
