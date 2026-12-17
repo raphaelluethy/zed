@@ -7357,6 +7357,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
     "sort_by": "path",
     "group_by": "status",
     "collapse_untracked_diff": false,
+    "stash_before_discard": false,
     "tree_view": false,
     "scrollbar": {
       "show": null
@@ -7383,6 +7384,7 @@ See the [debugger page](../debugger.md) for more information about debugging sup
 - `sort_by`: How to sort entries in the git panel. Can be `path` or `name`
 - `group_by`: How to group entries in the git panel. Can be `none` or `status`
 - `collapse_untracked_diff`: Whether to collapse untracked files in the diff panel
+- `stash_before_discard`: Back up files you discard or trash in the Git Panel without adding to the stash list. Local repositories only. Checkout requires a trusted project. During a merge or rebase, you can discard files without conflicts. Choose **Undo** in the notification or run {#action git::Undo} while the repository is open. Undo refuses to overwrite later edits. Choose **Drop Undo Entry** to skip a refused undo and keep the backup for manual recovery. Zed can remove unused backups after seven days.
 - `tree_view`: Whether to show entries in tree or flat view in the panel
 - `scrollbar`: When to show the scrollbar in the git panel
 - `starts_open`: Whether the git panel should open on startup

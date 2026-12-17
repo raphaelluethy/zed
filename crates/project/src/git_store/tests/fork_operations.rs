@@ -419,16 +419,19 @@ async fn remote_repository_rejects_fork_operations(cx: &mut TestAppContext) {
     repository.update(cx, |repository, cx| {
         let next_job = repository.job_id;
         assert_eq!(repository.merge.operation, None);
-        let error = repository
-            .run_recorded(
-                crate::git_store::fork_undo::RecordedOperation::Merge("topic".into()),
-                cx,
-            )
-            .now_or_never()
-            .expect("immediate rejection")
-            .expect("receive rejection")
-            .expect_err("remote recorded operation");
-        assert_eq!(error.to_string(), "Not supported in remote projects");
+        use crate::git_store::fork_undo::RecordedOperation;
+        for operation in [
+            RecordedOperation::Merge("topic".into()),
+            RecordedOperation::Discard(Default::default()),
+        ] {
+            let error = repository
+                .run_recorded(operation, cx)
+                .now_or_never()
+                .expect("immediate rejection")
+                .expect("receive rejection")
+                .expect_err("remote recorded operation");
+            assert_eq!(error.to_string(), "Not supported in remote projects");
+        }
         for receiver in [
             repository.merge("topic".into(), cx),
             repository.cherry_pick(vec!["topic".into()], cx),

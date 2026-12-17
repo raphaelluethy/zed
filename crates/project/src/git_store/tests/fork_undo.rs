@@ -2,7 +2,7 @@ mod git_flow;
 
 use super::*;
 use crate::git_store::fork_undo::{RecordedOperation, RecordedOutcome};
-use git::repository::{OperationOutcome, RestoreMode};
+use git::repository::{DiscardPaths, OperationOutcome, RestoreMode};
 
 fn reset(commit: &str, mode: RestoreMode) -> RecordedOperation {
     RecordedOperation::Reset {
@@ -150,6 +150,332 @@ async fn real_repository(
         project.active_repository(cx).expect("repository")
     });
     (directory, project, repository)
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    cx.executor().allow_parking();
+    if util::command::new_command("id")
+        .arg("-u")
+        .output()
+        .await
+        .expect("uid")
+        .stdout
+        == b"0\n"
+    {
+        return;
+    }
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    let parent = path.join("dir");
+    std::fs::create_dir(&parent).expect("dir");
+    for file in ["a", "dir/gone"] {
+        std::fs::write(path.join(file), "base").expect("write base");
+    }
+    git(path, &["add", "."]).await;
+    git(path, &["commit", "-m", "base"]).await;
+    std::fs::write(path.join("a"), "staged").expect("edit");
+    git(path, &["add", "a"]).await;
+    git(path, &["rm", "dir/gone"]).await;
+    record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            all: vec![repo_path("a"), repo_path("dir/gone")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    let refs = ["for-each-ref", "--format=%(refname)", "refs/zed/discard"];
+    let reference = git(path, &refs).await;
+    assert!(!reference.is_empty());
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).expect("lock");
+    let error = undo(&repository, cx).await.expect_err("cannot remove file");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).expect("unlock");
+    assert!(
+        error.to_string().contains("Undo stopped partway"),
+        "{error:#}"
+    );
+    assert!(error.to_string().contains(&reference));
+    assert_eq!(git(path, &["show", ":a"]).await, "staged");
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("popped")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+    assert_eq!(git(path, &refs).await, reference);
+}
+
+#[gpui::test]
+async fn drop_discard_warns_when_recovery_date_cannot_be_refreshed(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(path.join("file"), "raw").expect("write");
+    let id = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("file")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await
+    .undo
+    .await
+    .expect("undo ID");
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty());
+    let original = git(path, &["rev-parse", &reference]).await;
+    let lock = path.join(".git").join(format!("{reference}.lock"));
+    std::fs::write(&lock, "").expect("block ref update");
+    let error = repository
+        .update(cx, |repository, cx| repository.drop_discard_undo(id, cx))
+        .await
+        .expect_err("locked ref");
+    std::fs::remove_file(lock).expect("unlock");
+    let warning = format!("{error:#}");
+    assert!(
+        warning.contains("seven days count from the original discard"),
+        "{warning}"
+    );
+    assert!(warning.contains(&reference));
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("popped")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+    assert_eq!(git(path, &["rev-parse", &reference]).await, original);
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn discard_stops_if_selection_changes_before_checkout(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    std::fs::write(path.join("second"), "staged").expect("second");
+    git(path, &["add", "second"]).await;
+    std::fs::write(path.join("second"), "working").expect("edit second");
+    std::fs::write(path.join("tracked"), "edited").expect("edit first");
+    std::fs::write(path.join(".gitattributes"), "tracked filter=edit-second\n").expect("filter");
+    git(
+        path,
+        &[
+            "config",
+            "filter.edit-second.smudge",
+            "printf later >> second; cat",
+        ],
+    )
+    .await;
+    let discard = RecordedOperation::Discard(DiscardPaths {
+        all: vec![repo_path("tracked")],
+        unstaged: vec![repo_path("second")],
+        ..Default::default()
+    });
+    let error = repository
+        .update(cx, |repository, cx| repository.run_recorded(discard, cx))
+        .await
+        .expect("discard job")
+        .expect_err("second file changed");
+    assert!(error.to_string().contains("second"), "{error:#}");
+    assert_eq!(
+        std::fs::read(path.join("second")).expect("read"),
+        b"workinglater"
+    );
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty() && error.to_string().contains(&reference));
+    assert_eq!(
+        git(path, &["show", &format!("{reference}:tracked")]).await,
+        "edited"
+    );
+}
+
+#[gpui::test]
+async fn discard_failed_session_does_not_create_backup(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(path.join("file"), "raw").expect("write");
+    std::fs::create_dir(path.join(".git/zed-discard.lock")).expect("block session setup");
+    let discard = RecordedOperation::Discard(DiscardPaths {
+        untracked: vec![repo_path("file")],
+        ..Default::default()
+    });
+    repository
+        .update(cx, |repository, cx| repository.run_recorded(discard, cx))
+        .await
+        .expect("discard job")
+        .expect_err("blocked");
+    assert_eq!(std::fs::read(path.join("file")).expect("file"), b"raw");
+    assert!(
+        git(path, &["for-each-ref", "refs/zed/discard"])
+            .await
+            .is_empty()
+    );
+}
+
+#[gpui::test]
+async fn discard_bulk_trash_round_trip(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let mut paths = DiscardPaths::default();
+    for index in 0..1000 {
+        let name = format!("untracked-{index}");
+        std::fs::write(path.join(&name), &name).expect("write");
+        paths.untracked.push(repo_path(&name));
+    }
+    record(&repository, RecordedOperation::Discard(paths), cx).await;
+    assert!(git(path, &["ls-files", "--others"]).await.is_empty());
+    undo(&repository, cx).await.expect("undo");
+    for index in 0..1000 {
+        let name = format!("untracked-{index}");
+        assert_eq!(
+            std::fs::read_to_string(path.join(&name)).expect("read"),
+            name
+        );
+    }
+}
+
+#[gpui::test]
+async fn recorded_discard_restores_only_the_selection_and_keeps_failed_undo(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    let write = |file: &str, value: &str| std::fs::write(path.join(file), value).expect("write");
+    let read = |file: &str| std::fs::read_to_string(path.join(file)).expect("read");
+    for file in ["deleted", "full", "unrelated"] {
+        write(file, "original");
+    }
+    git(path, &["add", "."]).await;
+    git(path, &["commit", "-m", "files"]).await;
+    git(path, &["rm", "deleted"]).await;
+    // The added file's literal path would match an unrelated file as a pathspec.
+    let partial = ["tracked", "full", "new,file", "[u]nrelated"];
+    for file in partial {
+        write(file, "staged");
+    }
+    git(path, &["add", "."]).await;
+    for file in partial {
+        write(file, "unstaged");
+    }
+    write("-untracked", "raw");
+    write("unrelated", "leave alone");
+    let saved = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            all: vec![repo_path("full"), repo_path("deleted")],
+            unstaged: vec![repo_path("tracked"), repo_path("[u]nrelated")],
+            added: vec![repo_path("new,file")],
+            untracked: vec![repo_path("-untracked")],
+        }),
+        cx,
+    )
+    .await;
+    let id = saved.undo.await.expect("undo id");
+    assert_eq!(read("full"), "original");
+    assert_eq!(read("deleted"), "original");
+    assert_eq!(read("tracked"), "staged");
+    assert_eq!(read("[u]nrelated"), "staged");
+    assert_eq!(git(path, &["show", ":tracked"]).await, "staged");
+    assert!(!path.join("new,file").exists());
+    assert!(!path.join("-untracked").exists());
+    assert_eq!(read("unrelated"), "leave alone");
+    assert!(git(path, &["stash", "list"]).await.is_empty());
+    git(path, &["gc", "--prune=now"]).await;
+    git(path, &["stash", "push", "--", "unrelated"]).await;
+    let stash = git(path, &["rev-parse", "refs/stash"]).await;
+    write("unrelated", "later");
+    git(path, &["add", "unrelated"]).await;
+    write("tracked", "later");
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("later worktree edit");
+    assert!(error.to_string().contains("tracked"));
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty());
+    assert!(
+        error.to_string().ends_with(&format!(
+            "Choose Drop Undo Entry to keep the backup at {reference}"
+        )),
+        "{error:#}"
+    );
+    assert_eq!(read("full"), "original");
+    assert_eq!(read("tracked"), "later");
+    git(path, &["add", "tracked"]).await;
+    write("tracked", "staged");
+    let error = undo(&repository, cx).await.expect_err("later staged edit");
+    assert!(error.to_string().contains("index"));
+    assert_eq!(git(path, &["show", ":tracked"]).await, "later");
+    git(path, &["add", "tracked"]).await;
+    git(path, &["switch", "-c", "other"]).await;
+    undo(&repository, cx).await.expect_err("branch changed");
+    git(path, &["switch", "main"]).await;
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("retry");
+    for file in partial {
+        assert_eq!(read(file), "unstaged");
+        assert_eq!(git(path, &["show", &format!(":{file}")]).await, "staged");
+    }
+    assert!(!path.join("deleted").exists());
+    assert_eq!(read("-untracked"), "raw");
+    assert!(
+        git(path, &["ls-files", "--", "deleted", "-untracked"])
+            .await
+            .is_empty()
+    );
+    assert_eq!(read("unrelated"), "later");
+    assert_eq!(git(path, &["show", ":unrelated"]).await, "later");
+    assert_eq!(git(path, &["rev-parse", "refs/stash"]).await, stash);
+    assert!(
+        git(path, &["for-each-ref", "refs/zed/discard"])
+            .await
+            .is_empty()
+    );
 }
 
 #[gpui::test]
@@ -686,6 +1012,21 @@ async fn skip_after_external_reset_keeps_undo(cx: &mut TestAppContext) {
 async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();
+    let file = path.join("discarded");
+    std::fs::write(&file, "local edits").expect("create untracked file");
+    let discard = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("discarded")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    let id = discard
+        .undo
+        .await
+        .expect("record discard without moving HEAD");
     let original = partial_multi_pick(path, &repository, false, "first", cx).await;
     repository
         .update(cx, |repository, cx| repository.skip_operation(cx))
@@ -697,6 +1038,12 @@ async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
     undo(&repository, cx).await.expect("undo picks after skip");
     assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
     assert_eq!(git(path, &["status", "--porcelain"]).await, "?? first");
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("earlier discard survives the sequencer");
+    assert_eq!(std::fs::read(file).expect("restore file"), b"local edits");
 }
 
 #[gpui::test]
@@ -756,6 +1103,44 @@ async fn quit_after_first_pick_failed_leaves_no_undo(cx: &mut TestAppContext) {
     );
 }
 
+async fn discard_and_undo_unrelated_file(
+    path: &Path,
+    repository: &Entity<Repository>,
+    cx: &mut TestAppContext,
+) {
+    std::fs::write(path.join("unrelated"), "local").expect("write");
+    let discard = record(
+        repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("unrelated")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await;
+    assert!(!path.join("unrelated").exists());
+    let id = discard.undo.await.expect("discard id");
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("undo during stopped operation");
+    assert_eq!(
+        std::fs::read(path.join("unrelated")).expect("restored"),
+        b"local"
+    );
+    std::fs::remove_file(path.join("unrelated")).expect("remove test file");
+}
+
+#[gpui::test]
+async fn discard_undo_after_failed_pick_with_active_sequencer(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "second", cx).await;
+    discard_and_undo_unrelated_file(path, &repository, cx).await;
+    git(path, &["cherry-pick", "--abort"]).await;
+}
+
 #[gpui::test]
 async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
@@ -769,6 +1154,9 @@ async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) 
     let stopped = record(&repository, merge(), cx).await;
     assert_eq!(stopped.outcome, OperationOutcome::Stopped);
     undo(&repository, cx).await.expect_err("pending merge");
+    let conflicts = git(path, &["ls-files", "-u"]).await;
+    discard_and_undo_unrelated_file(path, &repository, cx).await;
+    assert_eq!(git(path, &["ls-files", "-u"]).await, conflicts);
     repository
         .update(cx, |repository, cx| repository.abort_operation(cx))
         .await

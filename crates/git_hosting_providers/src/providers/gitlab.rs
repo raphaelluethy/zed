@@ -150,6 +150,10 @@ impl Gitlab {
 
 #[async_trait]
 impl GitHostingProvider for Gitlab {
+    fn pull_requests(&self) -> Option<&dyn git::pull_requests::PullRequestHost> {
+        Some(self)
+    }
+
     fn name(&self) -> String {
         self.name.clone()
     }

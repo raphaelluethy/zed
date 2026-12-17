@@ -1,6 +1,10 @@
+mod discard;
+
 use super::*;
+pub use discard::DiscardRefusal;
 use git::repository::{
-    FlowOperation, FlowUndo, GitOperation, OperationOutcome, RestoreMode, UndoHead,
+    DiscardBackup, DiscardPaths, FlowOperation, FlowUndo, GitOperation, OperationOutcome,
+    RestoreMode, UndoHead,
 };
 
 const MAX_ENTRIES: usize = 50;
@@ -12,6 +16,7 @@ pub enum RecordedOperation {
     CherryPick(Vec<String>),
     Revert(Vec<String>),
     Flow(FlowOperation),
+    Discard(DiscardPaths),
 }
 
 impl RecordedOperation {
@@ -24,6 +29,7 @@ impl RecordedOperation {
             Self::Revert(_) => "Revert",
             Self::Flow(FlowOperation::Start(..)) => "Git Flow start",
             Self::Flow(FlowOperation::Finish(_)) => "Git Flow finish",
+            Self::Discard(_) => "Discard",
         }
     }
 
@@ -46,6 +52,7 @@ impl RecordedOperation {
             Self::CherryPick(commits) => return backend.cherry_pick(commits, environment).await,
             Self::Revert(commits) => return backend.revert(commits, environment).await,
             Self::Flow(_) => bail!("Git Flow requires multi-ref undo"),
+            Self::Discard(_) => bail!("Discard requires a file backup"),
         }
         Ok(OperationOutcome::Completed)
     }
@@ -79,12 +86,19 @@ pub struct RecordedOutcome {
     pub undo: oneshot::Receiver<UndoId>,
 }
 
-pub(super) type UndoLog = Rc<RefCell<VecDeque<UndoEntry>>>;
+type Entries = Rc<RefCell<VecDeque<UndoEntry>>>;
+
+#[derive(Default)]
+pub(super) struct UndoLog {
+    entries: Entries,
+    quit: Option<Subscription>,
+}
 
 #[derive(Clone)]
 enum Restore {
     Tip(RestoreTip),
     Flow(Box<FlowUndo>),
+    Discard(Arc<DiscardBackup>),
 }
 
 pub(super) struct UndoEntry {
@@ -214,7 +228,7 @@ impl RestoreTip {
 }
 
 impl UndoEntry {
-    fn discard_external_stop(log: &UndoLog) -> Result<()> {
+    fn discard_external_stop(log: &Entries) -> Result<()> {
         // An external continue or abort has no trustworthy post-operation SHA.
         let mut log = log.borrow_mut();
         if log.pop_back_if(|entry| entry.pending.is_some()).is_some() {
@@ -230,7 +244,7 @@ impl UndoEntry {
     }
 
     async fn record(
-        log: &UndoLog,
+        log: &Entries,
         id: UndoId,
         restore: Restore,
         backend: &dyn GitRepository,
@@ -267,12 +281,19 @@ impl UndoEntry {
         if log.len() == MAX_ENTRIES {
             log.pop_front();
         }
-        log.push_back(Self {
-            id,
-            restore,
-            stop,
-            pending,
-        });
+        // Continue and Abort look for the stopped operation at the back.
+        let below_stop = matches!(restore, Restore::Discard(_))
+            && log.back().is_some_and(|entry| entry.stop.is_some());
+        let position = log.len() - usize::from(below_stop);
+        log.insert(
+            position,
+            Self {
+                id,
+                restore,
+                stop,
+                pending,
+            },
+        );
         Ok(())
     }
 }
@@ -286,20 +307,42 @@ impl Repository {
         if let Some(rejection) = self.reject_remote_mutation() {
             return rejection;
         }
-        let log = self.undo_log.get_or_insert_default().clone();
+        let log = self.undo_log.get_or_insert_default().entries.clone();
         let id = UndoId(self.job_id);
+        let repository = cx.weak_entity();
+        let mut async_cx = cx.to_async();
         self.local_mutation(
             "run_recorded",
             operation.label().into(),
             cx,
             async move |local| {
                 let backend = local.backend.clone();
-                anyhow::ensure!(
-                    backend.operation_in_progress().await?.is_none(),
-                    "Continue or abort the current Git operation first"
-                );
-                UndoEntry::discard_external_stop(&log)?;
+                if backend.operation_in_progress().await?.is_some() {
+                    anyhow::ensure!(
+                        matches!(operation, RecordedOperation::Discard(_)),
+                        "Continue or abort the current Git operation first"
+                    );
+                } else {
+                    UndoEntry::discard_external_stop(&log)?;
+                }
                 let (ready, undo) = oneshot::channel();
+                if let RecordedOperation::Discard(paths) = operation {
+                    let backup = discard::run(local, paths, repository, &mut async_cx).await?;
+                    let outcome = Ok(OperationOutcome::Completed);
+                    UndoEntry::record(
+                        &log,
+                        id,
+                        Restore::Discard(Arc::new(backup)),
+                        &*backend,
+                        &outcome,
+                        Some(ready),
+                    )
+                    .await?;
+                    return Ok(RecordedOutcome {
+                        outcome: outcome?,
+                        undo,
+                    });
+                }
                 if let RecordedOperation::Flow(operation) = operation {
                     let (result, flow) = local.backend.run_flow(operation, local.environment).await;
                     let outcome = result.map(|()| OperationOutcome::Completed);
@@ -367,14 +410,14 @@ impl Repository {
         cx: &mut Context<Self>,
         job: impl AsyncFnOnce(LocalRepositoryState) -> Result<OperationOutcome> + 'static,
     ) -> oneshot::Receiver<Result<OperationOutcome>> {
-        let log = self.undo_log.clone();
+        let log = self.undo_log.as_ref().map(|log| log.entries.clone());
         self.local_mutation(description, status, cx, async move |local| {
             let Some(log) = log else {
                 return job(local).await;
             };
             let stopped = log.borrow().back().and_then(|entry| match &entry.restore {
                 Restore::Tip(tip) => Some((entry.stop.clone()?, tip.clone())),
-                Restore::Flow(_) => None,
+                Restore::Flow(_) | Restore::Discard(_) => None,
             });
             let Some((stop, tip)) = stopped else {
                 return job(local).await;
@@ -429,7 +472,9 @@ impl Repository {
         expected: Option<UndoId>,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<()>> {
-        let log = self.undo_log.clone();
+        let log = self.undo_log.as_ref().map(|log| log.entries.clone());
+        let repository = cx.weak_entity();
+        let async_cx = cx.to_async();
         self.local_mutation(
             "undo",
             "Undo Git operation".into(),
@@ -437,27 +482,65 @@ impl Repository {
             async move |local| {
                 let log = log.context("Nothing to undo in this repository")?;
                 let operation = local.backend.operation_in_progress().await?;
-                anyhow::ensure!(
-                    operation.is_none(),
-                    "Continue or abort the current Git operation before undoing"
-                );
-                UndoEntry::discard_external_stop(&log)?;
-                let restore = {
+                if operation.is_none() {
+                    UndoEntry::discard_external_stop(&log)?;
+                }
+                let (position, id, restore) = {
                     let log = log.borrow();
-                    let entry = log.back().context("Nothing to undo in this repository")?;
+                    // Continue needs the stop at the back. Only discards recorded
+                    // after it can be undone while that operation is in progress.
+                    let stopped = log.back().filter(|entry| entry.stop.is_some());
+                    let latest = log
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, entry)| entry.stop.is_none());
+                    anyhow::ensure!(
+                        operation.is_none()
+                            || latest.is_some_and(|(_, entry)| {
+                                matches!(entry.restore, Restore::Discard(_))
+                                    && stopped.is_none_or(|stop| entry.id.0 > stop.id.0)
+                            }),
+                        "Continue or abort the current Git operation before undoing"
+                    );
+                    let (position, entry) = latest.context("Nothing to undo in this repository")?;
                     anyhow::ensure!(
                         expected.is_none_or(|id| id == entry.id),
                         "This is no longer the latest Git operation"
                     );
-                    entry.restore.clone()
+                    (position, entry.id, entry.restore.clone())
                 };
                 match restore {
                     Restore::Tip(tip) => tip.restore(local).await?,
                     Restore::Flow(flow) => {
                         local.backend.undo_flow(*flow, local.environment).await?
                     }
+                    Restore::Discard(backup) => {
+                        let result = async {
+                            repository.read_with(&async_cx, |repository, cx| {
+                                repository.check_discard_buffers(backup.paths().iter(), cx)
+                            })??;
+                            local.backend.restore_discard(backup.clone()).await
+                        }
+                        .await;
+                        if let Err(error) = result {
+                            if backup.kept_for_recovery() {
+                                log.borrow_mut().remove(position);
+                                return Err(error);
+                            }
+                            return Err(DiscardRefusal {
+                                id,
+                                reference: backup.reference().to_owned(),
+                                error,
+                            }
+                            .into());
+                        }
+                    }
                 }
-                log.borrow_mut().pop_back();
+                let removed = log.borrow_mut().remove(position);
+                if let Some(Restore::Discard(backup)) = removed.map(|entry| entry.restore) {
+                    DiscardBackup::delete_refs([backup.as_ref()]).await;
+                }
                 Ok(())
             },
         )
