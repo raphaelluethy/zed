@@ -122,8 +122,10 @@ impl Changes {
             .filter(|file| file.status != StatusCode::Unmodified)
             .count();
         self.header = format!(
-            "{author} · {} → {} · {state} · {changed} files",
-            detail.source_branch, detail.target_branch
+            "{author} · {} → {} · {state} · {changed} file{}",
+            detail.source_branch,
+            detail.target_branch,
+            if changed == 1 { "" } else { "s" }
         )
         .into();
         self.labels = self
@@ -132,7 +134,11 @@ impl Changes {
             .map(|file| {
                 let mut stats = format!("+{} −{}", file.diff_stat.added, file.diff_stat.deleted);
                 if let Some(threads) = self.threads.get(&file.path) {
-                    stats.push_str(&format!(" · {} threads", threads.len()));
+                    let count = threads.len();
+                    stats.push_str(&format!(
+                        " · {count} thread{}",
+                        if count == 1 { "" } else { "s" }
+                    ));
                 }
                 (file.path.as_unix_str().to_owned().into(), stats.into())
             })
