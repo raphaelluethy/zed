@@ -83,6 +83,7 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                     "/user" => json!({"login":"alice"}),
                     "pulls" => json!([]),
                     "pulls/5/comments" => json!([
+                        {"id":6,"path":"a/new","body":"Context","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":2,"side":"LEFT"},
                         {"id":7,"path":"unchanged","body":"Question","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":2,"side":"RIGHT"},
                         {"id":8,"in_reply_to_id":7,"path":"unchanged","body":"Answer","created_at":"today","html_url":"https://github.com/org/app/pull/5"}
                     ]),
@@ -108,11 +109,11 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                             Some("ref=3333333333333333333333333333333333333333")
                         );
                         reads.fetch_add(1, Ordering::SeqCst);
-                        json!({"sha":"5".repeat(40),"content":"b2xkCg==","encoding":"base64"})
+                        json!({"sha":"5".repeat(40),"content":"YQpiCmMK","encoding":"base64"})
                     }
                     "contents/a/new" => {
                         reads.fetch_add(1, Ordering::SeqCst);
-                        json!({"sha":"4".repeat(40),"content":"bmV3Cg==","encoding":"base64"})
+                        json!({"sha":"4".repeat(40),"content":"eAphCmIKYwo=","encoding":"base64"})
                     }
                     _ => panic!("unexpected request {path}"),
                 };
@@ -132,17 +133,28 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
         view
     });
     cx.run_until_parked();
-    for (index, expected) in [(0, "old\nnew\n"), (1, "new\n"), (0, "old\nnew\n")] {
+    for index in [0, 1, 0] {
         view.update_in(cx, |view, window, cx| view.select(index, window, cx));
         cx.run_until_parked();
         view.read_with(cx, |view, cx| {
             assert_eq!(view.error, None);
             let editor = view.editor.as_ref().expect("file diff").read(cx);
             assert!(editor.read_only(cx));
-            assert_eq!(editor.text(cx), expected);
+            assert_eq!(editor.text(cx), "x\na\nb\nc\n");
         });
     }
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+    let renamed = view
+        .read_with(cx, |view, _| view.editor.clone())
+        .expect("renamed file");
+    renamed.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let rows = snapshot
+            .blocks_in_range(editor::display_map::DisplayRow(0)..snapshot.max_point().row())
+            .map(|(row, _)| row.0)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [3], "base line 2 is head line 3 after inserting x");
+    });
     view.update_in(cx, |view, window, cx| view.select(2, window, cx));
     cx.run_until_parked();
     let editor = view
