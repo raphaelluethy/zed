@@ -1,6 +1,7 @@
 mod branch_mode;
 mod fork_discard;
 mod git_explorer;
+mod repositories;
 mod stash_selected;
 
 use git_ui_core::askpass_modal::AskPassModal;
@@ -561,6 +562,7 @@ pub(crate) enum RemoteOperationKind {
 }
 
 pub fn register(workspace: &mut Workspace) {
+    repositories::register(workspace);
     workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
         workspace.toggle_panel_focus::<GitPanel>(window, cx);
     });
@@ -1365,6 +1367,7 @@ pub struct GitPanel {
     stash_entries: GitStash,
     active_tab: GitPanelTab,
     explorer: Option<Entity<git_explorer::GitExplorer>>,
+    repositories: repositories::Section,
     commit_history_scroll_handle: UniformListScrollHandle,
     commit_history: CommitHistory,
     focused_history_entry: Option<usize>,
@@ -1695,6 +1698,7 @@ impl GitPanel {
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::ActiveRepositoryChanged(_) => {
+                        this.repositories.invalidate(event);
                         this.schedule_update(window, cx);
                     }
                     GitStoreEvent::GlobalConfigurationUpdated => {
@@ -1715,7 +1719,9 @@ impl GitPanel {
                     ) => {
                         this.default_branch_may_have_changed(window, cx);
                     }
-                    GitStoreEvent::RepositoryUpdated(_, _, _) => {}
+                    GitStoreEvent::RepositoryUpdated(_, event, _) => {
+                        this.repositories.updated(event, cx)
+                    }
                     GitStoreEvent::JobsUpdated
                     | GitStoreEvent::ConflictsUpdated
                     | GitStoreEvent::DiffBaseChanged(_) => {}
@@ -1817,6 +1823,7 @@ impl GitPanel {
                 stash_entries: Default::default(),
                 active_tab: GitPanelTab::Changes,
                 explorer: None,
+                repositories: Default::default(),
                 commit_history_scroll_handle: UniformListScrollHandle::new(),
                 commit_history: CommitHistory::Loading,
                 focused_history_entry: None,
@@ -10349,6 +10356,7 @@ impl Render for GitPanel {
             .child(
                 v_flex()
                     .size_full()
+                    .children(self.render_repositories(cx))
                     .child(self.render_tab_bar(cx))
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
@@ -11051,6 +11059,7 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 mod tests {
     mod fork_discard_tests;
     mod git_explorer_tests;
+    mod repositories_tests;
     mod stash_selected_tests;
 
     use editor::SplittableEditor;

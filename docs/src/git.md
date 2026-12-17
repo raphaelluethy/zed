@@ -32,6 +32,10 @@ In the panel you can see the state of your project at a glance: which repository
 
 Zed monitors your repository so that changes you make on the command line are instantly reflected.
 
+If a project has multiple repositories, expand **Repositories** above the tabs and click a row to switch repositories. You can run **Fetch All Repositories** or **Pull All Repositories** from the header even when the list is collapsed. Fetch contacts all remotes. Pull skips branches without a live remote upstream.
+
+Both commands process one repository at a time in list order. If an operation fails, Zed continues and reports all failures together at the end. Cancelling a credential prompt stops the whole batch.
+
 ### Git Explorer {#git-explorer}
 
 Open **Explorer** next to **History** in the Git Panel to browse the active repository. Under **Local**, a checkmark marks the current branch. A globe means a remote has a branch with the same name or the branch tracks an existing remote branch. **Remote** groups branches by remote.

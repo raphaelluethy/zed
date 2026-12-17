@@ -71,3 +71,12 @@ Upstream files to check during a sync:
 The view reuses the worktree picker's `SwitchWorktree` action and the stash
 picker's `CommitView`. Guests can browse the replicated snapshot but cannot
 switch worktrees. Explorer makes no separate Git requests.
+
+## GE3: Repositories {#ge3-repositories}
+
+- `crates/git_ui/src/git_panel.rs` registers the batch actions, forwards store
+  events and shows a collapsed section above the tabs for projects with at
+  least two repositories. Both actions share the panel's remote operation guard.
+- `crates/fs/src/fake_git_repo.rs` (+16/−3) lets a test request credentials
+  during a fetch. With no prompt set, the fake fetch succeeds as before.
+- `docs/src/git.md` explains list order, cancellation and failure reporting.

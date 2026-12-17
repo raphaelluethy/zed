@@ -94,6 +94,7 @@ pub struct FakeGitRepositoryState {
     pub stash_entries: GitStash,
     pub stash_paths_calls: Vec<(Vec<RepoPath>, Option<String>)>,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
+    pub fetch_prompt: Option<String>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
@@ -130,6 +131,7 @@ impl FakeGitRepositoryState {
             stash_entries: Default::default(),
             stash_paths_calls: Vec::new(),
             fetches: Arc::default(),
+            fetch_prompt: None,
             commit_template: None,
         }
     }
@@ -1384,17 +1386,28 @@ impl GitRepository for FakeGitRepository {
     fn fetch(
         &self,
         fetch_options: FetchOptions,
-        _askpass: Option<AskPassDelegate>,
+        askpass: Option<AskPassDelegate>,
         _env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        self.with_state_async(true, move |state| {
+        let prompt = self.with_state_async(true, move |state| {
             state.fetches.lock().push(fetch_options);
+            Ok(state.fetch_prompt.clone())
+        });
+        async move {
+            if let Some(prompt) = prompt.await? {
+                let delegate = askpass.context("Missing askpass delegate")?;
+                delegate
+                    .ask_password(prompt)
+                    .await
+                    .context(git::repository::REMOTE_CANCELLED_BY_USER)?;
+            }
             Ok(git::repository::RemoteCommandOutput {
                 stdout: String::new(),
                 stderr: String::new(),
             })
-        })
+        }
+        .boxed()
     }
 
     fn get_all_remotes(&self) -> BoxFuture<'_, Result<Vec<Remote>>> {
