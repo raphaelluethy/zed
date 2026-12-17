@@ -79,7 +79,24 @@ pub(super) fn operation_in_progress(git_dir: &Path) -> Result<Option<GitOperatio
             return Ok(Some(operation));
         }
     }
-    Ok(None)
+    // A manual commit or a failed checkout between picks can leave only the sequencer.
+    use std::io::Read as _;
+    let todo = match std::fs::File::open(git_dir.join("sequencer/todo")) {
+        Ok(todo) => todo,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("opening sequencer/todo"),
+    };
+    let mut prefix = Vec::new();
+    todo.take(7)
+        .read_to_end(&mut prefix)
+        .context("reading sequencer/todo")?;
+    Ok(if prefix.starts_with(b"pick ") {
+        Some(GitOperation::CherryPick)
+    } else if prefix.starts_with(b"revert ") {
+        Some(GitOperation::Revert)
+    } else {
+        None
+    })
 }
 
 #[derive(Debug, Error)]
@@ -102,7 +119,7 @@ impl BlobBudget {
     }
 }
 
-pub trait ForkGitOperations: ForkRebase {
+pub trait ForkGitOperations: ForkRebase + ForkUndo {
     fn operation_in_progress(&self) -> BoxFuture<'_, Result<Option<GitOperation>>>;
 
     fn merge(
@@ -346,8 +363,17 @@ impl RealGitRepository {
                         !git.cached_diff_has_changes(&["--diff-filter=U"]).await?,
                         "Cannot continue with unresolved conflicts"
                     );
-                    if operation == GitOperation::CherryPick {
-                        previous_pick = git.cherry_pick_head()?;
+                    match operation {
+                        GitOperation::CherryPick => {
+                            previous_pick = git.operation_oid("CHERRY_PICK_HEAD")?;
+                            if previous_pick.is_none() {
+                                git.check_sequencer_continue().await?;
+                            }
+                        }
+                        GitOperation::Revert if git.operation_oid("REVERT_HEAD")?.is_none() => {
+                            git.check_sequencer_continue().await?;
+                        }
+                        _ => {}
                     }
                 }
                 let arguments = [operation.command(), flag];
@@ -606,15 +632,33 @@ impl GitBinary {
         Ok(objects)
     }
 
-    fn cherry_pick_head(&self) -> Result<Option<Oid>> {
-        match std::fs::read_to_string(self.git_directory.join("CHERRY_PICK_HEAD")) {
+    fn operation_oid(&self, path: &str) -> Result<Option<Oid>> {
+        match std::fs::read_to_string(self.git_directory.join(path)) {
             Ok(head) => Ok(Some(Oid::from_str(head.trim())?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).context("reading CHERRY_PICK_HEAD"),
+            Err(error) => Err(error).with_context(|| format!("reading {path}")),
         }
     }
 
-    async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
+    async fn check_sequencer_continue(&self) -> Result<()> {
+        // Without a marker Git assumes the user committed the current step manually.
+        // If HEAD hasn't advanced, --continue would silently drop the failed step.
+        let last_tip = self
+            .operation_oid("sequencer/abort-safety")?
+            .context("Cannot verify the last completed Git step")?;
+        let head = self
+            .run_cancellable(&["rev-parse", "HEAD"])
+            .await?
+            .trim()
+            .parse::<Oid>()?;
+        anyhow::ensure!(
+            head != last_tip,
+            "Git could not apply the next commit. Abort, or Skip to drop it."
+        );
+        Ok(())
+    }
+
+    pub(super) async fn cached_diff_has_changes(&self, filters: &[&str]) -> Result<bool> {
         let status = self
             .build_command(&["diff", "--cached", "--quiet"])
             .args(filters)
@@ -654,7 +698,7 @@ impl GitBinary {
         if output.status.code() == Some(1)
             && active.is_some()
             // Retrying the same empty pick needs Git's guidance, not another stop.
-            && (previous_pick.is_none() || previous_pick != self.cherry_pick_head()?)
+            && (previous_pick.is_none() || previous_pick != self.operation_oid("CHERRY_PICK_HEAD")?)
         {
             if self.cached_diff_has_changes(&["--diff-filter=U"]).await? {
                 return Ok(OperationOutcome::Stopped);

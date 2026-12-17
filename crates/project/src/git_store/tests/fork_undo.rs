@@ -1,0 +1,888 @@
+use super::*;
+use crate::git_store::fork_undo::{RecordedOperation, RecordedOutcome};
+use git::repository::{OperationOutcome, RestoreMode};
+
+fn reset(commit: &str, mode: RestoreMode) -> RecordedOperation {
+    RecordedOperation::Reset {
+        commit: commit.into(),
+        mode,
+    }
+}
+
+async fn record(
+    repository: &Entity<Repository>,
+    operation: RecordedOperation,
+    cx: &mut TestAppContext,
+) -> RecordedOutcome {
+    repository
+        .update(cx, |repository, cx| repository.run_recorded(operation, cx))
+        .await
+        .expect("record job")
+        .expect("run operation")
+}
+
+async fn undo(repository: &Entity<Repository>, cx: &mut TestAppContext) -> Result<()> {
+    repository
+        .update(cx, |repository, cx| repository.undo(None, cx))
+        .await?
+}
+
+#[gpui::test]
+async fn queued_resets_use_live_tips_and_evict_only_the_oldest(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (fs, _project, repository) = setup_repository(cx, &[]).await;
+    let dot_git = Path::new(util::path!("/project/.git"));
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+    fs.set_head_for_repo(dot_git, &[("tracked", "original".into())], &first);
+    let delegate = AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {});
+    repository
+        .update(cx, |repository, cx| {
+            repository.commit(
+                "delete".into(),
+                None,
+                CommitOptions::default(),
+                delegate,
+                cx,
+            )
+        })
+        .await
+        .expect("commit job")
+        .expect("delete file");
+    fs.set_head_for_repo(dot_git, &[], &second);
+    cx.run_until_parked();
+    // Queue both jobs before either starts. Both see the same snapshot.
+    let (older, newer) = repository.update(cx, |repository, cx| {
+        (
+            repository.run_recorded(reset(&first, RestoreMode::Hard), cx),
+            repository.run_recorded(reset(&second, RestoreMode::Hard), cx),
+        )
+    });
+    let stale = older
+        .await
+        .expect("first job")
+        .expect("first reset")
+        .undo
+        .await
+        .expect("first undo ID");
+    drop(newer.await.expect("second job").expect("second reset"));
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(stale), cx))
+        .await
+        .expect("toast job")
+        .expect_err("stale toast");
+    undo(&repository, cx).await.expect("undo second reset");
+    assert_eq!(
+        fs.load(Path::new(util::path!("/project/tracked")))
+            .await
+            .expect("restored file"),
+        "original"
+    );
+    undo(&repository, cx).await.expect("undo first reset");
+    for index in 0..51 {
+        let target = if index % 2 == 0 { &first } else { &second };
+        record(&repository, reset(target, RestoreMode::Hard), cx).await;
+    }
+    for _ in 0..50 {
+        undo(&repository, cx).await.expect("retained undo");
+    }
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("oldest evicted")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+    fs.with_git_state(dot_git, false, |state| {
+        assert_eq!(state.refs.get("HEAD"), Some(&first))
+    })
+    .expect("check oldest retained tip");
+}
+
+async fn git(path: &Path, args: &[&str]) -> String {
+    let output = util::command::new_command("git")
+        .current_dir(path)
+        .env("GIT_CONFIG_SYSTEM", "")
+        .env("GIT_CONFIG_GLOBAL", "")
+        .args(args)
+        .output()
+        .await
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .expect("git output")
+        .trim()
+        .into()
+}
+
+async fn real_repository(
+    cx: &mut TestAppContext,
+) -> (tempfile::TempDir, Entity<Project>, Entity<Repository>) {
+    init_test(cx);
+    cx.executor().allow_parking();
+    let directory = tempfile::tempdir().expect("create repository");
+    let path = directory.path();
+    git(path, &["init", "-b", "main"]).await;
+    git(path, &["config", "user.name", "test"]).await;
+    git(path, &["config", "user.email", "test@zed.dev"]).await;
+    git(path, &["config", "commit.gpgsign", "false"]).await;
+    for contents in ["base", "tip"] {
+        std::fs::write(path.join("tracked"), contents).expect("write file");
+        git(path, &["add", "tracked"]).await;
+        git(path, &["commit", "-m", contents]).await;
+    }
+    let project = Project::test(
+        fs::RealFs::new(Some("git".into()), cx.executor()),
+        [path],
+        cx,
+    )
+    .await;
+    project
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("repository")
+    });
+    (directory, project, repository)
+}
+
+#[gpui::test]
+async fn hard_undo_checks_head_and_tree_and_retries(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    let base = git(path, &["rev-parse", "HEAD^"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    git(path, &["switch", "-c", "other"]).await;
+    undo(&repository, cx)
+        .await
+        .expect_err("different branch at same SHA");
+    git(path, &["switch", "main"]).await;
+    git(path, &["update-ref", "refs/heads/main", &tip]).await;
+    let error = undo(&repository, cx).await.expect_err("HEAD moved");
+    assert!(error.to_string().contains("HEAD moved"));
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["show", ":tracked"]).await, "base");
+    git(path, &["reset", "--hard", &base]).await;
+    std::fs::write(path.join("tracked"), "dirty").expect("edit");
+    undo(&repository, cx).await.expect_err("dirty tree");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(
+        std::fs::read_to_string(path.join("tracked")).expect("local edit"),
+        "dirty"
+    );
+    git(path, &["restore", "tracked"]).await;
+    undo(&repository, cx).await.expect("retry");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["show", ":tracked"]).await, "tip");
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+    undo(&repository, cx).await.expect_err("already undone");
+}
+
+#[gpui::test]
+async fn hard_undo_only_refuses_colliding_untracked_files(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(path.join("added"), "committed").expect("add file");
+    git(path, &["add", "added"]).await;
+    git(path, &["commit", "-m", "add file"]).await;
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    let index = git(path, &["write-tree"]).await;
+    std::fs::write(path.join("added"), "collision").expect("create collision");
+    std::fs::write(path.join("unrelated"), "keep").expect("create unrelated file");
+    undo(&repository, cx)
+        .await
+        .expect_err("untracked collision");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["write-tree"]).await, index);
+    assert_eq!(
+        std::fs::read_to_string(path.join("added")).expect("collision"),
+        "collision"
+    );
+    std::fs::write(path.join(".gitignore"), "added\n").expect("ignore collision");
+    assert_eq!(git(path, &["status", "--porcelain", "-uno"]).await, "");
+    let reflog = git(path, &["reflog", "show", "main"]).await;
+    let error = undo(&repository, cx).await.expect_err("ignored collision");
+    assert_eq!(error.to_string(), "Undo would overwrite added");
+    assert_eq!(git(path, &["reflog", "show", "main"]).await, reflog);
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["write-tree"]).await, index);
+    assert_eq!(
+        std::fs::read_to_string(path.join("added")).expect("ignored file"),
+        "collision"
+    );
+    std::fs::remove_file(path.join(".gitignore")).expect("remove ignore rule");
+    std::fs::remove_file(path.join("added")).expect("clear collision");
+    undo(&repository, cx)
+        .await
+        .expect("retry with unrelated untracked file");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "?? unrelated");
+    assert_eq!(
+        std::fs::read_to_string(path.join("unrelated")).expect("unrelated file"),
+        "keep"
+    );
+}
+
+async fn stage_gitlink(path: &Path, submodule: &str, commit: &str) {
+    git(
+        path,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            commit,
+            submodule,
+        ],
+    )
+    .await;
+}
+
+async fn check_ignored_gitlink_collision(
+    path: &Path,
+    repository: &Entity<Repository>,
+    cx: &mut TestAppContext,
+) -> (String, String) {
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    stage_gitlink(path, "sub", &base).await;
+    // Git 2.34 otherwise considers the gitlink-only commit empty.
+    git(
+        path,
+        &[
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "commit",
+            "-m",
+            "add submodule",
+        ],
+    )
+    .await;
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "sub\n").expect("ignore sub");
+    std::fs::write(path.join("sub"), "local").expect("create ignored file");
+    let error = undo(repository, cx)
+        .await
+        .expect_err("ignored file at gitlink");
+    assert_eq!(error.to_string(), "Undo would overwrite sub");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(
+        std::fs::read_to_string(path.join("sub")).expect("local file"),
+        "local"
+    );
+    (base, tip)
+}
+
+#[gpui::test]
+async fn hard_undo_gitlink_ignored_by_gitmodules_protects_ignored_file(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(
+        path.join(".gitmodules"),
+        "[submodule \"sub\"]\n\tpath = sub\n\tignore = all\n",
+    )
+    .expect("ignore submodule");
+    git(path, &["add", ".gitmodules"]).await;
+    git(path, &["commit", "-m", "ignore submodule"]).await;
+    check_ignored_gitlink_collision(path, &repository, cx).await;
+}
+
+#[gpui::test]
+async fn hard_undo_gitlink_protects_ignored_files_and_accepts_empty_directory(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
+    let (base, tip) = check_ignored_gitlink_collision(path, &repository, cx).await;
+    std::fs::remove_file(path.join("sub")).expect("clear collision");
+    std::fs::create_dir(path.join("sub")).expect("empty submodule directory");
+    undo(&repository, cx).await.expect("restore gitlink");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["rev-parse", ":sub"]).await, base);
+}
+
+#[gpui::test]
+async fn mixed_undo_checks_staged_gitlinks_even_when_ignored(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Mixed), cx).await;
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["config", "diff.ignoreSubmodules", "all"]).await;
+    stage_gitlink(path, "sub", &tip).await;
+    let error = undo(&repository, cx).await.expect_err("staged gitlink");
+    assert!(error.to_string().contains("staged changes"));
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["rev-parse", ":sub"]).await, tip);
+}
+
+#[gpui::test]
+async fn hard_undo_replaces_a_tracked_directory_only_without_ignored_files(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let folder = path.join("folder");
+    std::fs::create_dir(&folder).expect("create folder");
+    std::fs::write(folder.join("tracked"), "nested").expect("nested file");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "directory"]).await;
+    git(path, &["rm", "-r", "folder"]).await;
+    std::fs::write(&folder, "replacement").expect("replace directory");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "local\n").expect("ignore local");
+    std::fs::write(folder.join("local"), "keep").expect("ignored file");
+    let error = undo(&repository, cx).await.expect_err("ignored child");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("local")).expect("local file"),
+        "keep"
+    );
+    std::fs::remove_file(folder.join("local")).expect("clear collision");
+    undo(&repository, cx).await.expect("restore file");
+    assert_eq!(
+        std::fs::read_to_string(&folder).expect("file"),
+        "replacement"
+    );
+}
+
+#[gpui::test]
+async fn hard_undo_replaces_a_tracked_directory_only_without_nested_gitlinks(
+    cx: &mut TestAppContext,
+) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    let folder = path.join("folder");
+    std::fs::create_dir(&folder).expect("create folder");
+    std::fs::write(folder.join("tracked"), "nested").expect("nested file");
+    git(path, &["add", "folder"]).await;
+    stage_gitlink(path, "folder/sub", &base).await;
+    git(path, &["commit", "-m", "directory with submodule"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["rm", "-r", "--cached", "folder"]).await;
+    std::fs::remove_dir_all(&folder).expect("remove folder");
+    std::fs::write(&folder, "replacement").expect("replace directory");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::create_dir_all(folder.join("sub")).expect("create submodule directory");
+    let local = folder.join("sub/local");
+    std::fs::write(&local, "keep").expect("local file");
+    let error = undo(&repository, cx).await.expect_err("nested gitlink");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(std::fs::read_to_string(local).expect("local file"), "keep");
+}
+
+#[gpui::test]
+async fn hard_undo_does_not_write_into_a_populated_submodule(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    stage_gitlink(path, "sub", &base).await;
+    git(path, &["commit", "-m", "submodule"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["rm", "--cached", "sub"]).await;
+    let sub = path.join("sub");
+    std::fs::create_dir(&sub).expect("create directory");
+    std::fs::write(sub.join("parent"), "parent file").expect("write parent file");
+    git(path, &["add", "sub"]).await;
+    git(path, &["commit", "-m", "directory"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    git(path, &["clone", "--local", "--no-checkout", ".", "sub"]).await;
+    git(&sub, &["checkout", "--detach", &base]).await;
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("populated submodule");
+    assert_eq!(error.to_string(), "Undo would overwrite sub");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert!(!sub.join("parent").exists());
+    assert_eq!(git(&sub, &["status", "--porcelain"]).await, "");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn hard_undo_protects_an_ignored_symlink_ancestor(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::create_dir_all(path.join("folder/nested")).expect("create directory");
+    std::fs::write(path.join("folder/nested/file"), "tracked").expect("new file");
+    git(path, &["add", "folder"]).await;
+    git(path, &["commit", "-m", "nested file"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    std::fs::write(path.join(".gitignore"), "folder\n").expect("ignore link");
+    std::fs::create_dir(path.join("dest")).expect("create destination");
+    std::os::unix::fs::symlink("dest", path.join("folder")).expect("create link");
+    let error = undo(&repository, cx).await.expect_err("ignored symlink");
+    assert_eq!(error.to_string(), "Undo would overwrite folder");
+    assert_eq!(
+        std::fs::read_link(path.join("folder")).expect("link"),
+        Path::new("dest")
+    );
+    assert!(!path.join("dest/nested").exists());
+}
+
+#[gpui::test]
+async fn soft_and_mixed_undo_preserve_local_changes(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    for mode in [RestoreMode::Soft, RestoreMode::Mixed] {
+        record(&repository, reset("HEAD^", mode), cx).await;
+        std::fs::write(path.join("tracked"), "staged").expect("change index");
+        git(path, &["add", "tracked"]).await;
+        std::fs::write(path.join("tracked"), "unstaged").expect("edit");
+        if mode == RestoreMode::Mixed {
+            undo(&repository, cx).await.expect_err("new staged change");
+            assert_eq!(git(path, &["show", ":tracked"]).await, "staged");
+            git(path, &["restore", "--staged", "tracked"]).await;
+        }
+        undo(&repository, cx).await.expect("undo reset");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+        assert_eq!(
+            git(path, &["show", ":tracked"]).await,
+            if mode == RestoreMode::Soft {
+                "staged"
+            } else {
+                "tip"
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked")).expect("local edit"),
+            "unstaged"
+        );
+        git(path, &["reset", "--hard"]).await;
+    }
+}
+
+#[gpui::test]
+async fn detached_reset_and_checkout_restore_the_original_head(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(
+        &repository,
+        RecordedOperation::CheckoutDetached("HEAD^".into()),
+        cx,
+    )
+    .await;
+    record(&repository, reset(&tip, RestoreMode::Hard), cx).await;
+    undo(&repository, cx).await.expect("restore detached HEAD");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+    assert_eq!(git(path, &["show", "HEAD:tracked"]).await, "base");
+    git(path, &["branch", "-f", "main", "HEAD"]).await;
+    undo(&repository, cx)
+        .await
+        .expect_err("original branch moved");
+    git(path, &["branch", "-f", "main", &tip]).await;
+    git(path, &["worktree", "add", "other", "main"]).await;
+    undo(&repository, cx).await.expect_err("branch in use");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+    assert_eq!(git(path, &["show", "HEAD:tracked"]).await, "base");
+    assert_eq!(git(path, &["status", "--porcelain", "-uno"]).await, "");
+    git(path, &["worktree", "remove", "other"]).await;
+    undo(&repository, cx).await.expect("reattach main");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}
+
+#[gpui::test]
+async fn undo_cherry_pick_and_revert_skips_no_op_merge(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    record(
+        &repository,
+        RecordedOperation::Revert(vec![original.clone()]),
+        cx,
+    )
+    .await;
+    let reverted = git(path, &["rev-parse", "HEAD"]).await;
+    assert_eq!(git(path, &["show", "HEAD:tracked"]).await, "base");
+    record(
+        &repository,
+        RecordedOperation::CherryPick(vec![original.clone()]),
+        cx,
+    )
+    .await;
+    assert_eq!(git(path, &["show", "HEAD:tracked"]).await, "tip");
+    let unchanged = record(&repository, RecordedOperation::Merge("main".into()), cx).await;
+    unchanged.undo.await.expect_err("no toast for a no-op");
+    undo(&repository, cx).await.expect("undo cherry-pick");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, reverted);
+    undo(&repository, cx).await.expect("undo revert");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}
+
+async fn topic_picks(path: &Path, files: [&str; 3]) -> RecordedOperation {
+    git(path, &["switch", "-c", "topic", "HEAD^"]).await;
+    for file in files {
+        std::fs::write(path.join(file), "topic").expect("write change");
+        git(path, &["add", file]).await;
+        git(path, &["commit", "-m", file]).await;
+    }
+    git(path, &["switch", "main"]).await;
+    RecordedOperation::CherryPick(vec!["topic^^".into(), "topic^".into(), "topic".into()])
+}
+
+async fn partial_multi_pick(
+    path: &Path,
+    repository: &Entity<Repository>,
+    conflict: bool,
+    collision: &str,
+    cx: &mut TestAppContext,
+) -> String {
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    let first = if conflict { "tracked" } else { "first" };
+    let picks = topic_picks(path, [first, "second", "third"]).await;
+    std::fs::write(path.join(collision), "local").expect("create collision");
+    let result = repository
+        .update(cx, |repository, cx| repository.run_recorded(picks, cx))
+        .await
+        .expect("pick job");
+    if conflict {
+        let stopped = result.expect("conflict");
+        assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+        std::fs::write(path.join(first), "resolved").expect("resolve");
+        git(path, &["add", first]).await;
+        repository
+            .update(cx, |repository, cx| repository.continue_operation(cx))
+            .await
+            .expect("continue job")
+            .expect_err("second pick failed");
+        stopped.undo.await.expect_err("no success toast on error");
+    } else {
+        result.expect_err("pick failed");
+    }
+    assert_eq!(
+        git(path, &["rev-parse", "HEAD"]).await == original,
+        collision == first
+    );
+    assert!(
+        undo(repository, cx)
+            .await
+            .expect_err("active sequencer")
+            .to_string()
+            .contains("Continue or abort")
+    );
+    original
+}
+
+#[gpui::test]
+async fn undo_partial_multi_pick_after_start_or_continue_fails(cx: &mut TestAppContext) {
+    for conflict in [false, true] {
+        let (directory, _project, repository) = real_repository(cx).await;
+        let path = directory.path();
+        let original = partial_multi_pick(path, &repository, conflict, "second", cx).await;
+        git(path, &["cherry-pick", "--quit"]).await;
+        undo(&repository, cx).await.expect("undo partial pick");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+        assert_eq!(
+            std::fs::read_to_string(path.join("second")).expect("local file"),
+            "local"
+        );
+    }
+}
+
+#[gpui::test]
+async fn partial_multi_pick_abort_preserves_the_original_tip(cx: &mut TestAppContext) {
+    for external in [false, true] {
+        let (directory, _project, repository) = real_repository(cx).await;
+        let path = directory.path();
+        let original = partial_multi_pick(path, &repository, false, "second", cx).await;
+        let expected = if external {
+            git(path, &["cherry-pick", "--abort"]).await;
+            "HEAD moved"
+        } else {
+            repository
+                .update(cx, |repository, cx| repository.abort_operation(cx))
+                .await
+                .expect("abort job")
+                .expect("abort");
+            "Nothing to undo"
+        };
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        let error = undo(&repository, cx).await.expect_err("aborted");
+        assert!(error.to_string().contains(expected), "{error:#}");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+        assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+    }
+}
+
+#[gpui::test]
+async fn continue_partial_multi_pick_requires_explicit_skip(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = partial_multi_pick(path, &repository, false, "second", cx).await;
+    let partial = git(path, &["rev-parse", "HEAD"]).await;
+    let error = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("cannot implicitly skip second pick");
+    assert_eq!(
+        error.to_string(),
+        "Git could not apply the next commit. Abort, or Skip to drop it."
+    );
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, partial);
+    let outcome = repository
+        .update(cx, |repository, cx| repository.skip_operation(cx))
+        .await
+        .expect("skip job")
+        .expect("explicitly skip second pick");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, partial);
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo entire sequence");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "?? second");
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("only one entry")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+}
+
+#[gpui::test]
+async fn skip_after_external_reset_keeps_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    let picks = topic_picks(path, ["first", "tracked", "third"]).await;
+    let stopped = record(&repository, picks, cx).await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    git(path, &["reset", "--merge"]).await;
+    repository
+        .update(cx, |repository, cx| repository.skip_operation(cx))
+        .await
+        .expect("skip job")
+        .expect("skip conflicting pick");
+    assert_eq!(git(path, &["show", "HEAD:first"]).await, "topic");
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo both picks");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+}
+
+#[gpui::test]
+async fn skip_after_first_pick_failed_is_undoable(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = partial_multi_pick(path, &repository, false, "first", cx).await;
+    repository
+        .update(cx, |repository, cx| repository.skip_operation(cx))
+        .await
+        .expect("skip job")
+        .expect("explicit skip");
+    assert_eq!(git(path, &["show", "HEAD:second"]).await, "topic");
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo picks after skip");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "?? first");
+}
+
+#[gpui::test]
+async fn continue_after_first_pick_failed_preserves_manual_commit(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "first", cx).await;
+    git(path, &["add", "first"]).await;
+    git(path, &["commit", "-m", "manual resolution"]).await;
+    let manual = git(path, &["rev-parse", "HEAD"]).await;
+    let outcome = repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("manual commit");
+    assert_eq!(outcome, OperationOutcome::Completed);
+    assert_eq!(git(path, &["show", "HEAD:third"]).await, "topic");
+    undo(&repository, cx).await.expect("undo remaining picks");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, manual);
+    assert_eq!(git(path, &["show", "HEAD:first"]).await, "local");
+    undo(&repository, cx).await.expect_err("keep manual commit");
+}
+
+#[gpui::test]
+async fn failed_continue_after_manual_commit_keeps_partial_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let original = partial_multi_pick(path, &repository, false, "second", cx).await;
+    let partial = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["add", "second"]).await;
+    git(path, &["commit", "-m", "manual resolution"]).await;
+    std::fs::write(path.join("third"), "local").expect("block third pick");
+    repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("third pick failed");
+    git(path, &["cherry-pick", "--quit"]).await;
+    undo(&repository, cx).await.expect_err("keep manual commit");
+    git(path, &["reset", "--hard", &partial]).await;
+    undo(&repository, cx).await.expect("undo first pick");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+}
+
+#[gpui::test]
+async fn quit_after_first_pick_failed_leaves_no_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    partial_multi_pick(path, &repository, false, "first", cx).await;
+    git(path, &["cherry-pick", "--quit"]).await;
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("no commits applied")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+}
+
+#[gpui::test]
+async fn stopped_merge_undo_follows_continue_and_abort(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["switch", "-c", "topic", "HEAD^"]).await;
+    std::fs::write(path.join("tracked"), "other").expect("diverge");
+    git(path, &["commit", "-am", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    let merge = || RecordedOperation::Merge("topic".into());
+    let stopped = record(&repository, merge(), cx).await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    undo(&repository, cx).await.expect_err("pending merge");
+    repository
+        .update(cx, |repository, cx| repository.abort_operation(cx))
+        .await
+        .expect("abort job")
+        .expect("abort");
+    stopped.undo.await.expect_err("no toast after abort");
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("aborted")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+
+    let stopped = record(&repository, merge(), cx).await;
+    git(path, &["merge", "--abort"]).await;
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("external abort")
+            .to_string()
+            .contains("outside Zed")
+    );
+    stopped
+        .undo
+        .await
+        .expect_err("external finish invalidates entry");
+
+    let stopped = record(&repository, merge(), cx).await;
+    git(path, &["merge", "--abort"]).await;
+    let error = repository
+        .update(cx, |repository, cx| {
+            repository.run_recorded(reset("HEAD^", RestoreMode::Hard), cx)
+        })
+        .await
+        .expect("reset job")
+        .expect_err("report external abort before starting reset");
+    assert!(error.to_string().contains("outside Zed"));
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    stopped.undo.await.expect_err("no stale toast");
+
+    let stopped = record(&repository, merge(), cx).await;
+    repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("conflicts remain");
+    std::fs::write(path.join("tracked"), "resolution").expect("resolve");
+    git(path, &["add", "tracked"]).await;
+    repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("continue");
+    let id = stopped.undo.await.expect("original toast is ready");
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("undo merge");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn undo_rolls_back_the_ref_if_a_file_changes_after_precheck(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let tip = git(path, &["rev-parse", "HEAD"]).await;
+    record(&repository, reset("HEAD^", RestoreMode::Hard), cx).await;
+    let base = git(path, &["rev-parse", "HEAD"]).await;
+    git(path, &["branch", "other"]).await;
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    let hook = path.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(path.join(".git/hooks")).expect("create hook directory");
+    git(path, &["config", "core.hooksPath", ".git/hooks"]).await;
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nif test \"$1\" = committed; then printf concurrent > tracked; fi\n",
+    )
+    .expect("install hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("enable hook");
+    undo(&repository, cx).await.expect_err("concurrent change");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, base);
+    assert_eq!(git(path, &["show", ":tracked"]).await, "base");
+    assert_eq!(
+        std::fs::read_to_string(path.join("tracked")).expect("concurrent edit"),
+        "concurrent"
+    );
+    git(path, &["restore", "tracked"]).await;
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nif test \"$1\" = committed; then git -c core.hooksPath=/dev/null symbolic-ref HEAD refs/heads/other; fi\n",
+    )
+    .expect("switch HEAD after CAS");
+    let error = undo(&repository, cx)
+        .await
+        .expect_err("concurrent checkout");
+    assert!(error.to_string().contains("HEAD changed"), "{error:#}");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "other");
+    assert_eq!(git(path, &["rev-parse", "main"]).await, base);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+    std::fs::remove_file(hook).expect("remove hook");
+    git(path, &["switch", "main"]).await;
+    undo(&repository, cx).await.expect("retry after rollback");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, tip);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}

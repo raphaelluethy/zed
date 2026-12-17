@@ -223,7 +223,7 @@ impl FakeGitRepositoryState {
             .map_or(revision, String::as_str)
     }
 
-    fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
+    pub(super) fn commit_contents(&self, sha: &str) -> Result<&HashMap<RepoPath, Vec<u8>>> {
         if self.refs.get("HEAD").map(String::as_str) == Some(sha) {
             return Ok(&self.head_contents);
         }
@@ -232,6 +232,33 @@ impl FakeGitRepositoryState {
             .find(|entry| entry.sha == sha)
             .map(|entry| &entry.head_contents)
             .with_context(|| format!("Unknown commit: {sha}"))
+    }
+
+    pub(super) fn move_head(&mut self, sha: String, detach: bool) -> Result<()> {
+        if self.refs.get("HEAD") != Some(&sha) {
+            let target = self.commit_contents(&sha)?.clone();
+            let head_contents = std::mem::replace(&mut self.head_contents, target);
+            if let Some(previous) = self.refs.get("HEAD")
+                && !self
+                    .commit_history
+                    .iter()
+                    .any(|entry| entry.sha == *previous)
+            {
+                self.commit_history.push(FakeCommitSnapshot {
+                    sha: previous.clone(),
+                    head_contents,
+                    index_contents: self.index_contents.clone(),
+                });
+            }
+        }
+        if detach {
+            self.current_branch_name = None;
+        } else if let Some(branch) = &self.current_branch_name {
+            self.refs
+                .insert(format!("refs/heads/{branch}"), sha.clone());
+        }
+        self.refs.insert("HEAD".into(), sha);
+        Ok(())
     }
 }
 
@@ -261,30 +288,7 @@ impl FakeGitRepository {
         let worktree = self.dot_git_path.parent().context("missing worktree")?;
         let reset = self.with_state_async(true, move |state| {
             let sha = state.resolve_revision(&commit).to_owned();
-            if state.refs.get("HEAD") != Some(&sha) {
-                let target = state.commit_contents(&sha)?.clone();
-                let head_contents = std::mem::replace(&mut state.head_contents, target);
-                if let Some(previous) = state.refs.get("HEAD")
-                    && !state
-                        .commit_history
-                        .iter()
-                        .any(|entry| entry.sha == *previous)
-                {
-                    state.commit_history.push(FakeCommitSnapshot {
-                        sha: previous.clone(),
-                        head_contents,
-                        index_contents: state.index_contents.clone(),
-                    });
-                }
-            }
-            if detach {
-                state.current_branch_name = None;
-            } else if let Some(branch) = &state.current_branch_name {
-                state
-                    .refs
-                    .insert(format!("refs/heads/{branch}"), sha.clone());
-            }
-            state.refs.insert("HEAD".into(), sha);
+            state.move_head(sha, detach)?;
             state.fork_operations.operation_in_progress = None;
             state.fork_operations.conflict_stages.clear();
             state.unmerged_paths.clear();

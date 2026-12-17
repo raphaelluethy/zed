@@ -62,6 +62,7 @@ pub mod solo_diff_view;
 pub mod staged_diff;
 pub mod stash_picker;
 pub mod text_diff_view;
+pub mod undo;
 pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
@@ -121,6 +122,7 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
+        undo::register(workspace);
 
         workspace.register_action(
             |workspace, action: &zed_actions::CreateWorktree, window, cx| {

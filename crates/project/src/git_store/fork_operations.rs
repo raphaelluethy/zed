@@ -40,7 +40,7 @@ impl RepositoryState {
 }
 
 impl Repository {
-    fn reject_remote_mutation<T>(&self) -> Option<oneshot::Receiver<Result<T>>> {
+    pub(super) fn reject_remote_mutation<T>(&self) -> Option<oneshot::Receiver<Result<T>>> {
         let Some(Ok(RepositoryState::Remote(_))) = self.repository_state.clone().now_or_never()
         else {
             return None;
@@ -105,13 +105,16 @@ impl Repository {
         })
     }
 
+    /// The original `run_recorded` receiver handles the Undo toast on completion.
+    /// A view that continues the operation should not show a second toast.
     pub fn continue_operation(
         &mut self,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<OperationOutcome>> {
-        self.local_mutation(
+        self.resume_recorded(
             "continue_operation",
             "Continue Git operation".into(),
+            false,
             cx,
             async move |local| local.backend.continue_operation(local.environment).await,
         )
@@ -121,9 +124,10 @@ impl Repository {
         &mut self,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<OperationOutcome>> {
-        self.local_mutation(
+        self.resume_recorded(
             "skip_operation",
             "Skip Git operation step".into(),
+            false,
             cx,
             async move |local| local.backend.skip_operation(local.environment).await,
         )
@@ -133,9 +137,10 @@ impl Repository {
         &mut self,
         cx: &mut Context<Self>,
     ) -> oneshot::Receiver<Result<OperationOutcome>> {
-        self.local_mutation(
+        self.resume_recorded(
             "abort_operation",
             "Abort Git operation".into(),
+            true,
             cx,
             async move |local| local.backend.abort_operation(local.environment).await,
         )

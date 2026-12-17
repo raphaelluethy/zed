@@ -2,6 +2,7 @@ mod conflict_set;
 pub mod diff_buffer_list;
 mod fork_operations;
 mod fork_rebase;
+pub mod fork_undo;
 pub mod git_traversal;
 pub mod job_debug_queue;
 pub mod pending_op;
@@ -855,6 +856,7 @@ pub struct Repository {
     active_jobs: HashMap<JobId, JobInfo>,
     job_debug_queue: job_debug_queue::GitJobDebugQueue,
     pending_ops: SumTree<PendingOps>,
+    undo_log: Option<fork_undo::UndoLog>,
     job_id: JobId,
     // The most recent diff base load job's loads, and `job_id` just after that job was queued.
     pending_diff_base_loads: (JobId, Weak<RefCell<Vec<DiffBaseLoad>>>),
@@ -6789,6 +6791,7 @@ impl Repository {
             paths_needing_status_update: Default::default(),
             latest_askpass_id: 0,
             job_sender: mpsc::unbounded().0,
+            undo_log: None,
             job_id: 0,
             pending_diff_base_loads: Default::default(),
             active_jobs: Default::default(),
@@ -6845,6 +6848,7 @@ impl Repository {
             latest_askpass_id: 0,
             active_jobs: Default::default(),
             job_debug_queue: job_debug_queue::GitJobDebugQueue::new(),
+            undo_log: None,
             job_id: 0,
             pending_diff_base_loads: Default::default(),
             initial_graph_data: Default::default(),
@@ -12040,6 +12044,7 @@ fn blame_entry_for_rows(
 mod tests {
     mod fork_operations;
     mod fork_rebase;
+    mod fork_undo;
 
     use super::*;
     use crate::Project;

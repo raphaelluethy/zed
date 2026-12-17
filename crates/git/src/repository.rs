@@ -1,5 +1,6 @@
 mod fork_operations;
 mod fork_rebase;
+mod fork_undo;
 
 use crate::commit::{CommitDiffObject, CommitDiffObjectKind, parse_git_diff_raw};
 use crate::stash::GitStash;
@@ -49,6 +50,7 @@ pub use fork_operations::{
     OperationOutcome, RangeDiffTooLarge,
 };
 pub use fork_rebase::{ForkRebase, RebaseAction, RebaseCommit, RebasePlan, RebasePlanTooLarge};
+pub use fork_undo::{ForkUndo, RestoreMode, UndoHead};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
 
@@ -4454,6 +4456,7 @@ fn git_bool_is_false(value: &[u8]) -> bool {
 mod tests {
     mod fork_operations;
     mod fork_rebase;
+    mod fork_undo;
     use std::{
         ffi::{OsStr, OsString},
         fs,
