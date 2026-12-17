@@ -194,6 +194,12 @@ From the panel, you can simply type a commit message and hit the commit button, 
 
 Entries can be staged using each individual entry's checkbox. All changes can be staged using the button at the top of the panel, or {#action git::StageAll}.
 
+To show or hide a file's hunks, hover over it in **Changes** and click the arrow on the right. With the **Changes** list focused, press {#kb git_panel::ToggleHunks} to toggle the selected file's hunks.
+
+Expanding a ninth file closes the first one you expanded. The list shows up to 200 hunks per file. Open the file's diff to see the rest.
+
+Click **Stage** or **Unstage** beside a line range. If you group changes by staging state, expand the file under **Unstaged** to stage a hunk or **Staged** to unstage one. Zed asks you to save unsaved edits before staging.
+
 Entries are grouped into sections (**Tracked** and **Untracked** by default), and each section can be staged on its own without touching the others. Click the checkbox on a section header, or use {#action git::StageSection} / {#action git::UnstageSection}, which act on the section containing the selected entry. These are also available by right-clicking an entry. Neither is bound by default; bind them in your keymap under the `GitPanel` context if you use them often.
 
 To open a changed file in the editor without a diff view, right-click on the file in the Git Panel and select **View File**. Use **Open Diff** ({#kb menu::Confirm}) or **Open Diff (File)** to review changes in a diff view instead.

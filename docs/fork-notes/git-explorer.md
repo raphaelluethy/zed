@@ -80,3 +80,30 @@ switch worktrees. Explorer makes no separate Git requests.
 - `crates/fs/src/fake_git_repo.rs` (+16/−3) lets a test request credentials
   during a fetch. With no prompt set, the fake fetch succeeds as before.
 - `docs/src/git.md` explains list order, cancellation and failure reporting.
+
+## GE4: Inline hunks {#ge4-inline-hunks}
+
+The trailing chevron keeps filenames aligned and leaves file icons visible.
+While scrolling Changes, the median frame took 3.4225 ms before GE3–7,
+3.8380 ms with a chevron on every file (+12.14%), 3.5505 ms with a chevron
+in the icon slot on hover or selection (+3.74%) and 3.4886 ms with the same
+control on the right (+1.93%). The headless GPUI test used 512 changed files
+and 10,000 branches in `release-fast` on Linux. Each median covers 16
+interleaved runs of 200 draws after 20 warmup frames.
+
+- `crates/git_ui/src/git_panel.rs` adds a nonselectable hunk row to the existing
+  list, projects it below its file in flat and tree views, and delegates the
+  toggle and row rendering to `inline_hunks.rs`. The list maps the pointer to
+  one visible row so only hovered and selected files build a toggle. A status
+  refresh cancels pending loads. Loaded rows stay open until their buffer or
+  diff changes, their file leaves the section, or the user leaves Changes.
+  Opening a ninth expansion evicts the oldest. Each shows up to 200 hunks
+  across both diffs and a count of any remaining hunks.
+- `assets/keymaps/default-linux.json`, `assets/keymaps/default-macos.json` and
+  `assets/keymaps/default-windows.json` bind `git_panel::ToggleHunks` to Alt-H
+  only in `GitPanel && ChangesList`. Option-H can type `˙` on macOS, so keep
+  the binding out of text inputs. Left and Right still navigate the list.
+- `crates/git_ui/src/solo_diff_view.rs` exposes `buffer_diff_for_diff_base`
+  within the crate so both views use the same HEAD-to-index and
+  index-to-worktree diffs. The panel uses the project's hunk actions.
+- `docs/src/git.md` explains how to stage and unstage one line range.
