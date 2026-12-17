@@ -1,3 +1,4 @@
+use super::fork_operations::{MAX_DIAGNOSTIC_BYTES, MAX_OID_BYTES};
 use super::*;
 use anyhow::ensure;
 use std::fs;
@@ -89,9 +90,12 @@ impl DiscardBackup {
             .git
             .executor
             .spawn(async move {
-                let commit = git
-                    .run_raw(&["--no-replace-objects", "cat-file", "commit", &original])
-                    .await?;
+                let commit = GitBinary::run_raw_bounded(
+                    git.build_command(&["--no-replace-objects", "cat-file", "commit", &original])
+                        .kill_on_drop(true),
+                    1024 * 1024,
+                )
+                .await?;
                 let (headers, message) = commit
                     .split_once("\n\n")
                     .context("Missing backup message")?;
@@ -102,7 +106,7 @@ impl DiscardBackup {
                     .context("Missing backup tree")?;
                 let parents = headers.filter_map(|line| line.strip_prefix("parent "));
                 let refreshed = git.discard_commit(tree, parents, message).await?;
-                git.run(&[
+                git.run_mutation_bounded(&[
                     "update-ref",
                     "--no-deref",
                     &reference,
@@ -174,9 +178,12 @@ impl DiscardBackup {
                     .context("Cannot check out files without an existing HEAD")?,
             )
         } else if !paths.added.is_empty()
-            && git
-                .discard_input(&["cat-file", "--batch-check=%(objectname)"], b"HEAD\n")
-                .await?
+            && GitBinary::discard_input(
+                git.build_command(&["cat-file", "--batch-check=%(objectname)"])
+                    .kill_on_drop(true),
+                b"HEAD\n",
+            )
+            .await?
                 != "HEAD missing"
         {
             Some(git.undo_head().await?)
@@ -231,7 +238,7 @@ impl DiscardBackup {
             ensure!(git.undo_head().await? == *tip, "HEAD changed during backup");
         }
         let reference = format!("{}/{}", git.discard_prefix()?, Uuid::new_v4());
-        git.run(&["update-ref", "--no-deref", &reference, &commit, ""])
+        git.run_mutation_bounded(&["update-ref", "--no-deref", &reference, &commit, ""])
             .await?;
         Ok(Self {
             git: Arc::new(git),
@@ -261,9 +268,7 @@ impl DiscardBackup {
         };
         git.executor.clone().spawn(async move {
             if git.git_directory.exists() {
-                git.discard_input(&["update-ref", "--no-deref", "--stdin"], input.as_bytes())
-                    .await
-                    .log_err();
+                git.delete_discard_refs(&input).await.log_err();
             }
         })
     }
@@ -326,7 +331,7 @@ impl DiscardBackup {
                         let mut args = vec!["diff-files", "--quiet", "--"];
                         args.extend_from_slice(chunk);
                         self.git
-                            .run(&args)
+                            .run_bounded(&args)
                             .await
                             .context("Files changed while discarding")?;
                     }
@@ -408,7 +413,7 @@ impl DiscardBackup {
                     args.extend(["--force-remove".to_owned(), "--".to_owned()]);
                     args.extend(remove);
                 }
-                git.run(&args).await?;
+                git.run_mutation_bounded(&args).await?;
             }
             for path in self.paths.iter() {
                 let destination = git.checked_file(path)?;
@@ -496,13 +501,16 @@ impl GitBinary {
             .duration_since(SystemTime::UNIX_EPOCH)?
             .as_secs()
             .saturating_sub(7 * 86400);
-        let refs = self
-            .run(&[
+        let refs = Self::run_raw_bounded(
+            self.build_command(&[
                 "for-each-ref",
                 "--format=%(committerdate:unix) %(refname) %(objectname)",
                 &self.discard_prefix()?,
             ])
-            .await?;
+            .kill_on_drop(true),
+            16 * 1024 * 1024,
+        )
+        .await?;
         let mut input = String::new();
         for line in refs.lines() {
             let Some((timestamp, name_and_oid)) = line.split_once(' ') else {
@@ -513,14 +521,23 @@ impl GitBinary {
             }
         }
         if !input.is_empty() {
-            self.discard_input(&["update-ref", "--no-deref", "--stdin"], input.as_bytes())
-                .await?;
+            self.delete_discard_refs(&input).await?;
         }
         Ok(())
     }
 
+    async fn delete_discard_refs(&self, input: &str) -> Result<()> {
+        Self::discard_input(
+            self.build_command(&["update-ref", "--no-deref", "--stdin"])
+                .kill_on_drop(false),
+            input.as_bytes(),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn discard_tree(&self, files: &Files) -> Result<String> {
-        self.run(&["read-tree", "--empty"]).await?;
+        self.run_bounded(&["read-tree", "--empty"]).await?;
         let mut input = String::new();
         for (path, blob) in files {
             input.push_str(&format!(
@@ -530,9 +547,13 @@ impl GitBinary {
                 path.as_unix_str()
             ));
         }
-        self.discard_input(&["update-index", "-z", "--index-info"], input.as_bytes())
-            .await?;
-        let tree = self.run(&["write-tree"]).await?;
+        Self::discard_input(
+            self.build_command(&["update-index", "-z", "--index-info"])
+                .kill_on_drop(true),
+            input.as_bytes(),
+        )
+        .await?;
+        let tree = self.run_bounded(&["write-tree"]).await?;
         ensure_revision_is_not_an_option(&tree)?;
         Ok(tree)
     }
@@ -625,32 +646,31 @@ impl GitBinary {
         for parent in parents {
             args.extend(["-p", parent]);
         }
-        let commit = self.discard_input(&args, message.as_bytes()).await?;
+        let commit = Self::discard_input(
+            self.build_command(&args).kill_on_drop(true),
+            message.as_bytes(),
+        )
+        .await?;
         ensure_revision_is_not_an_option(&commit)?;
         Ok(commit)
     }
 
-    async fn discard_input(&self, args: &[&str], input: &[u8]) -> Result<String> {
-        let mut child = self
-            .build_command(args)
-            // The sweep measures retention from commit-tree's timestamp.
-            .env_remove("GIT_COMMITTER_DATE")
-            .env_remove("GIT_AUTHOR_DATE")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut stdin = child.stdin.take().context("Missing Git stdin")?;
-        let (write, output) =
-            futures::join!(async move { stdin.write_all(input).await }, child.output());
-        let output = output?;
+    async fn discard_input(command: &mut util::command::Command, input: &[u8]) -> Result<String> {
+        let output = Self::output_with_input(
+            command
+                // The sweep measures retention from commit-tree's timestamp.
+                .env_remove("GIT_COMMITTER_DATE")
+                .env_remove("GIT_AUTHOR_DATE"),
+            Some(input),
+            MAX_OID_BYTES,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         ensure!(
             output.status.success(),
             "Git failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        write?;
         Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
     }
 
@@ -666,7 +686,7 @@ impl GitBinary {
         for chunk in selected.chunks(128) {
             let mut args = command.clone();
             args.extend_from_slice(chunk);
-            for record in self.run(&args).await?.split_terminator('\0') {
+            for record in self.run_bounded(&args).await?.split_terminator('\0') {
                 let (header, name) = record.split_once('\t').context("Invalid Git file entry")?;
                 let path = RepoPath::new(name)?;
                 let mut fields = header.split(' ');
@@ -702,10 +722,12 @@ impl GitBinary {
             if metadata.is_symlink() {
                 let target = fs::read_link(full_path)?;
                 hash.push("--stdin");
-                let oid = self
-                    .discard_input(&hash, target.as_os_str().as_encoded_bytes())
-                    .await?
-                    .parse()?;
+                let oid = Self::discard_input(
+                    self.build_command(&hash).kill_on_drop(true),
+                    target.as_os_str().as_encoded_bytes(),
+                )
+                .await?
+                .parse()?;
                 hash.pop();
                 files.insert(
                     path.clone(),
@@ -728,7 +750,7 @@ impl GitBinary {
         for chunk in regular.chunks(128) {
             let mut args = hash.clone();
             args.extend(chunk.iter().map(|(path, _)| path.as_unix_str()));
-            let output = self.run(&args).await?;
+            let output = self.run_bounded(&args).await?;
             ensure!(
                 output.lines().count() == chunk.len(),
                 "Incomplete file hashes"

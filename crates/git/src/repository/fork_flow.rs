@@ -1,3 +1,4 @@
+use super::fork_operations::{MAX_DIAGNOSTIC_BYTES, read_diagnostic};
 use super::*;
 use anyhow::ensure;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -54,7 +55,7 @@ impl FlowUndo {
         } else {
             // Like branch -d, prefer a live upstream to HEAD for the merge check.
             let upstream = git
-                .run_cancellable(&[
+                .run_bounded(&[
                     "for-each-ref",
                     "--count=1",
                     "--format=%(upstream)",
@@ -71,7 +72,7 @@ impl FlowUndo {
                     .pop()
                     .flatten()
             };
-            git.run_cancellable(&[
+            git.run_bounded(&[
                 "merge-base",
                 "--is-ancestor",
                 "--",
@@ -83,7 +84,7 @@ impl FlowUndo {
             let config = git.flow_branch_config(branch).await?;
             // Zed's worktree list can omit the main checkout with --separate-git-dir.
             let worktree = git
-                .run_cancellable(&[
+                .run_bounded(&[
                     "for-each-ref",
                     "--format=%(worktreepath)",
                     "--",
@@ -194,7 +195,7 @@ impl FlowUndo {
                 ref_name: reference.clone(),
                 commit: self.original.oid.to_string(),
             };
-            git.run(&create.into_args())
+            git.run_mutation_bounded(&create.into_args())
                 .await
                 .with_context(|| format!("Cannot recreate {reference}"))?;
         } else {
@@ -220,7 +221,7 @@ impl FlowUndo {
                     "Cannot undo: {branch} has new configuration"
                 );
                 for (key, value) in &self.removed_config[restored..] {
-                    git.run(&["config", "--local", "--add", key, value])
+                    git.run_mutation_bounded(&["config", "--local", "--add", key, value])
                         .await
                         .with_context(|| format!("Cannot restore {key}"))?;
                     restored += 1;
@@ -299,25 +300,20 @@ impl FlowUndo {
                 None => writeln!(transaction, "delete {} {}", after.reference, after.oid)?,
             }
         }
-        let mut child = git
-            .build_command(&[
+        let output = GitBinary::output_with_input(
+            git.build_command(&[
                 "update-ref",
                 "--no-deref",
                 "--stdin",
                 "-m",
                 "Zed: undo Git Flow",
             ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child
-            .stdin
-            .take()
-            .context("git update-ref has no stdin")?
-            .write_all(transaction.as_bytes())
-            .await?;
-        let output = child.output().await?;
+            .kill_on_drop(false),
+            Some(transaction.as_bytes()),
+            MAX_DIAGNOSTIC_BYTES,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         ensure!(
             output.status.success(),
             "Cannot restore Git Flow refs: {}",
@@ -398,7 +394,7 @@ impl RealGitRepository {
             let tag_name = format!("{version}{name}");
             ensure_revision_is_not_an_option(&tag_name)?;
             let reference = format!("refs/tags/{tag_name}");
-            git.run(&["check-ref-format", &reference])
+            git.run_bounded(&["check-ref-format", &reference])
                 .await
                 .with_context(|| format!("Invalid tag name: {tag_name}"))?;
             git.require_available(&reference).await?;
@@ -416,7 +412,7 @@ impl RealGitRepository {
             };
             // create_branch and change_branch allow Git to overwrite ignored files.
             let result = git
-                .run(&[
+                .run_mutation_bounded(&[
                     "switch",
                     "--no-overwrite-ignore",
                     "-c",
@@ -431,7 +427,7 @@ impl RealGitRepository {
             };
             // A post-checkout hook can fail after Git has switched branches.
             if result.is_err() && self.undo_head().await? != current {
-                return result.map(|_| ());
+                return result;
             }
             *undo = Some(FlowUndo {
                 original,
@@ -441,7 +437,7 @@ impl RealGitRepository {
                 removed_config: Vec::new(),
                 restored_config: Default::default(),
             });
-            return result.map(|_| ());
+            return result;
         }
 
         let targets = if kind == FlowKind::Feature {
@@ -464,10 +460,10 @@ impl RealGitRepository {
             .reference
             .strip_prefix("refs/heads/")
             .context("Expected a local branch")?;
-        git.run(&["var", "GIT_COMMITTER_IDENT"])
+        git.run_bounded(&["var", "GIT_COMMITTER_IDENT"])
             .await
             .context("Configure a Git committer before finishing a branch")?;
-        git.run(&["var", "GIT_AUTHOR_IDENT"])
+        git.run_bounded(&["var", "GIT_AUTHOR_IDENT"])
             .await
             .context("Configure a Git author before finishing a branch")?;
         let branch_config = git.flow_branch_config(source).await?;
@@ -541,7 +537,7 @@ impl RealGitRepository {
             // Never record someone else's intervening commit as ours to undo.
             if merged.oid != target.oid {
                 let parents = git
-                    .run(&["show", "-s", "--format=%P", &merged.oid.to_string(), "--"])
+                    .run_bounded(&["show", "-s", "--format=%P", &merged.oid.to_string(), "--"])
                     .await?;
                 ensure!(
                     parents == format!("{} {}", target.oid, original.oid),
@@ -551,7 +547,7 @@ impl RealGitRepository {
             record.current = Some(merged.clone());
             record.changes.push((merged.clone(), Some(target.oid)));
             if let Some(tag) = tag.take() {
-                git.run(&[
+                git.run_mutation_bounded(&[
                     "tag",
                     "-a",
                     "-m",
@@ -569,7 +565,11 @@ impl RealGitRepository {
                         // `git tag -a` doesn't print the new object ID. Try an exact
                         // lookup for undo, but still stop at the failed read.
                         let oid = git
-                            .run(&["rev-parse", "--verify", &format!("{reference}^{{tag}}")])
+                            .run_bounded(&[
+                                "rev-parse",
+                                "--verify",
+                                &format!("{reference}^{{tag}}"),
+                            ])
                             .await
                             .with_context(|| {
                                 format!("Tag {tag} created but unavailable for undo: {error:#}")
@@ -632,35 +632,19 @@ impl GitBinary {
 
     async fn read_flow_config(&self, arguments: &[&str], name: &str) -> Result<String> {
         const MAX_BYTES: u64 = 64 * 1024;
-        let mut child = self
-            .build_command(arguments)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child.stdout.take().context("git config has no stdout")?;
-        let stderr = child.stderr.take().context("git config has no stderr")?;
-        let read_config = async {
-            let mut bytes = Vec::new();
-            stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes).await?;
-            ensure!(
-                bytes.len() as u64 <= MAX_BYTES,
-                "Configuration for {name} is too large (64 KiB limit)"
-            );
-            anyhow::Ok(bytes)
-        };
-        let (bytes, diagnostic, status) = futures::try_join!(
-            read_config,
-            fork_operations::read_diagnostic(stderr),
-            async { child.status().await.context("waiting for git config") }
-        )?;
+        let output = Self::output_bounded(
+            self.build_command(arguments).kill_on_drop(true),
+            MAX_BYTES,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         ensure!(
-            status.success() || status.code() == Some(1),
+            output.status.success() || output.status.code() == Some(1),
             "Cannot read configuration for {name}: {}",
-            String::from_utf8_lossy(&diagnostic)
+            String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(bytes).with_context(|| format!("Configuration for {name} is not UTF-8"))
+        String::from_utf8(output.stdout)
+            .with_context(|| format!("Configuration for {name} is not UTF-8"))
     }
 
     async fn remove_flow_branch_config(
@@ -673,11 +657,14 @@ impl GitBinary {
             "Cannot remove configuration for {branch}: it changed during Git Flow"
         );
         let section = format!("branch.{branch}");
-        let output = self
-            .build_command(&["config", "--local", "--remove-section", &section])
-            .env("LC_ALL", "C")
-            .output()
-            .await?;
+        let output = Self::output_bounded(
+            self.build_command(&["config", "--local", "--remove-section", &section])
+                .env("LC_ALL", "C")
+                .kill_on_drop(false),
+            0,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         let error = String::from_utf8_lossy(&output.stderr);
         ensure!(
             output.status.success()
@@ -690,7 +677,7 @@ impl GitBinary {
     }
 
     async fn delete_flow_branch(&self, expected: &UndoHead) -> Result<()> {
-        self.run(&[
+        self.run_mutation_bounded(&[
             "update-ref",
             "--no-deref",
             "-d",
@@ -723,7 +710,7 @@ impl GitBinary {
         ensure_revision_is_not_an_option(branch)?;
         // --branch expands checkout shorthand such as @{-1}.
         let checked = self
-            .run(&["check-ref-format", "--branch", branch])
+            .run_bounded(&["check-ref-format", "--branch", branch])
             .await
             .with_context(|| format!("Invalid branch name: {branch}"))?;
         ensure!(
@@ -735,7 +722,7 @@ impl GitBinary {
 
     async fn flow_tip(&self, reference: String) -> Result<UndoHead> {
         let output = self
-            .run(&[
+            .run_bounded(&[
                 "for-each-ref",
                 "--count=1",
                 "--format=%(refname) %(objectname) %(symref)",
@@ -771,7 +758,7 @@ impl GitBinary {
             );
         }
         let existing = self
-            .run_cancellable(&[
+            .run_bounded(&[
                 "for-each-ref",
                 "--count=1",
                 "--format=%(refname)",
@@ -791,7 +778,7 @@ impl GitBinary {
             .reference
             .strip_prefix("refs/heads/")
             .context("Expected a local branch")?;
-        self.run(&[
+        self.run_mutation_bounded(&[
             "switch",
             "--no-guess",
             "--no-overwrite-ignore",
@@ -826,35 +813,41 @@ impl GitBinary {
     }
 
     async fn check_flow_merge(&self, target: &UndoHead, source: &UndoHead) -> Result<()> {
-        let output = self
+        let mut child = self
             .build_command(&[
                 "merge-tree",
                 "--write-tree",
                 &target.oid.to_string(),
                 &source.oid.to_string(),
             ])
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .env("LC_ALL", "C")
             .kill_on_drop(true)
-            .output()
-            .await?;
-        let error = String::from_utf8_lossy(&output.stderr);
+            .spawn()?;
+        let stderr = child
+            .stderr
+            .take()
+            .context("git merge-tree has no stderr")?;
+        let diagnostic = read_diagnostic(stderr, MAX_DIAGNOSTIC_BYTES).await?;
+        let status = child.status().await?;
+        let error = String::from_utf8_lossy(&diagnostic);
         // Git before 2.38 cannot preview a two-way merge.
-        if (output.status.code() == Some(129)
+        if (status.code() == Some(129)
             && error.contains("unknown option")
             && error.contains("write-tree"))
-            || (output.status.code() == Some(128) && error.contains("unknown rev --write-tree"))
+            || (status.code() == Some(128) && error.contains("unknown rev --write-tree"))
         {
             return Ok(());
         }
         ensure!(
-            output.status.code() != Some(1),
+            status.code() != Some(1),
             "Merge into {} would conflict",
             target.reference
         );
         ensure!(
-            output.status.success(),
+            status.success(),
             "Cannot preview merge into {}: {error}",
             target.reference
         );

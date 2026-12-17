@@ -1,0 +1,87 @@
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:9:5
+   |
+LL |     Command::new().arg().spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `-D fork-missing-kill-on-drop` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(fork_missing_kill_on_drop)]`
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:13:5
+   |
+LL |     command.spawn();
+   |     ^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:20:5
+   |
+LL |     conditional.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:21:5
+   |
+LL | /     match condition {
+LL | |         true => Command::new(),
+LL | |         false => configured(),
+LL | |     }
+LL | |     .status();
+   | |_____________^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:26:5
+   |
+LL |     GitBinary::output_bounded(&mut Command::new(), 1, 2);
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:27:5
+   |
+LL |     fallible_unconfigured()?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:28:5
+   |
+LL |     async_process::fallible_command()?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:29:5
+   |
+LL |     fallible_early_unconfigured(condition)?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:30:5
+   |
+LL |     early_unconfigured(condition).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:31:5
+   |
+LL |     returns_unconfigured(condition).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:34:5
+   |
+LL |     (*command_ref).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:38:5
+   |
+LL |     holder.command.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:45:5
+   |
+LL |     labeled.spawn();
+   |     ^^^^^^^^^^^^^^^
+
+error: aborting due to 13 previous errors
+

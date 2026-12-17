@@ -22,6 +22,8 @@ picks them up automatically when run from that directory.
 
 
 ## Current lints
+- `fork_missing_kill_on_drop` - Async subprocesses without an explicit [drop policy](../../docs/fork-notes/lints.md).
+- `fork_unbounded_read` - Unbounded file, stream and subprocess reads in [fork code](../../docs/fork-notes/lints.md).
 - `shared_string_from_str_literal` — `SharedString::new/from` etc where `SharedString::from_static` should be used instead.
 - `async_block_without_await` — `async { … }` blocks whose body contains no `.await` expression.
 - `entity_update_in_render` — `Entity::update`/`WeakEntity::update` mutating an entity inside `Render::render`.

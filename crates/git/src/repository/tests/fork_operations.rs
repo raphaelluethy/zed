@@ -97,6 +97,97 @@ async fn recorded_delete_checks_upstream_and_linked_worktrees(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+async fn bounded_reads_reject_truncation(cx: &mut TestAppContext) {
+    use crate::repository::fork_operations::{OutputTooLarge, read_file_bounded};
+
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path().join("tracked");
+    assert_eq!(
+        read_file_bounded(&path, 8).expect("exact limit"),
+        "initial\n"
+    );
+    let error = read_file_bounded(&path, 7).expect_err("over limit");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("7 byte limit"));
+
+    let git = repository.git_binary();
+    let command = || git.build_command(&["cat-file", "blob", "HEAD:tracked"]);
+    let output = GitBinary::output_bounded(command().kill_on_drop(true), 8, 1)
+        .await
+        .expect("exact limit");
+    assert_eq!(output.stdout, b"initial\n");
+    let error = GitBinary::output_bounded(command().kill_on_drop(true), 7, 1)
+        .await
+        .expect_err("over limit");
+    assert_eq!(
+        error
+            .downcast::<OutputTooLarge>()
+            .expect("size error")
+            .limit,
+        7
+    );
+}
+
+#[gpui::test]
+async fn git_failure_takes_precedence_over_a_closed_stdin(cx: &mut TestAppContext) {
+    let (_directory, repository) = setup_repository(cx);
+    let mut command = repository
+        .git_binary()
+        .build_command(&["hash-object", "--bogus"]);
+    let output = GitBinary::output_with_input(
+        command.kill_on_drop(true),
+        Some(&vec![0; 1024 * 1024]),
+        1024,
+        1024,
+    )
+    .await
+    .expect("Git rejected the command before reading stdin");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("bogus"));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn dropping_an_operation_lets_git_release_its_lock(cx: &mut TestAppContext) {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (directory, mut repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(
+        path,
+        ["-c", "alias.make-pipes=!mkfifo events resume", "make-pipes"],
+    );
+    let wrapper = path.join("git-wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+: >.git/index.lock
+exec 3>events
+read -r line <resume
+rm .git/index.lock && echo done >&3
+"#,
+    )
+    .expect("write Git wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+        .expect("make wrapper executable");
+    repository.any_git_binary_path = wrapper;
+    let git = repository.git_binary_in_worktree().expect("worktree");
+    let command = git.build_command(&["merge", "topic"]);
+    let mut operation = Box::pin(git.run_operation(command, None));
+    assert!(futures::poll!(&mut operation).is_pending());
+    let mut events = fs::File::open(path.join("events")).expect("wait for lock");
+    let resume = fs::File::create(path.join("resume")).expect("wait for reader");
+    assert!(path.join(".git/index.lock").exists());
+    drop(operation);
+    drop(resume);
+    let mut result = String::new();
+    events.read_to_string(&mut result).expect("wait for exit");
+    assert_eq!(result, "done\n");
+    assert!(!path.join(".git/index.lock").exists());
+}
+
+#[gpui::test]
 async fn operation_priority_is_local_to_the_worktree(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     git_command(
@@ -657,6 +748,31 @@ fn set_gitlink(path: &Path, commit: &str) {
             "modules/example",
         ],
     );
+}
+
+#[gpui::test]
+async fn conflict_stages_ignore_unmerged_descendants(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(path, ["rm", "tracked"]);
+    let empty = git_command_output(path, ["write-tree"]);
+    fs::create_dir(path.join("tracked")).expect("create conflicting directory");
+    for index in 0..6 {
+        fs::write(path.join(format!("tracked/{index}")), "child").expect("write child");
+    }
+    git_command(path, ["add", "tracked"]);
+    let theirs = git_command_output(path, ["write-tree"]);
+    git_command(path, ["read-tree", "HEAD"]);
+    git_command(
+        path,
+        ["read-tree", "-i", "--reset", &empty, "HEAD", &theirs],
+    );
+    let stages = repository
+        .load_conflict_stages(repo_path("tracked"))
+        .await
+        .expect("load exact file despite directory conflict");
+    assert_eq!(stages.ours.as_deref(), Some(b"initial\n".as_slice()));
+    assert!(stages.theirs.is_none());
 }
 
 #[gpui::test]
