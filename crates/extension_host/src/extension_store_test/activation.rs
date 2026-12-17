@@ -2,6 +2,9 @@ use super::*;
 use crate::{ExtensionSettings, ExtensionStatus};
 use settings::Settings;
 
+mod language_servers;
+pub(super) use language_servers::check_language_server_reenable;
+
 fn set_disabled(id: &str, disabled: bool, cx: &mut TestAppContext) {
     cx.update_global::<SettingsStore, _>(|store, cx| {
         store.update_user_settings(cx, |settings| {

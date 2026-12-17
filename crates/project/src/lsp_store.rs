@@ -16,6 +16,7 @@ mod document_links;
 mod document_symbols;
 mod dynamic_registration;
 pub mod emmet_ext;
+mod extension_shutdown;
 mod folding_ranges;
 mod inlay_hints;
 pub mod inline_completion;

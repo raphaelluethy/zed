@@ -817,7 +817,8 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         "work": {}
     }));
     let project_dir = TempTree::new(json!({
-        "test.gleam": ""
+        "test.gleam": "",
+        "new.gleam": ""
     }));
 
     let extensions_dir = extensions_tree.path().canonicalize().unwrap();
@@ -1019,7 +1020,7 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
 
     let mut project_events = cx.events(&project);
     let buffer_path = project_dir.join("test.gleam");
-    let (buffer, _handle) = await_or_timeout(
+    let (buffer, handle) = await_or_timeout(
         &executor,
         "awaiting open_local_buffer_with_lsp",
         5,
@@ -1292,6 +1293,8 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .unwrap()
         .is_none()
     );
+
+    activation::check_language_server_reenable(&project, buffer, handle, &project_dir, cx).await;
 }
 
 fn init_test(cx: &mut TestAppContext) {

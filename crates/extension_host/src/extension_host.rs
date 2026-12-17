@@ -1419,9 +1419,16 @@ impl ExtensionStore {
                 continue;
             };
             grammars_to_remove.extend(extension.manifest.grammars.keys().cloned());
+            let remove = match new_index.extensions.get(extension_id) {
+                Some(entry) if entry.disabled => {
+                    ExtensionHostProxy::remove_disabled_language_server
+                }
+                _ => ExtensionHostProxy::remove_language_server,
+            };
             for (language_server_name, config) in &extension.manifest.language_servers {
                 for language in config.languages() {
-                    server_removal_tasks.push(self.proxy.remove_language_server(
+                    server_removal_tasks.push(remove(
+                        &self.proxy,
                         &language,
                         language_server_name,
                         cx,
