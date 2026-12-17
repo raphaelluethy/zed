@@ -61,7 +61,7 @@ Support depends on the server’s capabilities. The [LSP coverage notes](./crate
 ### Editor and installation
 
 - Adjust `cursor_bar_thickness` or `cursor_underline_thickness`. Set `"cursor_animation": { "enabled": true, "short_moves_only": true }` to animate small cursor movements while keeping longer jumps immediate.
-- Install the fork as **ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `ved` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
+- Install the fork as **ved** alongside Zed Nightly, with a red icon, no auto-updates, and the `zed` command. It still signs in to your Zed account and uses Zed's Nightly remote server, on [Linux](./docs/src/development/linux.md) or [macOS](./docs/src/development/macos.md).
 
 ### Inspired by Lathe
 
