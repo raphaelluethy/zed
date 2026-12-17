@@ -595,6 +595,105 @@ async fn recorded_rebase_leaves_other_branches_in_place(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn rebase_continue_non_conflict_stop_reports_error_and_keeps_undo(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["switch", "-c", "other", "HEAD^"]).await;
+    std::fs::write(path.join("tracked"), "other").expect("diverge");
+    git(path, &["commit", "-am", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    std::fs::write(path.join("later"), "committed").expect("write later");
+    git(path, &["add", "later"]).await;
+    git(path, &["commit", "-m", "later"]).await;
+    let original = git(path, &["rev-parse", "HEAD"]).await;
+    let stopped = record(
+        &repository,
+        RecordedOperation::Rebase("refs/heads/other".into()),
+        cx,
+    )
+    .await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+    let stopped_head = git(path, &["rev-parse", "HEAD"]).await;
+    std::fs::write(path.join("tracked"), "resolved").expect("resolve first commit");
+    git(path, &["add", "tracked"]).await;
+    std::fs::write(path.join("later"), "untracked").expect("block second commit");
+    repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect_err("second commit blocked");
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, stopped_head);
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+    std::fs::remove_file(path.join("later")).expect("remove blocker");
+    repository
+        .update(cx, |repository, cx| repository.continue_operation(cx))
+        .await
+        .expect("continue job")
+        .expect("finish rebase");
+    let id = stopped.undo.await.expect("original toast is ready");
+    repository
+        .update(cx, |repository, cx| repository.undo(Some(id), cx))
+        .await
+        .expect("undo job")
+        .expect("undo rebase");
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "main");
+    assert_eq!(git(path, &["rev-parse", "HEAD"]).await, original);
+    assert_eq!(git(path, &["status", "--porcelain"]).await, "");
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn rebase_abort_failure_after_head_moves_returns_error(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    cx.executor().allow_parking();
+    if util::command::new_command("id")
+        .arg("-u")
+        .output()
+        .await
+        .expect("uid")
+        .stdout
+        == b"0\n"
+    {
+        return;
+    }
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    git(path, &["switch", "-c", "other", "HEAD^"]).await;
+    std::fs::write(path.join("tracked"), "other").expect("diverge");
+    git(path, &["commit", "-am", "other"]).await;
+    git(path, &["switch", "main"]).await;
+    git(path, &["checkout", "--detach", "main"]).await;
+    let stopped = record(
+        &repository,
+        RecordedOperation::Rebase("refs/heads/other".into()),
+        cx,
+    )
+    .await;
+    assert_eq!(stopped.outcome, OperationOutcome::Stopped);
+    let rebase_state = path.join(".git/rebase-merge");
+    assert!(rebase_state.is_dir());
+    let before_abort = git(path, &["rev-parse", "HEAD"]).await;
+    std::fs::set_permissions(&rebase_state, std::fs::Permissions::from_mode(0o555))
+        .expect("lock rebase state");
+    let error = repository
+        .update(cx, |repository, cx| repository.abort_operation(cx))
+        .await
+        .expect("abort job")
+        .expect_err("abort failed");
+    std::fs::set_permissions(&rebase_state, std::fs::Permissions::from_mode(0o755))
+        .expect("unlock rebase state");
+    assert!(
+        error.to_string().contains("rebase-merge"),
+        "expected removal failure, got {error:#}"
+    );
+    assert_ne!(git(path, &["rev-parse", "HEAD"]).await, before_abort);
+    assert_eq!(git(path, &["branch", "--show-current"]).await, "");
+    assert!(rebase_state.is_dir());
+}
+
+#[gpui::test]
 async fn recorded_rebase_and_drop_stopped_by_untracked_file(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;
     let path = directory.path();

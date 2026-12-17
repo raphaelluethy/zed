@@ -86,6 +86,75 @@ async fn branch_chips_rename_only_the_current_branch_and_leave_tags_alone(cx: &m
 }
 
 #[gpui::test]
+async fn remote_head_chip_omits_checkout_and_delete(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let sha = test_oid(1);
+    let (project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("repository")
+    });
+    repository.update(cx, |repo, cx| {
+        repo.set_branch_list_for_test(
+            vec![Branch {
+                is_head: false,
+                ref_name: "refs/remotes/origin/HEAD".into(),
+                upstream: None,
+                most_recent_commit: Some(CommitSummary {
+                    sha: sha.to_string().into(),
+                    subject: "Subject".into(),
+                    author_name: "Author".into(),
+                    commit_timestamp: 0,
+                    has_parent: false,
+                }),
+            }],
+            cx,
+        )
+    });
+    mount_graph(&graph, cx);
+    graph.update_in(cx, |graph, window, cx| {
+        graph.deploy_ref_context_menu(point(px(20.), px(20.)), 0, "origin/HEAD".into(), window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("MENU_ITEM-Check Out Branch").is_none());
+    assert!(
+        cx.debug_bounds("MENU_ITEM-Delete Remote-Tracking Branch…")
+            .is_none()
+    );
+    assert!(cx.debug_bounds("MENU_ITEM-Branch from Here…").is_some());
+}
+
+#[gpui::test]
+async fn branch_from_here_trims_the_branch_name(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let sha = test_oid(1);
+    let (_project, graph, cx) = open_git_graph_with_history(&fs, &[sha], cx).await;
+    mount_graph(&graph, cx);
+    graph.update_in(cx, |graph, window, cx| {
+        graph.deploy_entry_context_menu(point(px(20.), px(20.)), 0, None, window, cx);
+    });
+    cx.run_until_parked();
+    let entry = cx
+        .debug_bounds("MENU_ITEM-Branch from Here…")
+        .expect("branch entry");
+    cx.simulate_click(entry.center(), Default::default());
+    cx.run_until_parked();
+    cx.simulate_input("  topic  ");
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+    let expected = sha.to_string();
+    fs.with_git_state(Path::new("/project/.git"), false, |state| {
+        assert_eq!(
+            state.refs.get("refs/heads/topic").map(String::as_str),
+            Some(expected.as_str())
+        );
+        assert!(!state.refs.contains_key("refs/heads/  topic  "));
+    })
+    .expect("repository");
+}
+
+#[gpui::test]
 async fn commit_menu_checks_out_detached(cx: &mut TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.executor());

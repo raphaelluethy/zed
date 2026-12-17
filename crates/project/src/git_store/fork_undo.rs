@@ -290,6 +290,7 @@ impl UndoEntry {
         backend: &dyn GitRepository,
         mut outcome: Result<OperationOutcome>,
         ready: Option<oneshot::Sender<UndoId>>,
+        rebase_error_is_stop: bool,
     ) -> Result<OperationOutcome> {
         let unchanged = matches!(&restore, Restore::Tip(tip) if tip.before == tip.after);
         let (stop, pending) = match &outcome {
@@ -304,7 +305,9 @@ impl UndoEntry {
                 // Git can reschedule a pick without leaving unmerged index entries.
                 Some(stop) if stop.operation == GitOperation::Rebase => {
                     log::warn!("Rebase stopped: {error:#}");
-                    outcome = Ok(OperationOutcome::Stopped);
+                    if rebase_error_is_stop {
+                        outcome = Ok(OperationOutcome::Stopped);
+                    }
                     (Some(stop), ready)
                 }
                 None if unchanged => return outcome,
@@ -389,6 +392,7 @@ impl Repository {
                         &*backend,
                         Ok(OperationOutcome::Completed),
                         Some(ready),
+                        false,
                     )
                     .await?;
                     return Ok(RecordedOutcome { outcome, undo });
@@ -404,6 +408,7 @@ impl Repository {
                             &*backend,
                             outcome,
                             Some(ready),
+                            false,
                         )
                         .await
                         .map_err(|error| PartialFlowError { id, error })?
@@ -422,6 +427,7 @@ impl Repository {
                         &*backend,
                         Ok(OperationOutcome::Completed),
                         Some(ready),
+                        false,
                     )
                     .await?;
                     return Ok(RecordedOutcome { outcome, undo });
@@ -472,7 +478,8 @@ impl Repository {
                     mode,
                 });
                 let outcome =
-                    UndoEntry::record(&log, id, tip, &*backend, outcome, Some(ready)).await?;
+                    UndoEntry::record(&log, id, tip, &*backend, outcome, Some(ready), rebase)
+                        .await?;
                 Ok(RecordedOutcome { outcome, undo })
             },
         )
@@ -541,8 +548,16 @@ impl Repository {
                     after,
                     mode: tip.mode,
                 });
-                return UndoEntry::record(&log, entry.id, tip, &*backend, outcome, entry.pending)
-                    .await;
+                return UndoEntry::record(
+                    &log,
+                    entry.id,
+                    tip,
+                    &*backend,
+                    outcome,
+                    entry.pending,
+                    false,
+                )
+                .await;
             }
             outcome
         })

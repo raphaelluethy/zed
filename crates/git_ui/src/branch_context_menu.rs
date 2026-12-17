@@ -61,6 +61,7 @@ impl GitMenu {
     pub fn branch_entries(&self, mut menu: ContextMenu, branch: &Branch) -> ContextMenu {
         let name = branch.name();
         let remote = branch.is_remote();
+        let remote_head = remote && name.ends_with("/HEAD");
         let repository = self.repository.clone();
         let workspace = self.workspace.clone();
         let short_name = name.to_owned();
@@ -91,6 +92,7 @@ impl GitMenu {
                     .log_err();
             });
         } else if !shadowed
+            && !remote_head
             && !name.starts_with('-')
             && checkout_name.is_some_and(|local| !local.starts_with('-'))
         {
@@ -120,7 +122,7 @@ impl GitMenu {
                     None,
                 ));
         }
-        if remote && name.ends_with("/HEAD") {
+        if remote_head {
             return menu;
         }
         let label = if remote {
@@ -236,12 +238,13 @@ impl Render for BranchFromCommit {
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(DismissEvent)))
             .on_action(cx.listener(|this, _: &Confirm, window, cx| {
                 let name = this.editor.read(cx).text(cx);
-                if name.trim().is_empty() {
+                let name = name.trim();
+                if name.is_empty() {
                     return;
                 }
                 this.repository
                     .read(cx)
-                    .create_branch_at(name, this.sha, cx)
+                    .create_branch_at(name.to_owned(), this.sha, cx)
                     .detach_and_prompt_err("Failed to create branch", window, cx, |_, _, _| None);
                 cx.emit(DismissEvent);
             }))
