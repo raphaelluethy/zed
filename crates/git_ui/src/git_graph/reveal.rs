@@ -4,9 +4,8 @@ impl GitGraph {
     pub(super) fn reveal_if_selected(&self, sha: &str, cx: &mut Context<Self>) {
         // select_entry skips scrolling when the user has already selected this commit.
         if let Some(index) = self.selected_entry_idx
-            && self
-                .selected_commit_sha
-                .is_some_and(|selected| selected.to_string() == sha)
+            && let Ok(oid) = Oid::try_from(sha)
+            && self.selected_commit_sha == Some(oid)
         {
             self.table_interaction_state.update(cx, |state, cx| {
                 state

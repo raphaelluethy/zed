@@ -594,9 +594,9 @@ async fn branch_click_reveals_commit_without_moving_focus(cx: &mut TestAppContex
         setup_git_panel_with_changes(cx, json!({".git": {}}), &[]).await;
     let cx = &mut cx;
     cx.update(|_, cx| load_default_and_vim_keymaps(cx));
-    let [first, second] = [1, 2].map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid oid"));
+    let [first, second] = [10, 11].map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid oid"));
     let dot_git = Path::new(path!("/project/.git"));
-    let commits = (1..=100)
+    let commits = (10..110)
         .rev()
         .map(|byte| Oid::from_bytes(&[byte; 20]).expect("valid oid"));
     fs.set_graph_commits(
@@ -641,7 +641,7 @@ async fn branch_click_reveals_commit_without_moving_focus(cx: &mut TestAppContex
         .map(|(name, sha)| {
             let mut branch = branch(name);
             branch.most_recent_commit = Some(CommitSummary {
-                sha: sha.to_string().into(),
+                sha: sha.to_string().to_ascii_uppercase().into(),
                 subject: "test".into(),
                 author_name: "author".into(),
                 has_parent: true,
