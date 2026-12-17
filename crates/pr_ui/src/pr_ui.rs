@@ -4,11 +4,14 @@ mod loader;
 mod tests;
 
 use fs::Fs;
+use git::pull_requests::StateFilter;
 use gpui::{
     Action, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render, Subscription,
     WeakEntity, actions, uniform_list,
 };
+use project::git_store::{GitStore, GitStoreEvent};
 use settings::{IntoGpui, PanelSettingsContent, SettingsStore};
+use std::sync::Arc;
 use ui::{Tooltip, prelude::*};
 use workspace::{
     HideStatusItem, MultiWorkspaceEvent, Panel, Workspace,
@@ -30,7 +33,9 @@ pub struct PullRequestPanel {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     visibility: Vec<Subscription>,
-    loader: Option<Entity<Loader>>,
+    sections: Vec<Entity<Loader>>,
+    repositories: Option<Subscription>,
+    limit: Arc<async_lock::Semaphore>,
 }
 
 impl Focusable for PullRequestPanel {
@@ -111,8 +116,8 @@ impl Panel for PullRequestPanel {
         if active {
             // A dock can select its active panel while still closed during restoration.
             cx.defer_in(window, Self::sync_visibility);
-        } else if let Some(loader) = &self.loader {
-            loader.update(cx, |loader, cx| loader.set_visible(false, cx));
+        } else {
+            self.hide(cx);
         }
     }
 }
@@ -134,7 +139,9 @@ impl PullRequestPanel {
             workspace,
             focus_handle: cx.focus_handle(),
             visibility: Vec::new(),
-            loader: None,
+            sections: Vec::new(),
+            repositories: None,
+            limit: Arc::new(async_lock::Semaphore::new(4)),
         })
     }
 
@@ -196,22 +203,55 @@ impl PullRequestPanel {
                 ));
             }
         }
-        if visible && self.loader.is_none() {
+        if !visible {
+            self.hide(cx);
+        } else if self.repositories.is_none() {
             let store = workspace.read(cx).project().read(cx).git_store().clone();
-            let loader = cx.new(|_| Loader::new(store));
-            cx.observe(&loader, |_, _, cx| cx.notify()).detach();
-            self.loader = Some(loader);
-        }
-        if let Some(loader) = &self.loader {
-            loader.update(cx, |loader, cx| loader.set_visible(visible, cx));
+            self.repositories = Some(cx.subscribe(&store, |this, store, event, cx| {
+                if matches!(
+                    event,
+                    GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_)
+                ) {
+                    this.sync_sections(&store, cx);
+                }
+            }));
+            self.sync_sections(&store, cx);
         }
     }
 
-    fn connect(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn hide(&mut self, cx: &mut Context<Self>) {
+        self.repositories = None;
+        for loader in &self.sections {
+            loader.update(cx, |loader, cx| loader.set_visible(false, cx));
+        }
+    }
+
+    fn sync_sections(&mut self, store: &Entity<GitStore>, cx: &mut Context<Self>) {
+        let mut repositories = store.read(cx).repositories().clone();
+        self.sections.retain(|section| {
+            let repo = &section.read(cx).repository;
+            if repositories.get(&repo.read(cx).id) == Some(repo) {
+                repositories.remove(&repo.read(cx).id);
+                return true;
+            }
+            section.update(cx, |loader, cx| loader.set_visible(false, cx));
+            false
+        });
+        for repository in repositories.into_values() {
+            let loader = cx.new(|_| Loader::new(repository, self.limit.clone()));
+            cx.observe(&loader, |_, _, cx| cx.notify()).detach();
+            self.sections.push(loader);
+        }
+        self.sections
+            .sort_by_key(|loader| loader.read(cx).repository.entity_id());
+        for section in &self.sections {
+            section.update(cx, |loader, cx| loader.set_visible(true, cx));
+        }
+        cx.notify();
+    }
+
+    fn connect(&self, loader: Entity<Loader>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
-        let Some(loader) = self.loader.clone() else {
             return;
         };
         let Some(target) = &loader.read(cx).target else {
@@ -227,7 +267,6 @@ impl PullRequestPanel {
 
     fn render_contents(&self, loader: &Entity<Loader>, cx: &Context<Self>) -> AnyElement {
         let (message, action): (SharedString, _) = match &loader.read(cx).state {
-            State::NoRepository => ("Open a Git repository to see pull requests.".into(), None),
             State::Unsupported => (
                 "This repository needs a GitHub or GitHub Enterprise remote.".into(),
                 None,
@@ -250,10 +289,11 @@ impl PullRequestPanel {
                 None,
             ),
             State::Failed(error) => (error.clone(), None),
-            State::Ready(rows) if rows.is_empty() => ("No open pull requests.".into(), None),
+            State::Ready(rows) if rows.is_empty() => ("No matching pull requests.".into(), None),
             State::Ready(rows) => {
                 let loader = loader.clone();
                 return uniform_list("pull-requests", rows.len(), move |range, _, cx| {
+                    loader.update(cx, |loader, cx| loader.load_checks(range.clone(), cx));
                     let State::Ready(rows) = &loader.read(cx).state else {
                         return Vec::new();
                     };
@@ -275,10 +315,13 @@ impl PullRequestPanel {
             .gap_2()
             .child(Label::new(message).text_center().color(Color::Muted))
             .when_some(action, |this, text| {
+                let loader = loader.clone();
                 this.child(
                     Button::new("connect-github", text)
                         .style(ButtonStyle::Filled)
-                        .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.connect(loader.clone(), window, cx)
+                        })),
                 )
             })
             .into_any_element()
@@ -294,8 +337,8 @@ fn render_row(row: &Row) -> Div {
             h_flex()
                 .w_full()
                 .gap_1()
-                .child(Label::new(row.title.clone()).truncate().flex_1())
-                .when(row.draft, |this| {
+                .child(Label::new(row.summary.title.clone()).truncate().flex_1())
+                .when(row.summary.draft, |this| {
                     this.child(
                         Label::new("Draft")
                             .size(LabelSize::Small)
@@ -304,56 +347,169 @@ fn render_row(row: &Row) -> Div {
                 }),
         )
         .child(
-            Label::new(row.metadata.clone())
-                .size(LabelSize::Small)
-                .color(Color::Muted)
-                .truncate(),
+            h_flex()
+                .gap_2()
+                .child(
+                    Label::new(row.metadata.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate(),
+                )
+                .when_some(row.checks.as_ref(), |this, (text, color)| {
+                    this.child(
+                        Label::new(text.clone())
+                            .size(LabelSize::Small)
+                            .color(*color),
+                    )
+                }),
         )
+}
+
+struct Resize(gpui::EntityId);
+
+impl Render for Resize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 impl Render for PullRequestPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
+            .id("pr-sections")
+            .overflow_y_scroll()
             .size_full()
             .track_focus(&self.focus_handle)
             .key_context("PullRequestPanel")
-            .child(
-                h_flex()
-                    .w_full()
-                    .h_9()
-                    .px_2()
-                    .gap_2()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .child(Label::new("Pull Requests"))
-                    .when_some(self.loader.as_ref(), |this, loader| {
-                        let state = loader.read(cx);
-                        this.when_some(state.target.as_ref(), |this, target| {
-                            this.child(
-                                Label::new(target.label.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted)
-                                    .truncate()
-                                    .flex_1(),
-                            )
-                            .child(
-                                IconButton::new("refresh-pull-requests", IconName::RotateCw)
-                                    .disabled(state.busy())
-                                    .tooltip(Tooltip::text("Refresh Pull Requests"))
-                                    .on_click({
-                                        let loader = loader.clone();
-                                        move |_, _, cx| {
-                                            loader
-                                                .update(cx, |loader, cx| loader.refresh(None, cx));
-                                        }
-                                    }),
-                            )
-                        })
-                    }),
-            )
-            .when_some(self.loader.as_ref(), |this, loader| {
-                this.child(self.render_contents(loader, cx))
+            .when(self.sections.is_empty(), |this| {
+                this.child(
+                    Label::new("Open a Git repository to see pull requests.").color(Color::Muted),
+                )
             })
+            .children(self.sections.iter().map(|loader| {
+                let state = loader.read(cx);
+                let id = loader.entity_id();
+                v_flex()
+                    .id(("repository", id))
+                    .w_full()
+                    .flex_none()
+                    .when(self.sections.len() == 1, |this| this.h_full())
+                    .when(self.sections.len() > 1, |this| {
+                        this.h(state.height.unwrap_or(px(280.)))
+                    })
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h_9()
+                            .px_2()
+                            .gap_2()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .when(state.target.is_none(), |this| {
+                                this.child(Label::new(state.repository.read(cx).display_name()))
+                            })
+                            .when_some(state.target.as_ref(), |this, target| {
+                                this.child(
+                                    Label::new(target.label.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate()
+                                        .flex_1(),
+                                )
+                                .child(
+                                    IconButton::new("refresh-pull-requests", IconName::RotateCw)
+                                        .disabled(state.busy())
+                                        .tooltip(Tooltip::text("Refresh Pull Requests"))
+                                        .on_click({
+                                            let loader = loader.clone();
+                                            move |_, _, cx| {
+                                                loader.update(cx, |loader, cx| {
+                                                    loader.refresh(None, cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                            }),
+                    )
+                    .when(matches!(state.state, State::Ready(_)), |this| {
+                        this.child(
+                            h_flex().px_2().gap_1().children(
+                                [
+                                    (StateFilter::Open, "Open"),
+                                    (StateFilter::Closed, "Closed"),
+                                    (StateFilter::All, "All"),
+                                ]
+                                .map(|(filter, label)| {
+                                    let loader = loader.clone();
+                                    Button::new(label, label)
+                                        .size(ButtonSize::Compact)
+                                        .toggle_state(state.filter == filter)
+                                        .disabled(state.busy())
+                                        .on_click(move |_, _, cx| {
+                                            loader.update(cx, |loader, cx| {
+                                                loader.filter = filter;
+                                                loader.state = State::Loading;
+                                                loader.refresh(None, cx);
+                                            })
+                                        })
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_contents(loader, cx)),
+                    )
+                    .when(
+                        state.next.is_some() && matches!(state.state, State::Ready(_)),
+                        |this| {
+                            let loader = loader.clone();
+                            this.child(
+                                Button::new("more", "Load more")
+                                    .disabled(state.busy())
+                                    .on_click(move |_, _, cx| loader.update(cx, Loader::load_more)),
+                            )
+                        },
+                    )
+                    .when(self.sections.len() > 1, |this| {
+                        let loader = loader.clone();
+                        this.on_drag_move::<Resize>({
+                            let loader = loader.clone();
+                            move |event, _, cx| {
+                                if event.drag(cx).0 == id {
+                                    loader.update(cx, |loader, cx| {
+                                        loader.height = Some(
+                                            (event.event.position.y - event.bounds.top())
+                                                .max(px(160.)),
+                                        );
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        })
+                        .child(
+                            div()
+                                .id("resize")
+                                .flex_none()
+                                .h(px(5.))
+                                .w_full()
+                                .cursor_row_resize()
+                                .bg(cx.theme().colors().border_variant)
+                                .hover(|style| style.bg(cx.theme().colors().border_focused))
+                                .on_drag(Resize(id), move |_, _, _, cx| cx.new(|_| Resize(id)))
+                                .on_click(move |event, _, cx| {
+                                    if event.click_count() == 2 {
+                                        loader.update(cx, |loader, cx| {
+                                            loader.height = None;
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                    })
+            }))
     }
 }

@@ -74,3 +74,11 @@ Upstream files to check during a sync:
 - `docs/src/git.md` explains connection and refresh behavior.
 
 No upstream bug fix or protocol change was needed.
+
+## PR2b: Repository sections
+
+Each repository has its own loader, state filter, page cursor and list. The
+panel shares four request slots across sections. Rows load checks when the
+list renders them. Hiding the panel cancels those reads too. Upstream changes:
+`Cargo.lock` records the shared semaphore dependency and `docs/src/git.md`
+describes the controls.

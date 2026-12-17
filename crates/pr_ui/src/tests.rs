@@ -74,23 +74,41 @@ fn open(
     workspace.update_in(cx, Workspace::open_panel::<PullRequestPanel>);
     cx.run_until_parked();
     panel
-        .read_with(cx, |panel, _| panel.loader.clone())
+        .read_with(cx, |panel, _| panel.sections.first().cloned())
         .expect("visible panel has a loader")
 }
 
-fn connect(panel: &Entity<PullRequestPanel>, token: &str, cx: &mut VisualTestContext) {
-    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
+fn show_connect(panel: &Entity<PullRequestPanel>, cx: &mut VisualTestContext) {
+    panel.update_in(cx, |panel, window, cx| {
+        panel.connect(
+            panel.sections.first().expect("repository").clone(),
+            window,
+            cx,
+        )
+    });
     cx.run_until_parked();
+}
+
+fn connect(panel: &Entity<PullRequestPanel>, token: &str, cx: &mut VisualTestContext) {
+    show_connect(panel, cx);
     cx.simulate_input(token);
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
 }
 
-async fn switch_repository(
-    workspace: &Entity<Workspace>,
-    remote: &str,
-    cx: &mut VisualTestContext,
-) {
+fn change_remote(workspace: &Entity<Workspace>, remote: &str, cx: &mut VisualTestContext) {
+    workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .project()
+            .read(cx)
+            .fs()
+            .as_fake()
+            .set_remote_for_repo(path!("/project/.git").as_ref(), "origin", remote)
+    });
+    cx.run_until_parked();
+}
+
+async fn add_repository(workspace: &Entity<Workspace>, remote: &str, cx: &mut VisualTestContext) {
     let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
     let filesystem = project.read_with(cx, |project, _| project.fs().as_fake());
     filesystem
@@ -112,6 +130,63 @@ async fn switch_repository(
         });
     });
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn repositories_page_independently_and_show_checks(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        let mut response = Response::builder();
+        let body = match request.uri().path() {
+            "/user" => json!({"login":"alice"}),
+            "/repos/octo/studio/pulls" => {
+                json!([{"number":9,"title":"Studio","state":"open","updated_at":"today","html_url":"https://github.com/octo/studio/pull/9"}])
+            }
+            "/repos/octo/tools/pulls" if request.uri().query() == Some("page=2") => {
+                json!([{"number":2,"title":"Tools","state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/2"}])
+            }
+            "/repos/octo/tools/pulls" => {
+                response = response.header(
+                    header::LINK,
+                    "<https://api.github.com/repos/octo/tools/pulls?page=2>; rel=\"next\"",
+                );
+                json!([{"number":1,"title":"Update","head":{"sha":"1111111111111111111111111111111111111111"},"state":"open","updated_at":"today","html_url":"https://github.com/octo/tools/pull/1"}])
+            }
+            path if path.ends_with("/check-runs") => {
+                json!({"check_runs":[{"name":"test","status":"in_progress"}]})
+            }
+            path if path.ends_with("/status") => {
+                json!({"statuses":[{"context":"build","state":"failure"}]})
+            }
+            path => panic!("Unexpected request {path}"),
+        };
+        Ok(response.body(AsyncBody::from(body.to_string()))?)
+    });
+    let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
+    let tools = open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    add_repository(&workspace, "git@github.com:octo/studio.git", cx).await;
+    tools.update(cx, Loader::load_more);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        let [tools, studio] = panel.sections.as_slice() else {
+            panic!("expected both repositories")
+        };
+        let State::Ready(studio) = &studio.read(cx).state else {
+            panic!("expected studio")
+        };
+        assert!(matches!(studio.as_slice(), [row] if row.summary.title == "Studio"));
+        let State::Ready(rows) = &tools.read(cx).state else {
+            panic!("expected tools")
+        };
+        let [first, second] = rows.as_slice() else {
+            panic!("expected two pages")
+        };
+        assert_eq!(
+            first.checks.as_ref().map(|(text, _)| text.as_ref()),
+            Some("1/2 failed")
+        );
+        assert_eq!(second.summary.title, "Tools");
+    });
 }
 
 #[gpui::test]
@@ -183,7 +258,7 @@ async fn follows_remote_changes_and_repository_removal(cx: &mut TestAppContext) 
         project.remove_worktree(id, cx);
     });
     cx.run_until_parked();
-    assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::NoRepository)));
+    assert!(panel.read_with(cx, |panel, _| panel.sections.is_empty()));
     credentials.assert_reads(&[]);
 }
 
@@ -243,7 +318,7 @@ async fn connect_and_refresh_only_while_visible(cx: &mut TestAppContext) {
     panel.update_in(cx, |panel, window, cx| panel.set_active(true, window, cx));
     cx.executor().advance_clock(Duration::from_secs(601));
     cx.run_until_parked();
-    assert!(panel.read_with(cx, |panel, _| panel.loader.is_none()));
+    assert!(panel.read_with(cx, |panel, _| panel.sections.is_empty()));
     credentials.assert_reads(&[]);
     assert_eq!(requests.load(Ordering::SeqCst), 0);
 
@@ -267,10 +342,10 @@ async fn connect_and_refresh_only_while_visible(cx: &mut TestAppContext) {
         let [first, second] = rows.as_slice() else {
             panic!("expected both rows")
         };
-        assert_eq!(first.title, "First");
+        assert_eq!(first.summary.title, "First");
         assert_eq!(first.metadata, "#7 · bob · Open");
-        assert!(first.draft);
-        assert!(!second.draft);
+        assert!(first.summary.draft);
+        assert!(!second.summary.draft);
     });
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.close_panel::<PullRequestPanel>(window, cx)
@@ -431,7 +506,7 @@ async fn enterprise_authentication_and_reconnect(cx: &mut TestAppContext) {
     let loader = open(&workspace, &panel, cx);
     connect(&panel, "public", cx);
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Ready(_))));
-    switch_repository(&workspace, "https://github.example/team/app.git", cx).await;
+    change_remote(&workspace, "https://github.example/team/app.git", cx);
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::Disconnected)));
     credentials.assert_reads(&[]);
     connect(&panel, "old", cx);
@@ -483,8 +558,7 @@ async fn reconnect_supersedes_a_pending_refresh(cx: &mut TestAppContext) {
     connect(&panel, "old", cx);
     assert!(loader.read_with(cx, |loader, _| matches!(loader.state, State::NotFound)));
     cx.executor().advance_clock(Duration::from_secs(299));
-    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
-    cx.run_until_parked();
+    show_connect(&panel, cx);
     cx.simulate_input("replacement");
     let release = credentials.defer_read(TOKEN_KEY);
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -528,14 +602,14 @@ async fn switching_repositories_cancels_the_old_list(cx: &mut TestAppContext) {
     let loader = open(&workspace, &panel, cx);
     connect(&panel, "sample", cx);
     assert!(loader.read_with(cx, |loader, _| loader.busy()));
-    switch_repository(&workspace, "git@github.com:octo/studio.git", cx).await;
+    change_remote(&workspace, "git@github.com:octo/studio.git", cx);
     cx.executor().advance_clock(Duration::from_secs(11));
     cx.run_until_parked();
     loader.read_with(cx, |loader, _| {
         let State::Ready(rows) = &loader.state else {
             panic!("new list did not load")
         };
-        assert!(matches!(rows.as_slice(), [row] if row.title == "Studio change"));
+        assert!(matches!(rows.as_slice(), [row] if row.summary.title == "Studio change"));
     });
 }
 
@@ -544,8 +618,7 @@ async fn connect_rejects_a_hidden_panel_or_changed_host(cx: &mut TestAppContext)
     let client = FakeHttpClient::create(|_| async { panic!("unexpected request") });
     let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
     open(&workspace, &panel, cx);
-    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
-    cx.run_until_parked();
+    show_connect(&panel, cx);
     cx.simulate_input("sample");
     cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
     cx.run_until_parked();
@@ -555,7 +628,7 @@ async fn connect_rejects_a_hidden_panel_or_changed_host(cx: &mut TestAppContext)
         workspace.active_modal::<ConnectModal>(cx).is_some()
     }));
     cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
-    switch_repository(&workspace, "https://github.example/team/app.git", cx).await;
+    change_remote(&workspace, "https://github.example/team/app.git", cx);
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
     assert!(workspace.read_with(cx, |workspace, cx| {
@@ -593,8 +666,7 @@ async fn reconnect_keeps_the_token_when_a_refresh_hits_the_rate_limit(cx: &mut T
     let (workspace, panel, cx) = setup(REMOTE, client, Arc::default(), cx).await;
     let loader = open(&workspace, &panel, cx);
     connect(&panel, "old", cx);
-    panel.update_in(cx, |panel, window, cx| panel.connect(window, cx));
-    cx.run_until_parked();
+    show_connect(&panel, cx);
     cx.simulate_input("replacement");
     cx.executor().advance_clock(Duration::from_secs(300));
     cx.run_until_parked();

@@ -4,11 +4,14 @@ use anyhow::{Context as _, Result, ensure};
 use db::kvp::KeyValueStore;
 use git::{
     GitHostingProvider, GitHostingProviderRegistry, ParsedGitRemote, parse_git_remote_url,
-    pull_requests::{PullRequestError, PullRequestFilter, PullRequestState, PullRequestSummary},
+    pull_requests::{
+        CheckState, Page, PageCursor, PullRequestError, PullRequestFilter, PullRequestHost,
+        PullRequestState, PullRequestSummary, StateFilter,
+    },
 };
 use git_hosting_providers::{Github, Gitlab};
 use gpui::{App, AppContext, AsyncApp, Context, Entity, Instant, SharedString, Subscription, Task};
-use project::git_store::{GitStore, GitStoreEvent};
+use project::git_store::Repository;
 use settings::SettingsStore;
 use zeroize::Zeroizing;
 
@@ -58,11 +61,11 @@ impl Target {
         )
     }
 
-    async fn load(
+    async fn connect(
         self: Arc<Self>,
         new_token: Option<Zeroizing<String>>,
         cx: &mut AsyncApp,
-    ) -> Result<State> {
+    ) -> Result<Option<Session>> {
         let (credentials, database, client) = cx.update(|cx| {
             (
                 zed_credentials_provider::global(cx),
@@ -70,7 +73,7 @@ impl Target {
                 cx.http_client(),
             )
         });
-        let token = if let Some(token) = new_token {
+        let (login, token) = if let Some(token) = new_token {
             let (login, token) = cx
                 .background_spawn({
                     let provider = self.provider.clone();
@@ -95,7 +98,7 @@ impl Target {
                 .write(self.origin.to_string(), login.to_string())
                 .await
                 .context("Could not save the account login")?;
-            token
+            (login, token)
         } else {
             let origin = self.origin.clone();
             let Some(login) = cx
@@ -103,7 +106,7 @@ impl Target {
                 .await
                 .context("Could not read the account login")?
             else {
-                return Ok(State::Disconnected);
+                return Ok(None);
             };
             let Some((_, token)) = credentials
                 .read_credentials(&self.credential_key(&login), cx)
@@ -115,40 +118,87 @@ impl Target {
                     .delete(self.origin.to_string())
                     .await
                     .context("Could not clear the saved account login")?;
-                return Ok(State::Disconnected);
+                return Ok(None);
             };
             let token = Zeroizing::new(String::from_utf8(token)?);
             if token.trim().is_empty() {
-                return Ok(State::Disconnected);
+                return Ok(None);
             }
-            token
+            (login.into(), token)
         };
+        Ok(Some(Session {
+            target: self,
+            login,
+            token: Arc::new(token),
+            client,
+        }))
+    }
+}
 
-        cx.background_spawn(async move {
+#[derive(Clone)]
+pub(super) struct Session {
+    target: Arc<Target>,
+    pub login: SharedString,
+    token: Arc<Zeroizing<String>>,
+    client: Arc<dyn http_client::HttpClient>,
+}
+
+impl Session {
+    pub fn host(&self) -> Result<&dyn PullRequestHost> {
+        self.target
+            .provider
+            .pull_requests()
+            .context("Unsupported host")
+    }
+
+    async fn checks(&self, sha: git::Oid) -> Result<Option<(SharedString, ui::Color)>> {
+        let mut cursor = None;
+        let (mut total, mut failed, mut pending) = (0, 0, 0);
+        for _ in 0..20 {
             let page = self
-                .provider
-                .pull_requests()
-                .context("Unsupported host")?
-                .list_pull_requests(
-                    &self.remote,
-                    &PullRequestFilter::default(),
-                    None,
-                    Some(&token),
-                    client.as_ref(),
+                .host()?
+                .checks(
+                    &self.target.remote,
+                    sha,
+                    cursor.as_ref(),
+                    Some(&self.token),
+                    self.client.as_ref(),
                 )
                 .await?;
-            Ok(State::Ready(
-                page.items.into_iter().map(Row::from).collect(),
-            ))
-        })
-        .await
+            for check in page.items {
+                match check.state {
+                    CheckState::Failed => failed += 1,
+                    CheckState::Pending => pending += 1,
+                    CheckState::Neutral => continue,
+                    CheckState::Succeeded => {}
+                }
+                total += 1;
+            }
+            cursor = page.next_page;
+            if cursor.is_none() {
+                return Ok(if failed > 0 {
+                    Some((format!("{failed}/{total} failed").into(), ui::Color::Error))
+                } else if pending > 0 {
+                    Some((
+                        format!("{pending}/{total} running").into(),
+                        ui::Color::Warning,
+                    ))
+                } else if total > 0 {
+                    Some((format!("{total} checks ✓").into(), ui::Color::Success))
+                } else {
+                    None
+                });
+            }
+        }
+        anyhow::bail!("Too many checks")
     }
 }
 
 pub(super) struct Row {
-    pub title: SharedString,
+    pub summary: PullRequestSummary,
     pub metadata: SharedString,
-    pub draft: bool,
+    pub checks: Option<(SharedString, ui::Color)>,
+    task: Option<Task<()>>,
 }
 
 impl From<PullRequestSummary> for Row {
@@ -160,15 +210,15 @@ impl From<PullRequestSummary> for Row {
         };
         let author = summary.author.as_deref().unwrap_or("Unknown author");
         Self {
-            title: summary.title,
             metadata: format!("#{} · {author} · {state}", summary.pull_request.number).into(),
-            draft: summary.draft,
+            summary,
+            checks: None,
+            task: None,
         }
     }
 }
 
 pub(super) enum State {
-    NoRepository,
     Unsupported,
     Loading,
     Disconnected,
@@ -180,9 +230,13 @@ pub(super) enum State {
 }
 
 pub(super) struct Loader {
-    store: Entity<GitStore>,
+    pub repository: Entity<Repository>,
+    limit: Arc<async_lock::Semaphore>,
+    pub session: Option<Session>,
+    pub filter: StateFilter,
+    pub next: Option<PageCursor>,
+    pub height: Option<gpui::Pixels>,
     subscriptions: Vec<Subscription>,
-    repository_subscription: Option<Subscription>,
     remote_url: Option<String>,
     pub target: Option<Arc<Target>>,
     pub state: State,
@@ -193,14 +247,18 @@ pub(super) struct Loader {
 }
 
 impl Loader {
-    pub fn new(store: Entity<GitStore>) -> Self {
+    pub fn new(repository: Entity<Repository>, limit: Arc<async_lock::Semaphore>) -> Self {
         Self {
-            store,
+            repository,
+            limit,
+            session: None,
+            filter: StateFilter::Open,
+            next: None,
+            height: None,
             subscriptions: Vec::new(),
-            repository_subscription: None,
             remote_url: None,
             target: None,
-            state: State::NoRepository,
+            state: State::Unsupported,
             request: None,
             timer: None,
             refresh_at: None,
@@ -211,51 +269,36 @@ impl Loader {
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if !visible {
             self.subscriptions.clear();
-            self.repository_subscription = None;
+            if let State::Ready(rows) = &mut self.state {
+                for row in rows {
+                    row.task = None;
+                }
+            }
             self.remote_url = None;
             self.timer = None;
             self.request = None;
         } else if self.subscriptions.is_empty() {
             self.subscriptions
-                .push(cx.subscribe(&self.store, |this, _, event, cx| match event {
-                    GitStoreEvent::ActiveRepositoryChanged(_) => this.watch_repository(cx),
-                    GitStoreEvent::RepositoryUpdated(_, _, true) => this.check_remote(cx),
-                    _ => {}
-                }));
+                .push(cx.observe(&self.repository, |this, _, cx| this.check_remote(cx)));
             self.subscriptions
                 .push(cx.observe_global::<SettingsStore>(|this, cx| this.sync_repository(cx)));
-            self.watch_repository(cx);
+            self.sync_repository(cx);
         }
     }
 
-    fn watch_repository(&mut self, cx: &mut Context<Self>) {
-        // A local scan that changes only the remote URL emits no RepositoryEvent.
-        self.repository_subscription = self
-            .store
-            .read(cx)
-            .active_repository()
-            .map(|repository| cx.observe(&repository, |this, _, cx| this.check_remote(cx)));
-        self.sync_repository(cx);
-    }
-
     fn check_remote(&mut self, cx: &mut Context<Self>) {
-        if let Some(repository) = self.store.read(cx).active_repository() {
-            let repository = repository.read(cx);
-            let remote = repository
-                .remote_upstream_url
-                .as_ref()
-                .or(repository.remote_origin_url.as_ref());
-            if remote != self.remote_url.as_ref() {
-                self.sync_repository(cx);
-            }
+        let repository = self.repository.read(cx);
+        let remote = repository
+            .remote_upstream_url
+            .as_ref()
+            .or(repository.remote_origin_url.as_ref());
+        if remote != self.remote_url.as_ref() {
+            self.sync_repository(cx);
         }
     }
 
     fn sync_repository(&mut self, cx: &mut Context<Self>) {
-        let repository = self.store.read(cx).active_repository();
-        self.remote_url = repository
-            .as_ref()
-            .and_then(|repository| repository.read(cx).default_remote_url());
+        self.remote_url = self.repository.read(cx).default_remote_url();
         let target = self
             .remote_url
             .as_deref()
@@ -265,11 +308,8 @@ impl Loader {
             self.timer = None;
             self.refresh_at = None;
             self.target = None;
-            self.state = if repository.is_some() {
-                State::Unsupported
-            } else {
-                State::NoRepository
-            };
+            self.session = None;
+            self.state = State::Unsupported;
             cx.notify();
             return;
         };
@@ -279,6 +319,7 @@ impl Loader {
             self.request = None;
             self.timer = None;
             self.refresh_at = None;
+            self.session = None;
             self.target = Some(Arc::new(target));
             self.state = State::Loading;
         }
@@ -292,7 +333,7 @@ impl Loader {
             {
                 self.schedule(deadline, cx);
             } else {
-                self.start_request(None, cx);
+                self.start_request(None, None, cx);
             }
         }
     }
@@ -319,13 +360,66 @@ impl Loader {
             {
                 return false;
             }
-            self.start_request(Some(token), cx)
+            self.start_request(Some(token), None, cx)
         } else {
-            self.request.is_none() && self.start_request(None, cx)
+            self.request.is_none() && self.start_request(None, None, cx)
         }
     }
 
-    fn start_request(&mut self, token: Option<Zeroizing<String>>, cx: &mut Context<Self>) -> bool {
+    pub fn load_more(&mut self, cx: &mut Context<Self>) {
+        if !self.busy() && self.next.is_some() {
+            self.start_request(None, self.next.clone(), cx);
+        }
+    }
+
+    pub fn load_checks(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) {
+        let (Some(session), State::Ready(rows)) = (&self.session, &mut self.state) else {
+            return;
+        };
+        if self.subscriptions.is_empty() {
+            return;
+        }
+        for index in range {
+            let Some(row) = rows.get_mut(index) else {
+                continue;
+            };
+            let Some(sha) = row.summary.head_sha else {
+                continue;
+            };
+            if row.task.is_some() || row.checks.is_some() {
+                continue;
+            }
+            let session = session.clone();
+            let limit = self.limit.clone();
+            row.task = Some(cx.spawn(async move |this, cx| {
+                let checks = cx
+                    .background_spawn(async move {
+                        let _permit = limit.acquire().await;
+                        session.checks(sha).await
+                    })
+                    .await;
+                if let Some(this) = this.upgrade() {
+                    this.update(cx, |this, cx| {
+                        if let State::Ready(rows) = &mut this.state
+                            && let Some(row) = rows.get_mut(index)
+                        {
+                            row.checks = checks.unwrap_or_else(|_| {
+                                Some(("Checks unavailable".into(), ui::Color::Muted))
+                            });
+                            cx.notify();
+                        }
+                    });
+                }
+            }));
+        }
+    }
+
+    fn start_request(
+        &mut self,
+        token: Option<Zeroizing<String>>,
+        cursor: Option<PageCursor>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(target) = self.target.clone() else {
             return false;
         };
@@ -346,22 +440,79 @@ impl Loader {
         if !matches!(self.state, State::Ready(_)) || token.is_some() {
             self.state = State::Loading;
         }
+        let filter = PullRequestFilter {
+            state: self.filter,
+            ..Default::default()
+        };
+        let limit = self.limit.clone();
+        let append = cursor.is_some();
         self.request = Some(cx.spawn(async move |this, cx| {
-            let result = target.clone().load(token, cx).await;
+            let result = async {
+                let _permit = limit.acquire().await;
+                let Some(session) = target.clone().connect(token, cx).await? else {
+                    return Ok(None);
+                };
+                cx.background_spawn(async move {
+                    let page = session
+                        .host()?
+                        .list_pull_requests(
+                            &session.target.remote,
+                            &filter,
+                            cursor.as_ref(),
+                            Some(&session.token),
+                            session.client.as_ref(),
+                        )
+                        .await?;
+                    Ok(Some((session, page)))
+                })
+                .await
+            }
+            .await;
             if let Some(this) = this.upgrade() {
-                this.update(cx, |this, cx| this.finish(&target, result, cx));
+                this.update(cx, |this, cx| this.finish(&target, result, append, cx));
             }
         }));
         cx.notify();
         true
     }
 
-    fn finish(&mut self, target: &Target, result: Result<State>, cx: &mut Context<Self>) {
+    fn finish(
+        &mut self,
+        target: &Target,
+        result: Result<Option<(Session, Page<PullRequestSummary>)>>,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.request = None;
         let now = cx.background_executor().now();
         let mut deadline = now + REFRESH_INTERVAL;
+        self.next = None;
+        let previous = self.session.take();
         self.state = match result {
-            Ok(state) => state,
+            Ok(None) => State::Disconnected,
+            Ok(Some((session, page))) => {
+                let mut rows = if append
+                    && previous.is_some_and(|old| old.login == session.login)
+                    && let State::Ready(rows) = &mut self.state
+                {
+                    std::mem::take(rows)
+                } else {
+                    Vec::new()
+                };
+                let mut numbers = rows
+                    .iter()
+                    .map(|row| row.summary.pull_request.number)
+                    .collect::<std::collections::BTreeSet<_>>();
+                rows.extend(
+                    page.items
+                        .into_iter()
+                        .filter(|item| numbers.insert(item.pull_request.number))
+                        .map(Row::from),
+                );
+                self.session = Some(session);
+                self.next = page.next_page;
+                State::Ready(rows)
+            }
             Err(error) => match error.downcast_ref::<PullRequestError>() {
                 Some(PullRequestError::Authentication { .. }) => State::Authentication,
                 Some(PullRequestError::NotFound { .. }) => State::NotFound,

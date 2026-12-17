@@ -356,13 +356,15 @@ These instructions are sent to the model in addition to any instruction files, s
 
 ## Pull Request Panel {#pull-request-panel}
 
-Click **Pull Requests** in the status bar or run {#action pull_request_panel::ToggleFocus} from the command palette to see open pull requests for the active repository. The panel uses the `upstream` remote if present, otherwise `origin`.
+Click **Pull Requests** in the status bar or run {#action pull_request_panel::ToggleFocus} from the command palette. Each repository has its own section. The panel uses the `upstream` remote if present, otherwise `origin`.
 
 1. Click **Connect** and check that the host matches your GitHub or GitHub Enterprise instance.
 2. Enter a personal access token for that host with permission to read pull requests in the repository. Click **Connect**.
 3. If GitHub rejects the token, click **Reconnect** to replace it.
 
-Zed stores the token on your computer, even for remote projects. The panel shows up to 100 open pull requests, most recently updated first. It refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If GitHub rate limits requests, the panel waits before retrying.
+Zed stores the token on your computer, even for remote projects. Use **Open**, **Closed** (including merged), or **All** to filter a repository. Click **Load more** for older results. Check counts appear beside visible pull requests. Drag a divider to resize a section or double-click to reset it.
+
+The panel refreshes every five minutes while visible. Click **Refresh Pull Requests** to check sooner. If GitHub rate limits requests, the panel waits before retrying.
 
 In the Settings Editor, go to **Panels > Pull Request Panel** to change the dock, default width or status bar button. The corresponding `settings.json` key is `pull_request_panel`.
 

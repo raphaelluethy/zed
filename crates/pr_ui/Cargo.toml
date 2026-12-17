@@ -14,11 +14,13 @@ doctest = false
 
 [dependencies]
 anyhow.workspace = true
+async-lock.workspace = true
 db.workspace = true
 fs.workspace = true
 git.workspace = true
 git_hosting_providers.workspace = true
 gpui.workspace = true
+http_client.workspace = true
 menu.workspace = true
 project.workspace = true
 settings.workspace = true
