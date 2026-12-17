@@ -137,6 +137,8 @@ still find it. Undo skips a pending stop only to restore a discard.
 on the real index fails when any file has conflicts. Instead, two writes to
 a temporary index save just the selected stage-zero entries and raw working
 files, including untracked files. Neither write changes `refs/stash`.
+When Undo rewrites index entries, `git add -N` entries become ordinary
+empty blobs, and Git loses the `skip-worktree` and `assume-unchanged` flags.
 Undo checks the selected files and staging against their post-discard state
 and checks the branch when the discard depended on HEAD. If a check fails,
 retry after resolving the mismatch or choose **Drop Undo Entry** to reach
@@ -150,6 +152,8 @@ older than seven days under `refs/zed/discard/<worktree-hash>/` if it can
 lock the worktree exclusively. Each active session holds a shared lock.
 Normal undo and eviction release refs by expected commit ID. Closing a
 repository or quitting batches deletions with `git update-ref --stdin`.
+One missing or moved ref aborts the entire deletion batch, leaving the
+other refs for a later sweep.
 
 Upstream files to check during a sync:
 
