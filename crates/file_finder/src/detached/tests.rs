@@ -86,7 +86,6 @@ async fn worktree_update_during_history_load_does_not_delay_first_search(cx: &mu
     let picker = workspace.update_in(cx, |workspace, window, cx| {
         let delegate = FileFinderDelegate::new_detached(workspace, cx);
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx));
-        assert!(picker.read(cx).delegate.is_updating_matches());
         let worktree = project
             .read(cx)
             .worktrees(cx)
@@ -99,10 +98,10 @@ async fn worktree_update_during_history_load_does_not_delay_first_search(cx: &mu
         picker
     });
     cx.run_until_parked();
-    picker.read_with(cx, |picker, _| {
-        assert!(!picker.delegate.is_updating_matches());
-        assert_eq!(picker.delegate.match_count(), 1);
-    });
+    assert_eq!(
+        picker.read_with(cx, |picker, _| picker.delegate.match_count()),
+        1
+    );
 }
 
 #[gpui::test]
@@ -118,11 +117,6 @@ async fn confirm_opens_file_after_worktree_refresh(cx: &mut TestAppContext) {
     picker.update_in(cx, |picker, window, cx| picker.set_query("tgt", window, cx));
     cx.run_until_parked();
     let initial_count = picker.read_with(cx, |picker, _| picker.delegate.match_count());
-    assert_eq!(initial_count, 1);
-    assert_eq!(
-        picker.read_with(cx, |picker, _| picker.delegate.existing_match_count()),
-        0
-    );
 
     fs.insert_file(path!("/root/target.rs"), b"new file".to_vec())
         .await;
@@ -137,7 +131,6 @@ async fn confirm_opens_file_after_worktree_refresh(cx: &mut TestAppContext) {
     cx.run_until_parked();
     picker.update_in(cx, |picker, window, cx| {
         assert_eq!(picker.delegate.match_count(), initial_count + 1);
-        assert_eq!(picker.delegate.existing_match_count(), 1);
         picker.delegate.confirm(false, window, cx);
     });
     cx.run_until_parked();

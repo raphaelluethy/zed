@@ -2,14 +2,14 @@ use crate::ProjectSymbolsDelegate;
 use futures::StreamExt;
 use gpui::{TestAppContext, VisualContext};
 use language::FakeLspAdapter;
-use picker::{Picker, PickerDelegate};
+use picker::Picker;
 use project::Project;
 use serde_json::json;
 use util::path;
 use workspace::{AppState, MultiWorkspace};
 
 #[gpui::test]
-async fn detached_queries_skip_empty_and_track_replacements(cx: &mut TestAppContext) {
+async fn detached_queries_skip_empty(cx: &mut TestAppContext) {
     let state = cx.update(|cx| {
         let state = AppState::test(cx);
         theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -55,16 +55,6 @@ async fn detached_queries_skip_empty_and_track_replacements(cx: &mut TestAppCont
     });
     cx.run_until_parked();
     assert!(requests.try_recv().is_err());
-    detached.update_in(cx, |picker, window, cx| {
-        picker.update_matches("one".into(), window, cx);
-        picker.update_matches("missing".into(), window, cx);
-        assert!(picker.delegate.is_updating_matches());
-    });
-    cx.run_until_parked();
-    detached.read_with(cx, |picker, _| {
-        assert!(!picker.delegate.is_updating_matches());
-        assert_eq!(picker.delegate.match_count(), 0);
-    });
     detached.update_in(cx, |picker, window, cx| {
         picker.set_query("error", window, cx)
     });

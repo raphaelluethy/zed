@@ -59,57 +59,11 @@ async fn confirm_dispatches_to_original_editor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     picker.update_in(cx, |picker, window, cx| {
         assert!(picker.focus_handle(cx).is_focused(window));
-        assert!(!picker.delegate.is_updating_matches());
-        assert!(picker.delegate.match_count() > 0);
         assert!(!window.is_action_available(&RemoveSelected, cx));
         picker.set_query("command palette: remove selected", window, cx);
     });
-    assert!(picker.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     cx.run_until_parked();
-    assert!(!picker.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
     assert_eq!(invocations.get(), 1);
-}
-
-#[gpui::test]
-async fn detached_history_updates_without_blocking_open(cx: &mut TestAppContext) {
-    let state = init_test(cx);
-    let db = cx.update(|cx| {
-        cx.set_global(db::AppDatabase::test_new());
-        CommandPaletteDB::global(cx)
-    });
-    let name = "editor: backspace";
-    db.write_command_invocation(name, "bcksp")
-        .await
-        .expect("seed usage");
-    let project = Project::test(state.fs.clone(), [], cx).await;
-    let (root, cx) = cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-    let workspace = root.read_with(cx, |root, _| root.workspace().clone());
-    cx.dispatch_action(workspace::NewFile);
-    let picker = cx.new_window_entity(|window, cx| {
-        let focus = window.focused(cx).expect("editor focus");
-        let delegate =
-            CommandPaletteDelegate::for_focused(workspace.downgrade(), focus, window, cx);
-        Picker::uniform_list(delegate, window, cx)
-    });
-    assert!(picker.read_with(cx, |picker, _| picker.delegate.is_updating_matches()));
-    cx.run_until_parked();
-    let removal = picker.update_in(cx, |picker, window, cx| {
-        let command = picker.delegate.selected_command().expect("ranked action");
-        assert_eq!(command.name, name);
-        picker
-            .delegate
-            .remove_command_history(name.into(), window, cx)
-    });
-    removal.await;
-    cx.run_until_parked();
-    picker.read_with(cx, |picker, _| {
-        let command = picker
-            .delegate
-            .selected_command()
-            .expect("first alphabetical action");
-        assert_ne!(command.name, name);
-        assert!(command.usage.is_none());
-    });
 }

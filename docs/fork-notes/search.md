@@ -88,10 +88,9 @@ Check these upstream files when syncing. Counts include tests:
 - `docs/src/finding-navigating.md` describes the tabs, symbol limit and
   JetBrains opt-in binding (21 lines).
 
-Delegate tests live in fork-only files: `crates/file_finder/src/detached/tests.rs`
-(+11/−4), `crates/command_palette/src/tests/detached.rs` (+63) and
-`crates/project_symbols/src/detached/tests.rs` (+73). The upstream delegate
-tests are unchanged.
+Delegate tests live in fork-only files: `crates/command_palette/src/tests/detached.rs`
+and `crates/project_symbols/src/detached/tests.rs`. The upstream delegate tests
+are unchanged.
 
 The detached history change reduced median open-to-first-draw time from
 54.3 ms to 40.7 ms over 20 warm runs in a Linux GPUI test window. The
