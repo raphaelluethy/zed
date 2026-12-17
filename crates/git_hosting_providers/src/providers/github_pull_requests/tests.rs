@@ -614,6 +614,7 @@ fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
                 path: RepoPath::new("file")?,
                 previous_path: None,
                 line: 8,
+                base_line: None,
                 side: DiffSide::Left,
             },
             "POST",

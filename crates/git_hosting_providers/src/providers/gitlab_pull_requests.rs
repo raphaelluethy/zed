@@ -107,6 +107,7 @@ impl PullRequestHost for Gitlab {
                 previous_path,
                 line,
                 side,
+                ..
             } => {
                 let field = if *side == DiffSide::Left {
                     "old_line"

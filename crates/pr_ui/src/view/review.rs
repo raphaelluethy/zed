@@ -62,6 +62,7 @@ impl PullRequestView {
             path: file.path.clone(),
             previous_path: file.previous_path.clone(),
             line: info.buffer_row? + 1,
+            base_line: None,
             side,
         })
     }

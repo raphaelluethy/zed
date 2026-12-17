@@ -115,10 +115,23 @@ fn review_a_nested_self_hosted_merge_request() -> Result<()> {
                 previous_path: Some(RepoPath::new("old")?),
                 side: DiffSide::Left,
                 line: 7,
+                base_line: None,
             },
             Method::POST,
             "/discussions",
             json!({"body":"note","position":{"base_sha":BASE,"start_sha":START,"head_sha":HEAD,"old_path":"old","new_path":"new","old_line":7,"position_type":"text"}}),
+        ),
+        (
+            ReviewAction::Comment {
+                path: RepoPath::new("new")?,
+                previous_path: Some(RepoPath::new("old")?),
+                side: DiffSide::Right,
+                line: 7,
+                base_line: Some(5),
+            },
+            Method::POST,
+            "/discussions",
+            json!({"body":"note","position":{"base_sha":BASE,"start_sha":START,"head_sha":HEAD,"old_path":"old","new_path":"new","old_line":5,"new_line":7,"position_type":"text"}}),
         ),
         (
             ReviewAction::Approve,

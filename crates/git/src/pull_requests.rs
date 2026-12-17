@@ -104,6 +104,8 @@ pub enum ReviewAction {
         path: RepoPath,
         previous_path: Option<RepoPath>,
         line: u32,
+        /// One-based base line for unchanged context, which GitLab needs alongside the head line.
+        base_line: Option<u32>,
         side: DiffSide,
     },
     Approve,
