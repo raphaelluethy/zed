@@ -100,11 +100,45 @@ struct Changes {
     detail: PullRequestDetail,
     base: Oid,
     files: Vec<PullRequestFile>,
+    header: SharedString,
+    labels: Vec<(SharedString, SharedString)>,
     threads: comments::Threads,
     comment_error: Option<SharedString>,
 }
 
 impl Changes {
+    fn update_labels(&mut self) {
+        let detail = &self.detail;
+        let author = detail.summary.author.as_deref().unwrap_or("Unknown author");
+        let state = match detail.summary.state {
+            PullRequestState::Open if detail.summary.draft => "Draft",
+            PullRequestState::Open => "Open",
+            PullRequestState::Closed => "Closed",
+            PullRequestState::Merged => "Merged",
+        };
+        let changed = self
+            .files
+            .iter()
+            .filter(|file| file.status != StatusCode::Unmodified)
+            .count();
+        self.header = format!(
+            "{author} · {} → {} · {state} · {changed} files",
+            detail.source_branch, detail.target_branch
+        )
+        .into();
+        self.labels = self
+            .files
+            .iter()
+            .map(|file| {
+                let mut stats = format!("+{} −{}", file.diff_stat.added, file.diff_stat.deleted);
+                if let Some(threads) = self.threads.get(&file.path) {
+                    stats.push_str(&format!(" · {} threads", threads.len()));
+                }
+                (file.path.as_unix_str().to_owned().into(), stats.into())
+            })
+            .collect();
+    }
+
     async fn load(session: Session, number: u32) -> Result<Self> {
         let host = session.host()?;
         let remote = &session.target.remote;
@@ -132,13 +166,17 @@ impl Changes {
                             Some(format!("Could not load comments: {error}").into()),
                         ),
                     };
-                return Ok(Self {
+                let mut changes = Self {
                     detail,
                     base,
                     files,
+                    header: SharedString::default(),
+                    labels: Vec::new(),
                     threads,
                     comment_error,
-                });
+                };
+                changes.update_labels();
+                return Ok(changes);
             }
         }
         anyhow::bail!("Too many changed files")
@@ -394,13 +432,7 @@ impl Render for PullRequestView {
                 .children(draft);
         };
         let detail = &changes.detail;
-        let author = detail.summary.author.as_deref().unwrap_or("Unknown author");
         let count = changes.files.len();
-        let changed = changes
-            .files
-            .iter()
-            .filter(|file| file.status != StatusCode::Unmodified)
-            .count();
         let view = cx.weak_entity();
         root.child(
             v_flex()
@@ -414,23 +446,7 @@ impl Render for PullRequestView {
                         .size(LabelSize::Large)
                         .weight(gpui::FontWeight::SEMIBOLD),
                 )
-                .child(
-                    Label::new(format!(
-                        "{author} · {} → {} · {} · {changed} files",
-                        detail.source_branch,
-                        detail.target_branch,
-                        if detail.summary.draft {
-                            "Draft"
-                        } else {
-                            match detail.summary.state {
-                                PullRequestState::Open => "Open",
-                                PullRequestState::Closed => "Closed",
-                                PullRequestState::Merged => "Merged",
-                            }
-                        }
-                    ))
-                    .color(Color::Muted),
-                )
+                .child(Label::new(changes.header.clone()).color(Color::Muted))
                 .when_some(
                     changes
                         .comment_error
@@ -468,7 +484,7 @@ impl Render for PullRequestView {
                         };
                         range
                             .filter_map(|index| {
-                                let file = changes.files.get(index)?;
+                                let (path, stats) = changes.labels.get(index)?;
                                 let entity = entity.clone();
                                 Some(
                                     v_flex()
@@ -480,26 +496,11 @@ impl Render for PullRequestView {
                                             this.bg(cx.theme().colors().element_selected)
                                         })
                                         .hover(|style| style.bg(cx.theme().colors().element_hover))
+                                        .child(Label::new(path.clone()).truncate_start())
                                         .child(
-                                            Label::new(file.path.as_unix_str().to_owned())
-                                                .truncate_start(),
-                                        )
-                                        .child(
-                                            Label::new(format!(
-                                                "+{} −{}{}",
-                                                file.diff_stat.added,
-                                                file.diff_stat.deleted,
-                                                changes
-                                                    .threads
-                                                    .get(&file.path)
-                                                    .map(|threads| format!(
-                                                        " · {} threads",
-                                                        threads.len()
-                                                    ))
-                                                    .unwrap_or_default()
-                                            ))
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
+                                            Label::new(stats.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
                                         )
                                         .on_click(move |_, window, cx| {
                                             entity.update(cx, |view, cx| {

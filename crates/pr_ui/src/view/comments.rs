@@ -80,13 +80,21 @@ pub(super) fn blocks(
     }
     // Expanded deletions carry base-buffer row numbers, not head row numbers.
     if !anchors.is_empty() {
+        let mut base_line = 0;
         for row in snapshot.row_infos(MultiBufferRow(0)) {
             let (Some(line), Some(display)) = (row.buffer_row, row.multibuffer_row) else {
                 continue;
             };
             let deleted = row.diff_status.is_some_and(|status| status.is_deleted());
-            if let Some(anchor) = anchors.get_mut(&(deleted, line + 1)) {
-                *anchor = Some(snapshot.anchor_before(language::Point::new(display.0, 0)));
+            let anchor = || snapshot.anchor_before(language::Point::new(display.0, 0));
+            if !deleted && let Some(right) = anchors.get_mut(&(false, line + 1)) {
+                *right = Some(anchor());
+            }
+            if deleted || row.diff_status.is_none() {
+                base_line += 1;
+                if let Some(left) = anchors.get_mut(&(true, base_line)) {
+                    *left = Some(anchor());
+                }
             }
         }
     }
@@ -100,10 +108,10 @@ pub(super) fn blocks(
                     .copied()
                     .flatten()
             });
-            let location = match (anchor, root.line.or(root.original_line)) {
-                (None, Some(line)) => format!("Outdated · line {line}"),
-                (_, Some(line)) => format!("Line {line}"),
-                _ => "File comment".to_string(),
+            let location: SharedString = match (anchor, root.line.or(root.original_line)) {
+                (None, Some(line)) => format!("Outdated · line {line}").into(),
+                (_, Some(line)) => format!("Line {line}").into(),
+                _ => "File comment".into(),
             };
             let id = root.id;
             let reply = ReviewAction::Reply(root.thread_id.clone());
