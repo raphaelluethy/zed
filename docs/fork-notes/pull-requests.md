@@ -74,3 +74,74 @@ Upstream files to check during a sync:
 - `docs/src/git.md` explains connection and refresh behavior.
 
 No upstream bug fix or protocol change was needed.
+
+## PR2b: Repository sections
+
+Each repository has its own loader, state filter, page cursor and list. The
+panel shares four request slots across sections. Rows load checks when the
+list renders them. Hiding the panel cancels those reads too. Upstream changes:
+`Cargo.lock` records the shared semaphore dependency and `docs/src/git.md`
+describes the controls.
+
+## PR3a: Review tab
+
+The view loads the file list and compares one selected file at a time with
+Zed's `BufferDiff`. GitHub's compare endpoint supplies the merge base. Each
+tab caches up to 16 blobs by SHA and 64 path lookups. The view owns the tasks
+so closing the tab cancels downloads. `crates/git_hosting_providers/Cargo.toml`
+adds the workspace base64 decoder for file contents. `Cargo.lock` records
+the dependencies and `docs/src/git.md` describes the tab.
+
+## PR3b: Review threads
+
+The view groups inline comments by thread, adds files that only have comments
+and places editor blocks below the corresponding base or head lines. File-level
+and outdated threads appear together under “Outside this file’s diff” at the
+end, even if the file no longer loads. No upstream hooks changed.
+
+## PR4: Submit a review
+
+The review tab sends a single action on explicit submission. GitHub receives
+the displayed head SHA for new comments and verdicts. Retract looks up the
+signed-in user's latest active verdict and requests dismissal. Writes never
+follow redirects. `docs/src/git.md` describes the controls and permissions.
+
+## PR5: Author actions and reviewers
+
+The tab confirms every change before sending it. Merge and squash use the
+reviewed head SHA. Only draft changes use GitHub GraphQL. The reviewer picker
+adds requests without removing existing reviewers. `crates/picker/src/picker.rs`
+lets delegates opt into checkboxes and plain-click toggling (+9/−2 production
+lines, +14 test lines). Other pickers keep
+their existing click behavior. `Cargo.lock` records the picker dependency and
+`docs/src/git.md` describes the actions.
+
+## PR6: Your pull requests
+
+Each section puts the signed-in author's rows first. When the repository has
+more pages, the loader also queries by author. On later refreshes the two
+requests run in parallel when a slot is free. GitHub Search omits the head
+SHA, so rows from Search alone have no checks chip. Visible rows load reviewers
+through the same four slots as checks. A refresh reuses up to 100 summaries
+for the same login, pull request number and `updated_at`. No upstream hooks
+changed.
+
+## PR7: GitLab merge requests
+
+`crates/git_hosting_providers/src/providers.rs` loads `gitlab_pull_requests`.
+`crates/git_hosting_providers/src/providers/gitlab.rs` opts into the pull request
+hook (+4 lines). GitLab uses the same response limits and timeouts as GitHub, rejects all
+redirects and never reads `GITHUB_TOKEN`. The panel uses registered providers
+first, then infers self-hosted instances from hostnames containing `gitlab`.
+Configure a provider for other hostnames or custom ports. Nested namespaces
+form one encoded project ID. `docs/src/git.md` explains how GitLab approvals
+and notes differ from GitHub reviews.
+
+## PR8: Workspace accounts
+
+The panel lists logins by origin in the scoped key-value store. A single PR2a
+login remains the default for workspaces without a selection. Saved workspaces
+bind each origin to a login by workspace database ID. Temporary workspaces
+keep the selection in memory. The panel caches up to 32 origins. Tokens stay
+in the credentials provider under the same origin and login keys as before.
+`docs/src/git.md` describes the account menu and the effect on open tabs.

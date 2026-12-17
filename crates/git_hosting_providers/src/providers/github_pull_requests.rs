@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures::{AsyncReadExt, try_join};
 use git::{
     GitHostingProvider, Oid, ParsedGitRemote, PullRequest,
@@ -18,12 +19,13 @@ use git::{
 use gpui::SharedString;
 use http_client::{
     AsyncBody, HttpClient, HttpRequestExt, RedirectPolicy, Request, StatusCode as HttpStatus,
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, Method, header},
 };
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
 };
+use serde_json::{Value, json};
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -34,10 +36,11 @@ const MAX_ERROR_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct GithubApi<'a> {
+pub(super) struct Api<'a> {
     client: &'a dyn HttpClient,
     host: String,
-    base: Url,
+    pub(super) base: Url,
+    github: bool,
     authorization: Option<HeaderValue>,
 }
 
@@ -54,6 +57,8 @@ impl Github {
         ensure!(
             (instance.scheme() == "https" || (instance.scheme() == "http" && loopback))
                 && instance.has_host()
+                && instance.query().is_none()
+                && instance.fragment().is_none()
                 && instance.username().is_empty()
                 && instance.password().is_none(),
             "Invalid GitHub instance URL"
@@ -62,8 +67,24 @@ impl Github {
     }
 }
 
-impl<'a> GithubApi<'a> {
-    fn new(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
+impl<'a> Api<'a> {
+    pub(super) fn gitlab(
+        provider: &super::Gitlab,
+        token: Option<&str>,
+        client: &'a dyn HttpClient,
+    ) -> Result<Self> {
+        let instance = provider.base_url();
+        Github::validate_pull_request_base_url(&instance).context("Invalid GitLab instance URL")?;
+        ensure!(instance.scheme() == "https", "Invalid GitLab instance URL");
+        let mut base = instance.clone();
+        base.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid GitLab instance URL"))?
+            .pop_if_empty()
+            .extend(["api", "v4", ""]);
+        Self::new(client, instance, base, token, false)
+    }
+
+    fn github(provider: &Github, token: Option<&str>, client: &'a dyn HttpClient) -> Result<Self> {
         let instance = provider.base_url();
         Github::validate_pull_request_base_url(&instance)?;
         let public = instance.scheme() == "https"
@@ -82,8 +103,18 @@ impl<'a> GithubApi<'a> {
         } else {
             None
         };
+        Self::new(client, instance, base, token.or(fallback.as_deref()), true)
+    }
+
+    fn new(
+        client: &'a dyn HttpClient,
+        instance: Url,
+        base: Url,
+        token: Option<&str>,
+        github: bool,
+    ) -> Result<Self> {
         let authorization = token
-            .or(fallback.as_deref())
+            .filter(|token| !token.trim().is_empty())
             .map(|token| {
                 let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
                 value.set_sensitive(true);
@@ -92,6 +123,7 @@ impl<'a> GithubApi<'a> {
             .transpose()?;
         Ok(Self {
             client,
+            github,
             host: instance.authority().to_owned(),
             base,
             authorization,
@@ -114,12 +146,13 @@ impl<'a> GithubApi<'a> {
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.path().starts_with(self.base.path()),
-            "Refusing a URL outside the GitHub API base"
+            "Refusing a URL outside the {} API base",
+            if self.github { "GitHub" } else { "GitLab" }
         );
         Ok(())
     }
 
-    async fn get<T: DeserializeOwned>(
+    pub(super) async fn get<T: DeserializeOwned>(
         &self,
         endpoint: &Url,
         cursor: Option<&PageCursor>,
@@ -137,7 +170,14 @@ impl<'a> GithubApi<'a> {
             let mut request = Request::get(url.as_str())
                 .follow_redirects(RedirectPolicy::NoFollow)
                 .timeout(REQUEST_TIMEOUT)
-                .header(header::ACCEPT, "application/vnd.github+json");
+                .header(
+                    header::ACCEPT,
+                    if self.github {
+                        "application/vnd.github+json"
+                    } else {
+                        "application/json"
+                    },
+                );
             if let Some(authorization) = &self.authorization {
                 request = request.header(header::AUTHORIZATION, authorization);
             }
@@ -152,6 +192,7 @@ impl<'a> GithubApi<'a> {
             ) {
                 break response.into_parts();
             }
+            ensure!(self.github, "Refusing GitLab redirect");
             ensure!(redirects < MAX_REDIRECTS, "Too many GitHub redirects");
             let location = response
                 .headers()
@@ -177,11 +218,39 @@ impl<'a> GithubApi<'a> {
         }
         let bytes = read_body(body, &parts.headers, MAX_RESPONSE_BYTES).await?;
         let value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("Invalid GitHub response for {}", url.path()))?;
+            .with_context(|| format!("Invalid response for {}", url.path()))?;
         Ok((value, parts.headers, url))
     }
 
-    async fn page<T: DeserializeOwned>(
+    pub(super) async fn write(&self, method: Method, url: Url, body: Value) -> Result<Value> {
+        self.validate_url(&url)?;
+        let request = Request::builder()
+            .method(method)
+            .uri(url.as_str())
+            .follow_redirects(RedirectPolicy::NoFollow)
+            .timeout(REQUEST_TIMEOUT)
+            .header(
+                header::AUTHORIZATION,
+                self.authorization
+                    .as_ref()
+                    .context("Connect an account first")?,
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(AsyncBody::from(serde_json::to_vec(&body)?))?;
+        let (parts, body) = self.client.send(request).await?.into_parts();
+        if !parts.status.is_success() {
+            return Err(
+                response_error(&self.host, parts.status, &parts.headers, false, body).await,
+            );
+        }
+        let bytes = read_body(body, &parts.headers, MAX_RESPONSE_BYTES).await?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub(super) async fn page<T: DeserializeOwned>(
         &self,
         endpoint: &Url,
         cursor: Option<&PageCursor>,
@@ -306,7 +375,7 @@ async fn response_error(
         Err(error) => return error,
     };
     let Ok(ErrorBody { message }) = serde_json::from_slice(&bytes) else {
-        return anyhow::anyhow!("GitHub request to {host} failed ({status})");
+        return anyhow::anyhow!("Request to {host} failed ({status})");
     };
     if status == HttpStatus::FORBIDDEN
         && message
@@ -315,7 +384,7 @@ async fn response_error(
     {
         return rate_limit_error(host, headers);
     }
-    anyhow::anyhow!("GitHub request to {host} failed ({status}): {message}")
+    anyhow::anyhow!("Request to {host} failed ({status}): {message}")
 }
 
 fn rate_limit_error(host: &str, headers: &HeaderMap) -> anyhow::Error {
@@ -406,7 +475,7 @@ impl PullRequestHost for Github {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<Page<PullRequestSummary>> {
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let state = match filter.state {
             StateFilter::Open => "open",
             StateFilter::Closed => "closed",
@@ -477,6 +546,7 @@ impl PullRequestHost for Github {
         #[derive(Deserialize)]
         struct Detail {
             number: u32,
+            node_id: Option<SharedString>,
             html_url: String,
             title: SharedString,
             user: Option<User>,
@@ -496,7 +566,7 @@ impl PullRequestHost for Github {
             deletions: Option<u32>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}"))?;
         let (detail, _, _) = api.get::<Detail>(&endpoint, None).await?;
         let head = detail.head.context("Missing pull request head")?;
@@ -516,10 +586,12 @@ impl PullRequestHost for Github {
         .summary()?;
         Ok(PullRequestDetail {
             summary,
+            node_id: detail.node_id,
             source_branch: head.r#ref,
             target_branch: detail.base.r#ref,
             head_sha,
             base_sha: detail.base.sha,
+            start_sha: None,
             body: detail.body.unwrap_or_default(),
             created_at: detail.created_at,
             mergeable: detail.mergeable,
@@ -530,6 +602,231 @@ impl PullRequestHost for Github {
                 .zip(detail.deletions)
                 .map(|(added, deleted)| DiffStat { added, deleted }),
         })
+    }
+
+    async fn reviewer_candidates(
+        &self,
+        remote: &ParsedGitRemote,
+        cursor: Option<&PageCursor>,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<Page<ReviewerCandidate>> {
+        #[derive(Deserialize)]
+        struct Collaborator {
+            login: SharedString,
+            id: u64,
+        }
+        let api = Api::github(self, Some(token), client)?;
+        let url = api.repository(remote, "collaborators?per_page=100")?;
+        let (users, next_page) = api.page::<Vec<Collaborator>>(&url, cursor).await?;
+        let items = users
+            .into_iter()
+            .map(|user| ReviewerCandidate {
+                login: user.login,
+                id: user.id,
+            })
+            .collect();
+        Ok(Page { items, next_page })
+    }
+
+    async fn submit_review(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        action: &ReviewAction,
+        body: &str,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<()> {
+        ensure!(!token.trim().is_empty(), "Connect an account first");
+        let api = Api::github(self, Some(token), client)?;
+        let number = detail.summary.pull_request.number;
+        let commit = detail.head_sha.to_string();
+        let (method, path, data) = match action {
+            ReviewAction::Merge { squash } => (
+                Method::PUT,
+                "merge".into(),
+                json!({"sha":commit,"merge_method":if *squash {"squash"} else {"merge"}}),
+            ),
+            ReviewAction::Reopen | ReviewAction::Close => (
+                Method::PATCH,
+                String::new(),
+                json!({"state":if matches!(action, ReviewAction::Close) {"closed"} else {"open"}}),
+            ),
+            ReviewAction::RequestReviewers(users) => (
+                Method::POST,
+                "requested_reviewers".into(),
+                json!({"reviewers":users.iter().map(|user|&user.login).collect::<Vec<_>>()}),
+            ),
+            ReviewAction::SetDraft(draft) => {
+                let id = detail
+                    .node_id
+                    .as_ref()
+                    .context("Missing GitHub pull request ID")?;
+                let mutation = if *draft {
+                    "convertPullRequestToDraft"
+                } else {
+                    "markPullRequestReadyForReview"
+                };
+                let query = format!(
+                    "mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft }} }} }}"
+                );
+                // Enterprise GraphQL is /api/graphql, outside the REST /api/v3/ prefix.
+                let mut api = api;
+                api.base = api.base.join("../")?;
+                let result = api
+                    .write(
+                        Method::POST,
+                        api.base.join("graphql")?,
+                        json!({"query":query,"variables":{"id":id}}),
+                    )
+                    .await?;
+                ensure!(
+                    result["data"][mutation]["pullRequest"]["isDraft"] == *draft,
+                    "{}",
+                    result["errors"][0]["message"]
+                        .as_str()
+                        .unwrap_or("GitHub could not update draft status")
+                );
+                return Ok(());
+            }
+            ReviewAction::Reply(thread) => (
+                Method::POST,
+                format!("comments/{}/replies", thread.parse::<u64>()?),
+                json!({"body":body}),
+            ),
+            ReviewAction::Comment {
+                path, line, side, ..
+            } => {
+                let side = if *side == DiffSide::Left {
+                    "LEFT"
+                } else {
+                    "RIGHT"
+                };
+                (
+                    Method::POST,
+                    "comments".into(),
+                    json!({"body":body,"path":path.as_unix_str(),"line":line,"side":side,"commit_id":commit}),
+                )
+            }
+            ReviewAction::Approve | ReviewAction::RequestChanges => {
+                let event = if matches!(action, ReviewAction::Approve) {
+                    "APPROVE"
+                } else {
+                    "REQUEST_CHANGES"
+                };
+                (
+                    Method::POST,
+                    "reviews".into(),
+                    json!({"body":body,"event":event,"commit_id":commit}),
+                )
+            }
+            ReviewAction::Retract => {
+                let login = self.authenticated_login(Some(token), client).await?;
+                let mut cursor = None;
+                let mut latest = None;
+                for _ in 0..50 {
+                    let page = self
+                        .reviews(remote, number, cursor.as_ref(), Some(token), client)
+                        .await?;
+                    for review in page.items {
+                        if review.author.as_ref() == Some(&login) {
+                            match review.state {
+                                ReviewState::Approved | ReviewState::ChangesRequested => {
+                                    latest = Some(review.id)
+                                }
+                                ReviewState::Dismissed => latest = None,
+                                _ => {}
+                            }
+                        }
+                    }
+                    cursor = page.next_page;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                ensure!(cursor.is_none(), "Too many reviews");
+                let id = latest.context("You have no active verdict to retract")?;
+                (
+                    Method::PUT,
+                    format!("reviews/{id}/dismissals"),
+                    json!({"message":"Review retracted by its author.","event":"DISMISS"}),
+                )
+            }
+        };
+        let url = api.repository(
+            remote,
+            format!("pulls/{number}/{path}").trim_end_matches('/'),
+        )?;
+        let result = api.write(method, url, data).await?;
+        if matches!(action, ReviewAction::Merge { .. }) {
+            ensure!(
+                result["merged"] == true,
+                "{}",
+                result["message"]
+                    .as_str()
+                    .unwrap_or("GitHub could not merge this pull request")
+            );
+        }
+        Ok(())
+    }
+
+    async fn merge_base(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<Oid> {
+        #[derive(Deserialize)]
+        struct Comparison {
+            merge_base_commit: HeadSha,
+        }
+        let api = Api::github(self, token, client)?;
+        let base = detail.base_sha.context("Missing target commit")?;
+        let url = api.repository(
+            remote,
+            &format!("compare/{base}...{}?per_page=1", detail.head_sha),
+        )?;
+        let (comparison, _, _) = api.get::<Comparison>(&url, None).await?;
+        comparison
+            .merge_base_commit
+            .sha
+            .context("Missing merge base")
+    }
+
+    async fn file_content(
+        &self,
+        remote: &ParsedGitRemote,
+        revision: Oid,
+        path: &RepoPath,
+        token: Option<&str>,
+        client: &dyn HttpClient,
+    ) -> Result<(Oid, String)> {
+        #[derive(Deserialize)]
+        struct Content {
+            sha: Oid,
+            encoding: String,
+            content: String,
+        }
+        let api = Api::github(self, token, client)?;
+        let mut url = api.repository(remote, "contents/")?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("Invalid API URL"))?
+            .pop_if_empty()
+            .extend(path.as_unix_str().split('/'));
+        url.query_pairs_mut()
+            .append_pair("ref", &revision.to_string());
+        let (file, _, _) = api.get::<Content>(&url, None).await?;
+        ensure!(
+            file.encoding == "base64",
+            "File too large for the GitHub contents API"
+        );
+        let bytes = STANDARD.decode(file.content.replace(['\r', '\n'], ""))?;
+        Ok((
+            file.sha,
+            String::from_utf8(bytes).context("Not a UTF-8 file")?,
+        ))
     }
 
     async fn pull_request_files(
@@ -551,7 +848,7 @@ impl PullRequestHost for Github {
             patch: Option<SharedString>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}/files?per_page=100"))?;
         let (files, next_page) = api.page::<Vec<File>>(&endpoint, cursor).await?;
         let mut items = Vec::with_capacity(files.len());
@@ -606,7 +903,7 @@ impl PullRequestHost for Github {
             side: Option<String>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}/comments?per_page=100"))?;
         let (comments, next_page) = api.page::<Vec<Comment>>(&endpoint, cursor).await?;
         let mut items = Vec::with_capacity(comments.len());
@@ -652,7 +949,7 @@ impl PullRequestHost for Github {
             submitted_at: Option<SharedString>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let endpoint = api.repository(remote, &format!("pulls/{number}/reviews?per_page=100"))?;
         let (reviews, next_page) = api.page::<Vec<GithubReview>>(&endpoint, cursor).await?;
         let mut items = Vec::with_capacity(reviews.len());
@@ -693,7 +990,7 @@ impl PullRequestHost for Github {
             teams: Vec<Team>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let endpoint = api.repository(
             remote,
             &format!("pulls/{number}/requested_reviewers?per_page=100"),
@@ -745,7 +1042,7 @@ impl PullRequestHost for Github {
             target_url: Option<String>,
         }
 
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let runs = api.repository(
             remote,
             &format!("commits/{head_sha}/check-runs?per_page=100"),
@@ -801,7 +1098,7 @@ impl PullRequestHost for Github {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<SharedString> {
-        let api = GithubApi::new(self, token, client)?;
+        let api = Api::github(self, token, client)?;
         let (user, _, _) = api.get::<User>(&api.base.join("user")?, None).await?;
         Ok(user.login)
     }
