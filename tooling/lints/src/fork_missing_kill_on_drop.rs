@@ -1,6 +1,7 @@
 use clippy_utils::diagnostics::span_lint;
-use clippy_utils::res::{MaybeQPath, MaybeResPath};
-use rustc_hir::{Expr, ExprKind, Node, StmtKind};
+use clippy_utils::res::{MaybeDef, MaybeQPath, MaybeResPath};
+use rustc_hir::intravisit::{Visitor, walk_expr};
+use rustc_hir::{Expr, ExprKind, LangItem, MatchSource, Node, StmtKind};
 use rustc_lint::{LateContext, LateLintPass};
 
 use crate::fork_scope::{ForkScope, is_async_command, is_inherent_method_on};
@@ -66,11 +67,15 @@ impl ForkMissingKillOnDrop {
         let mut pending = vec![receiver];
         let mut visited = Vec::new();
         while let Some(expr) = pending.pop() {
-            let expr = expr.peel_blocks().peel_borrows();
+            let expr = peel_blocks_and_borrows(expr);
             if visited.contains(&expr.hir_id) {
                 continue;
             }
             visited.push(expr.hir_id);
+            let types = cx.tcx.typeck(expr.hir_id.owner.def_id);
+            if types.expr_ty(expr).is_never() {
+                continue;
+            }
             let (base, setting) = builder_chain(cx, expr);
             if let Some(arg) = setting {
                 if !matches!(arg.kind, ExprKind::Lit(_)) {
@@ -84,30 +89,108 @@ impl ForkMissingKillOnDrop {
             }
 
             let types = cx.tcx.typeck(base.hir_id.owner.def_id);
+            if types.expr_ty(base).is_never() {
+                continue;
+            }
             let factory = match base.kind {
                 ExprKind::If(_, then_branch, Some(else_branch)) => {
                     pending.extend([then_branch, else_branch]);
+                    continue;
+                }
+                ExprKind::Match(scrutinee, _, MatchSource::TryDesugar(_)) => {
+                    if let ExprKind::Call(_, [inner]) = scrutinee.kind {
+                        pending.push(inner);
+                    } else {
+                        return true;
+                    }
                     continue;
                 }
                 ExprKind::Match(_, arms, _) => {
                     pending.extend(arms.iter().map(|arm| arm.body));
                     continue;
                 }
+                ExprKind::Call(callee, [arg])
+                    if is_lang_item_variant(cx, callee.res(types), LangItem::ResultOk)
+                        || is_lang_item_variant(cx, callee.res(types), LangItem::OptionSome) =>
+                {
+                    pending.push(arg);
+                    continue;
+                }
+                ExprKind::Call(callee, [_])
+                    if is_lang_item_variant(cx, callee.res(types), LangItem::ResultErr) =>
+                {
+                    continue;
+                }
+                ExprKind::Path(_)
+                    if is_lang_item_variant(cx, base.res(types), LangItem::OptionNone) =>
+                {
+                    continue;
+                }
                 ExprKind::Call(callee, _) => callee.res(types).opt_def_id(),
                 ExprKind::MethodCall(..) => types.type_dependent_def_id(base.hir_id),
-                _ => continue,
+                _ => return true,
             };
             if let Some(local) = factory.and_then(|id| id.as_local())
                 && let Some(body) = cx.tcx.hir_maybe_body_owned_by(local)
                 && self.0.includes(cx, body.value)
             {
                 pending.push(body.value);
+                pending.extend(collect_return_values(body.value));
             } else {
                 return true;
             }
         }
         false
     }
+}
+
+fn peel_blocks_and_borrows<'tcx>(mut expr: &'tcx Expr<'tcx>) -> &'tcx Expr<'tcx> {
+    loop {
+        let next = expr.peel_borrows();
+        if let ExprKind::Block(block, _) = next.kind
+            && !block.targeted_by_break
+            && let Some(tail) = block.expr
+        {
+            expr = tail;
+            continue;
+        }
+        if next.hir_id == expr.hir_id {
+            return next;
+        }
+        expr = next;
+    }
+}
+
+fn is_lang_item_variant(cx: &LateContext<'_>, res: rustc_hir::def::Res, item: LangItem) -> bool {
+    res.opt_def_id()
+        .is_some_and(|id| clippy_utils::is_lang_item_or_ctor(cx, id, item))
+}
+
+fn collect_return_values<'tcx>(body: &'tcx Expr<'tcx>) -> Vec<&'tcx Expr<'tcx>> {
+    struct ReturnCollector<'tcx> {
+        values: Vec<&'tcx Expr<'tcx>>,
+    }
+
+    impl<'tcx> Visitor<'tcx> for ReturnCollector<'tcx> {
+        type NestedFilter = rustc_hir::intravisit::nested_filter::None;
+
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            match expr.kind {
+                ExprKind::Ret(Some(value)) => self.values.push(value),
+                ExprKind::Closure(..) => return,
+                ExprKind::Match(scrutinee, _, MatchSource::TryDesugar(_)) => {
+                    self.visit_expr(scrutinee);
+                    return;
+                }
+                _ => {}
+            }
+            walk_expr(self, expr);
+        }
+    }
+
+    let mut collector = ReturnCollector { values: Vec::new() };
+    collector.visit_expr(body);
+    collector.values
 }
 
 fn builder_chain<'tcx>(
@@ -128,7 +211,7 @@ fn builder_chain<'tcx>(
         {
             setting = Some(arg);
         }
-        expr = receiver.peel_borrows();
+        expr = peel_blocks_and_borrows(receiver);
     }
     (expr, setting)
 }

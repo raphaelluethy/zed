@@ -2,7 +2,7 @@ use clippy_utils::diagnostics::span_lint_and_help;
 use rustc_hir::{Expr, ExprKind};
 use rustc_lint::{LateContext, LateLintPass};
 
-use crate::fork_scope::{ForkScope, is_async_command};
+use crate::fork_scope::{ForkScope, is_async_command, is_inherent_method_on};
 
 rustc_session::declare_lint! {
     /// ### What it does
@@ -67,13 +67,11 @@ impl<'tcx> LateLintPass<'tcx> for ForkUnboundedRead {
             }
             "output" | "wait_with_output" => {
                 is_async_command(cx, function)
-                    || (origin.as_str() == "async_process"
-                        && receiver_type
-                            .is_some_and(|ty| cx.tcx.item_name(ty.did()).as_str() == "Child"))
+                    || (matches!(origin.as_str(), "async_process" | "util")
+                        && is_inherent_method_on(cx, function, "Child"))
                     || matches!(
                         path.as_str(),
                         "std::process::Command::output"
-                            | "util::command::darwin::Child::output"
                             | "std::process::Child::wait_with_output"
                             | "tokio::process::Child::wait_with_output"
                     )

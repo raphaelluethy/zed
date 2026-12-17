@@ -46,10 +46,12 @@ and block later commands.
   index uses `run_mutation_bounded`.
 
 The last setter on a builder chain or straight-line local binding wins. The lint
-follows commands returned by local fork factories and checks each branch of an
-`if` or `match` that builds a command. It skips parameters of unknown origin and
-synchronous `std` commands. It does not track conditional changes to a command
-after construction.
+follows commands returned by local fork factories, including `?` on fallible
+factories, `Ok`/`Some` values and every `return` path, and checks each branch of
+an `if` or `match` that builds a command. It skips diverging branches, parameters
+of unknown origin and synchronous `std` commands, and treats unknown expressions
+such as dereferences and struct fields as unconfigured. It does not track
+conditional changes to a command after construction.
 
 ## Verification
 

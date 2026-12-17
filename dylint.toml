@@ -23,6 +23,7 @@ fork_paths = [
     "crates/file_finder/src/detached.rs",
     "crates/git/src/pull_requests.rs",
     "crates/git_hosting_providers/src/providers/github_pull_requests.rs",
+    "crates/git_hosting_providers/src/providers/gitlab_pull_requests.rs",
     "crates/git_ui/src/commit_view/compare_commits.rs",
     "crates/git_ui/src/conflict_resolution.rs",
     "crates/git_ui/src/conflict_resolution/merge_editor.rs",

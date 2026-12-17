@@ -13,3 +13,15 @@ impl Command {
     pub fn spawn(&mut self) {}
     pub fn status(&mut self) {}
 }
+
+pub fn fallible_command() -> Result<Command, ()> {
+    Ok(Command::new())
+}
+
+pub struct Child;
+
+impl Child {
+    pub fn output(self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

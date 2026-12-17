@@ -1,5 +1,9 @@
+// aux-build:async_process.rs
+// aux-build:util.rs
 // compile-flags: --test
 #![allow(dead_code)]
+extern crate async_process;
+extern crate util;
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -12,6 +16,8 @@ fn unbounded(mut file: File) -> std::io::Result<()> {
     file.read_to_end(&mut Vec::new())?;
     Read::read_to_string(&mut file, &mut String::new())?;
     fs::read("config")?;
+    util::command::Child.output()?;
+    async_process::Child.output()?;
     Ok(())
 }
 

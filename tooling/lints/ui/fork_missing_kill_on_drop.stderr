@@ -35,5 +35,53 @@ error: fork subprocess launched without an explicit kill_on_drop(true) or kill_o
 LL |     GitBinary::output_bounded(&mut Command::new(), 1, 2);
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: aborting due to 5 previous errors
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:27:5
+   |
+LL |     fallible_unconfigured()?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:28:5
+   |
+LL |     async_process::fallible_command()?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:29:5
+   |
+LL |     fallible_early_unconfigured(condition)?.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:30:5
+   |
+LL |     early_unconfigured(condition).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:31:5
+   |
+LL |     returns_unconfigured(condition).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:34:5
+   |
+LL |     (*command_ref).spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:38:5
+   |
+LL |     holder.command.spawn();
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: fork subprocess launched without an explicit kill_on_drop(true) or kill_on_drop(false)
+  --> $DIR/fork_missing_kill_on_drop.rs:45:5
+   |
+LL |     labeled.spawn();
+   |     ^^^^^^^^^^^^^^^
+
+error: aborting due to 13 previous errors
 
