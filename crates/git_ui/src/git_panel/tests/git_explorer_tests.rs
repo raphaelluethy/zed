@@ -49,6 +49,7 @@ async fn explorer_actions_leave_hidden_changes_alone(cx: &mut TestAppContext) {
     let cx = &mut cx;
     cx.update(|_, cx| load_default_and_vim_keymaps(cx));
     let explorer = open_explorer(&workspace, &panel, cx);
+    cx.dispatch_action(FocusChanges);
     cx.update(|window, cx| {
         assert!(explorer.focus_handle(cx).is_focused(window));
         assert_eq!(panel.read(cx).effective_file_rows().len(), 1);
@@ -285,6 +286,24 @@ async fn explorer_reapplies_filter_on_repository_switch(cx: &mut TestAppContext)
         explorer.read_with(cx, |explorer, _| explorer.selection_for_test()),
         Some((0, "topic-second".into()))
     );
+
+    project.update(cx, |project, cx| {
+        let id = project
+            .worktrees(cx)
+            .next()
+            .expect("worktree")
+            .read(cx)
+            .id();
+        project.remove_worktree(id, cx);
+    });
+    draw_panel_frames(cx);
+    assert!(rows(cx).is_empty());
+    cx.dispatch_action(menu::Cancel);
+    draw_panel_frames(cx);
+    cx.update(|window, cx| assert!(explorer.focus_handle(cx).is_focused(window)));
+    cx.dispatch_action(menu::Cancel);
+    draw_panel_frames(cx);
+    cx.update(|window, cx| assert!(!explorer.focus_handle(cx).contains_focused(window, cx)));
 }
 
 #[gpui::test]

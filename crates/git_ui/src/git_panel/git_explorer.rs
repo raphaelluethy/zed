@@ -257,6 +257,7 @@ impl GitExplorer {
             self.stashes = Arc::default();
             self.dirty = false;
             self.filter_dirty = false;
+            self.filtered = false;
             return;
         };
         self.dirty = self.rows.is_empty()
@@ -489,7 +490,6 @@ impl GitExplorer {
         let sha = row.sha.clone();
         let stash_index = row.stash_index;
         let store = project.git_store().clone();
-        let collab = project.is_via_collab();
         let id = repository.read(cx).id;
         if Some(id) != self.repository {
             return;
@@ -516,8 +516,12 @@ impl GitExplorer {
                     .log_err();
             }
             Target::Worktree(path) => {
+                let project = self.project.read(cx);
                 let repository = repository.read(cx);
-                if !collab
+                if !project.is_via_collab()
+                    && !project
+                        .visible_worktrees(cx)
+                        .any(|worktree| worktree.read(cx).abs_path().as_ref() == path)
                     && let Some(worktree) = repository
                         .linked_worktrees
                         .iter()
@@ -668,6 +672,7 @@ impl Render for GitExplorer {
                 this.activate(this.selected, window, cx)
             }))
             // GitPanel handles these against the Changes selection even when its list is hidden.
+            .on_action(|_: &FocusChanges, _, _| {})
             .on_action(|_: &menu::SecondaryConfirm, _, _| {})
             .on_action(|_: &ViewFile, _, _| {})
             .on_action(|_: &git::FileHistory, _, _| {})
