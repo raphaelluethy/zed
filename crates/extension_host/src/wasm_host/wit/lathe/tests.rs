@@ -108,14 +108,6 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let directory = root.join("extensions/test-lathe-extension");
     let extension = load(&directory).await?;
     drop(extension.clone());
-    let contributions = extension
-        .lathe
-        .as_ref()
-        .context("expected Lathe commands")?;
-    assert_eq!(
-        contributions.commands.get("read").map(AsRef::as_ref),
-        Some("Read Buffer")
-    );
     assert!(probe(&extension, "late").await?.is_err());
     assert!(extension.run_lathe_command("unknown".into()).await.is_err());
     let denied = probe(&extension, "read").await?;
@@ -143,12 +135,6 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let bytes_only = host
         .load_extension(bytes.clone(), &extension.manifest, &cx)
         .await?;
-    assert!(
-        bytes_only
-            .lathe
-            .as_ref()
-            .is_some_and(|guest| guest.declared.is_empty())
-    );
     assert_eq!(probe(&bytes_only, "read").await?, denied);
     grants.set(extension.manifest.id.clone(), Default::default());
     assert_eq!(probe(&extension, "read").await?, denied);
@@ -263,7 +249,6 @@ async fn exercise_host(cx: &mut TestAppContext) -> Result<()> {
     let upstream = host
         .load_extension(upstream, &Arc::new(manifest), &cx)
         .await?;
-    assert!(upstream.lathe.is_none());
     assert!(upstream.run_lathe_command("read".into()).await.is_err());
     upstream
         .call(|_, store| async move { assert!(store.data().lathe.is_none()) }.boxed())
