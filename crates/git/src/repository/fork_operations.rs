@@ -1,7 +1,6 @@
 use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
-const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +18,17 @@ pub struct ConflictStages {
     /// Index stage 3 (the replayed commit during a rebase).
     pub theirs: Option<Vec<u8>>,
     pub is_binary: bool,
+    pub uses_binary_merge: bool,
+}
+
+impl ConflictStages {
+    pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+    pub fn is_binary_stage(bytes: &[u8]) -> bool {
+        let (bom, content) = decode_byte_header(bytes);
+        content == ByteContent::Binary
+            || (bom.is_none() && content == ByteContent::Unknown && is_binary_content(bytes))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -305,7 +315,7 @@ impl ForkGitOperations for RealGitRepository {
     }
 
     fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
-        self.load_conflict_stages_with_limit(path, MAX_CONFLICT_STAGE_BYTES)
+        self.load_conflict_stages_with_limit(path, ConflictStages::MAX_BYTES)
             .boxed()
     }
 
@@ -513,7 +523,18 @@ impl RealGitRepository {
                 limit_bytes,
             };
             let path_argument = format!("--path={}", path.as_unix_str());
-            for (stage, object) in git.unmerged_objects(&path).await? {
+            let check_merge = ["check-attr", "-z", "merge", "--", path.as_unix_str()];
+            let (objects, attributes) = futures::join!(
+                git.unmerged_objects(&path),
+                git.run_cancellable(&check_merge)
+            );
+            stages.uses_binary_merge = attributes
+                .with_context(|| format!("git check-attr merge failed for {path:?}"))
+                .log_err()
+                .is_some_and(|output| {
+                    matches!(output.split('\0').nth(2), Some("unset" | "binary"))
+                });
+            for (stage, object) in objects? {
                 let Some(object) = object else { continue };
                 let slot = match stage {
                     1 => &mut stages.base,
@@ -577,11 +598,7 @@ impl RealGitRepository {
                     "git cat-file failed for {path:?} ({status}): {}",
                     String::from_utf8_lossy(&diagnostic)
                 );
-                let (bom, content) = decode_byte_header(&bytes);
-                stages.is_binary |= content == ByteContent::Binary
-                    || (bom.is_none()
-                        && content == ByteContent::Unknown
-                        && is_binary_content(&bytes));
+                stages.is_binary |= ConflictStages::is_binary_stage(&bytes);
                 *slot = Some(bytes);
             }
             Ok(stages)

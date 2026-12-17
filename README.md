@@ -82,7 +82,8 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Start and finish Git Flow features, releases and hotfixes from the command palette, with **Undo**.
 - Back up files you discard in the Git Panel and restore them with **Undo** (off by default; turn on **Stash Before Discard** in the Settings Editor).
 - Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
-- Pick a side for each conflict in a text file, with both versions shown next to the result.
+- Jump between conflicts and pick a side for each one. Compare both versions with the result using word-level diffs and an optional base pane.
+- Merge text files marked `-merge` even when Git leaves no conflict markers, or [use ved as Git's external merge tool](./docs/src/git.md#use-ved-as-gits-merge-tool-external-merge-tool).
 - [Review edits that external agents write to disk](./docs/src/ai/agent-panel.md#review-external-agent-edits-review-external-agent-edits) with **Keep** and **Reject** (off by default; turn on **Review External Agent Edits** in the Settings Editor).
 
 ![Zed screenshot](./assets/readme/screenshot.png)

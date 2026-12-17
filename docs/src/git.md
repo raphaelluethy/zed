@@ -320,6 +320,24 @@ Click a button to resolve that conflict. The conflict markers are removed and re
 
 > **Tip:** For complex conflicts that need manual editing, you can edit the file directly. Remove the conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) and keep the content you want.
 
+### Use ved as Git's merge tool {#external-merge-tool}
+
+To open the local merge editor from `git mergetool`, add this to your Git config:
+
+```ini
+[merge]
+    tool = ved
+[mergetool "ved"]
+    cmd = zed --merge \"$REMOTE\" \"$LOCAL\" \"$BASE\" \"$MERGED\"
+    trustExitCode = true
+```
+
+All four paths must name local files. Save any edits to `MERGED` before starting. The editor reads `LOCAL` as Ours, `REMOTE` as Theirs and `BASE` as the common ancestor. It uses `MERGED`'s encoding and rejects binary files and inputs over 32 MiB (the three stages together, `MERGED` separately).
+
+If `MERGED` contains conflict markers, the editor uses those regions. Otherwise, it compares each side with `BASE`. An empty `MERGED` starts with clean changes applied and markers around conflicts. The editor preserves any supplied text, even whitespace. You can toggle one-sided changes or reset the checkboxes to their opening state. Editing a region by hand takes it out of subsequent checkbox edits.
+
+**Save Result before closing the merge tab**, even if you want to keep Ours unchanged. The command waits for the tab to close and exits with status 1 if you never saved, discarded changes, left unsaved edits or markers, or encountered a disk conflict. Invalid inputs and interrupted connections also return status 1. Git decides whether to stage the result.
+
 ## Stashing
 
 Git stash allows you to temporarily save your uncommitted changes and revert your working directory to a clean state. This is particularly useful when you need to quickly switch branches or pull updates without committing incomplete work.
