@@ -150,6 +150,8 @@ for working bytes and `git show <ref>^:<path>` for staged bytes.
 Recover promptly: on the first discard of a session, Zed removes backups
 older than seven days under `refs/zed/discard/<worktree-hash>/` if it can
 lock the worktree exclusively. Each active session holds a shared lock.
+Dropping an entry or a partial undo restarts the seven days. If Git cannot
+refresh the date, Zed warns that the clock still runs from the discard.
 Normal undo and eviction release refs by expected commit ID. Closing a
 repository or quitting batches deletions with `git update-ref --stdin`.
 One missing or moved ref aborts the entire deletion batch, leaving the

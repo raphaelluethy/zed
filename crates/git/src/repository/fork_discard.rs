@@ -80,8 +80,47 @@ impl DiscardBackup {
         &self.reference
     }
 
-    pub fn keep_for_recovery(&self) {
+    pub async fn keep_for_recovery(&self) -> Result<()> {
         self.keep.store(true, Ordering::Release);
+        let git = self.git.clone();
+        let reference = self.reference.clone();
+        let original = self.commit.to_string();
+        let result = self
+            .git
+            .executor
+            .spawn(async move {
+                let commit = git
+                    .run_raw(&["--no-replace-objects", "cat-file", "commit", &original])
+                    .await?;
+                let (headers, message) = commit
+                    .split_once("\n\n")
+                    .context("Missing backup message")?;
+                let mut headers = headers.lines();
+                let tree = headers
+                    .next()
+                    .and_then(|line| line.strip_prefix("tree "))
+                    .context("Missing backup tree")?;
+                let parents = headers.filter_map(|line| line.strip_prefix("parent "));
+                let refreshed = git.discard_commit(tree, parents, message).await?;
+                git.run(&[
+                    "update-ref",
+                    "--no-deref",
+                    &reference,
+                    &refreshed,
+                    &original,
+                ])
+                .await?;
+                anyhow::Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            log::error!("Failed to refresh {}: {error:#}", self.reference);
+            bail!(
+                "Could not refresh the recovery date for {}. The seven days count from the original discard",
+                self.reference
+            );
+        }
+        Ok(())
     }
 
     pub fn kept_for_recovery(&self) -> bool {
@@ -171,20 +210,12 @@ impl DiscardBackup {
         git.index_file_path = Some(temporary.path().join("index"));
         let staged = git.discard_tree(&initial_index).await?;
         let parent = git
-            .run(&["commit-tree", &staged, "-m", "Zed discard index"])
+            .discard_commit(&staged, [], "Zed discard index\n")
             .await?;
-        ensure_revision_is_not_an_option(&parent)?;
         let tree = git.discard_tree(&before).await?;
         git.index_file_path = None;
         let commit = git
-            .run(&[
-                "commit-tree",
-                &tree,
-                "-p",
-                &parent,
-                "-m",
-                "Zed discard backup",
-            ])
+            .discard_commit(&tree, [parent.as_str()], "Zed discard backup\n")
             .await?;
         let oid = commit.parse()?;
         let mut metadata = HashMap::default();
@@ -200,7 +231,6 @@ impl DiscardBackup {
             ensure!(git.undo_head().await? == *tip, "HEAD changed during backup");
         }
         let reference = format!("{}/{}", git.discard_prefix()?, Uuid::new_v4());
-        ensure_revision_is_not_an_option(&commit)?;
         git.run(&["update-ref", "--no-deref", &reference, &commit, ""])
             .await?;
         Ok(Self {
@@ -355,7 +385,7 @@ impl DiscardBackup {
             metadata.insert(path, fs::symlink_metadata(git.checked_file(path)?)?);
         }
         check().await?;
-        self.keep_for_recovery();
+        self.keep.store(true, Ordering::Release);
         let result: Result<()> = async {
             for chunk in staged.chunks(128) {
                 // Unlike --index-info, --cacheinfo rejects a staged file that
@@ -402,12 +432,15 @@ impl DiscardBackup {
             Ok(())
         }
         .await;
-        result.map_err(|error| {
-            anyhow!(
+        if let Err(error) = result {
+            if let Err(warning) = self.keep_for_recovery().await {
+                bail!("Undo stopped partway: {error:#}. {warning}");
+            }
+            bail!(
                 "Undo stopped partway: {error:#}. Backup kept at {}",
                 self.reference
-            )
-        })?;
+            );
+        }
         self.keep.store(false, Ordering::Release);
         Ok(())
     }
@@ -582,9 +615,27 @@ impl GitBinary {
         Ok(prepared)
     }
 
+    async fn discard_commit<'a>(
+        &self,
+        tree: &str,
+        parents: impl IntoIterator<Item = &'a str>,
+        message: &str,
+    ) -> Result<String> {
+        let mut args = vec!["commit-tree", tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        let commit = self.discard_input(&args, message.as_bytes()).await?;
+        ensure_revision_is_not_an_option(&commit)?;
+        Ok(commit)
+    }
+
     async fn discard_input(&self, args: &[&str], input: &[u8]) -> Result<String> {
         let mut child = self
             .build_command(args)
+            // The sweep measures retention from commit-tree's timestamp.
+            .env_remove("GIT_COMMITTER_DATE")
+            .env_remove("GIT_AUTHOR_DATE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

@@ -7,7 +7,7 @@ use project::git_store::{
     fork_undo::{DiscardRefusal, RecordedOperation, UndoId},
 };
 use util::ResultExt as _;
-use workspace::Workspace;
+use workspace::{Workspace, notifications::DetachAndPromptErr};
 
 actions!(
     git,
@@ -112,10 +112,18 @@ fn undo(
             .update(cx, |workspace, cx| {
                 let toast = StatusToast::new(message, cx, |toast, _| {
                     let Some(id) = refused else { return toast };
-                    toast.action("Drop Undo Entry", move |_, cx| {
-                        repository
+                    toast.action("Drop Undo Entry", move |window, cx| {
+                        if let Some(task) = repository
                             .update(cx, |repository, cx| repository.drop_discard_undo(id, cx))
-                            .log_err();
+                            .log_err()
+                        {
+                            task.detach_and_prompt_err(
+                                "Discard backup warning",
+                                window,
+                                cx,
+                                |_, _, _| None,
+                            );
+                        }
                     })
                 });
                 workspace.toggle_status_toast(toast, cx);

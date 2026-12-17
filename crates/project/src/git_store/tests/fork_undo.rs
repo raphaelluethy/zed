@@ -219,6 +219,53 @@ async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) 
     assert_eq!(git(path, &refs).await, reference);
 }
 
+#[gpui::test]
+async fn drop_discard_warns_when_recovery_date_cannot_be_refreshed(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    std::fs::write(path.join("file"), "raw").expect("write");
+    let id = record(
+        &repository,
+        RecordedOperation::Discard(DiscardPaths {
+            untracked: vec![repo_path("file")],
+            ..Default::default()
+        }),
+        cx,
+    )
+    .await
+    .undo
+    .await
+    .expect("undo ID");
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty());
+    let original = git(path, &["rev-parse", &reference]).await;
+    let lock = path.join(".git").join(format!("{reference}.lock"));
+    std::fs::write(&lock, "").expect("block ref update");
+    let error = repository
+        .update(cx, |repository, cx| repository.drop_discard_undo(id, cx))
+        .await
+        .expect_err("locked ref");
+    std::fs::remove_file(lock).expect("unlock");
+    let warning = format!("{error:#}");
+    assert!(
+        warning.contains("seven days count from the original discard"),
+        "{warning}"
+    );
+    assert!(warning.contains(&reference));
+    assert!(
+        undo(&repository, cx)
+            .await
+            .expect_err("popped")
+            .to_string()
+            .contains("Nothing to undo")
+    );
+    assert_eq!(git(path, &["rev-parse", &reference]).await, original);
+}
+
 #[cfg(unix)]
 #[gpui::test]
 async fn discard_stops_if_selection_changes_before_checkout(cx: &mut TestAppContext) {

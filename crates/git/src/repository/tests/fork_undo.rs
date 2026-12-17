@@ -135,6 +135,26 @@ async fn discard_backup_preserves_raw_bytes_and_staging_without_touching_stashes
         .expect("backup");
     let reference = backup.reference().to_owned();
     assert!(reference.starts_with("refs/zed/discard/"));
+    let snapshot = git_command_output(path, ["show", "-s", "--format=%T %P %B", &reference]);
+    let original = git_command_output(path, ["rev-parse", &reference]);
+    backup.keep_for_recovery().await.expect("retain");
+    assert_eq!(
+        git_command_output(path, ["show", "-s", "--format=%T %P %B", &reference]),
+        snapshot
+    );
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    for revision in [reference.clone(), format!("{reference}^"), original] {
+        let dates = git_command_output(path, ["show", "-s", "--format=%at %ct", &revision]);
+        for date in dates.split_whitespace() {
+            assert!(
+                date.parse::<u64>().expect("timestamp").abs_diff(now) < 60,
+                "{dates}"
+            );
+        }
+    }
     drop(backup);
     git_command(path, ["gc", "--prune=now"]);
     assert_eq!(

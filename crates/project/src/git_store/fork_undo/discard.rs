@@ -39,30 +39,33 @@ impl Drop for UndoLog {
 }
 
 impl Repository {
-    pub fn drop_discard_undo(&mut self, id: UndoId, cx: &mut Context<Self>) {
+    pub fn drop_discard_undo(&mut self, id: UndoId, cx: &mut Context<Self>) -> Task<Result<()>> {
         let Some(log) = self.undo_log.as_ref().map(|log| log.entries.clone()) else {
-            return;
+            return Task::ready(Ok(()));
         };
         let job = self.local_mutation(
             "drop_discard_undo",
             "Drop Undo Entry".into(),
             cx,
             async move |_| {
-                let mut log = log.borrow_mut();
-                if let Some(index) = log.iter().position(|entry| entry.id == id)
-                    && let Some(UndoEntry {
-                        restore: Restore::Discard(backup),
-                        ..
-                    }) = log.get(index)
-                {
-                    backup.keep_for_recovery();
-                    log.remove(index);
-                }
-                Ok(())
+                let (index, backup) = {
+                    let log = log.borrow();
+                    let Some((index, entry)) =
+                        log.iter().enumerate().find(|(_, entry)| entry.id == id)
+                    else {
+                        return Ok(());
+                    };
+                    let Restore::Discard(backup) = &entry.restore else {
+                        return Ok(());
+                    };
+                    (index, backup.clone())
+                };
+                let result = backup.keep_for_recovery().await;
+                log.borrow_mut().remove(index);
+                result.context("Dropped the undo entry")
             },
         );
         cx.spawn(async move |_, _| job.await?)
-            .detach_and_log_err(cx);
     }
 
     pub fn check_discard_buffers<'a>(
