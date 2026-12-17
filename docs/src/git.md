@@ -368,6 +368,8 @@ The panel refreshes every five minutes while visible. Click **Refresh Pull Reque
 
 Click a pull request to open a review tab. Select a file to see its read-only diff against the merge base. Zed downloads file contents on demand without checking out the branch.
 
+To review with a token that allows writes, place the cursor on a line and choose **Comment on line**, or click **Reply** in a thread. Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires **Submit**.
+
 In the Settings Editor, go to **Panels > Pull Request Panel** to change the dock, default width or status bar button. The corresponding `settings.json` key is `pull_request_panel`.
 
 ## Git Integrations

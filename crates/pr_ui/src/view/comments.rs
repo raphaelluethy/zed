@@ -68,6 +68,7 @@ pub(super) async fn load(
 pub(super) fn blocks(
     snapshot: &MultiBufferSnapshot,
     threads: Vec<Arc<Vec<ReviewComment>>>,
+    view: gpui::WeakEntity<PullRequestView>,
 ) -> Vec<BlockProperties<Anchor>> {
     let mut anchors = BTreeMap::new();
     for thread in &threads {
@@ -105,6 +106,8 @@ pub(super) fn blocks(
                 _ => "File comment".to_string(),
             };
             let id = root.id;
+            let reply = ReviewAction::Reply(root.thread_id.clone());
+            let view = view.clone();
             Some(BlockProperties {
                 placement: anchor
                     .map(BlockPlacement::Below)
@@ -123,9 +126,28 @@ pub(super) fn blocks(
                         .py_1()
                         .gap_1()
                         .child(
-                            Label::new(location.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Label::new(location.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                                .child(
+                                    Button::new("reply", "Reply")
+                                        .size(ButtonSize::Compact)
+                                        .on_click({
+                                            let reply = reply.clone();
+                                            let view = view.clone();
+                                            move |_, window, cx| {
+                                                if let Some(view) = view.upgrade() {
+                                                    view.update(cx, |view, cx| {
+                                                        view.compose(reply.clone(), window, cx)
+                                                    });
+                                                }
+                                            }
+                                        }),
+                                ),
                         )
                         .children(thread.iter().enumerate().map(|(index, comment)| {
                             v_flex()

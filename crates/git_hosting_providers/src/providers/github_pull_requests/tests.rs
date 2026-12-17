@@ -587,6 +587,103 @@ fn pull(number: u32) -> serde_json::Value {
 }
 
 #[test]
+fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
+    use futures::AsyncReadExt;
+    for (action, method, path, expected) in [
+        (
+            ReviewAction::Reply("7".into()),
+            "POST",
+            "comments/7/replies",
+            json!({"body":"note"}),
+        ),
+        (
+            ReviewAction::Comment {
+                path: RepoPath::new("file")?,
+                previous_path: None,
+                line: 8,
+                side: DiffSide::Left,
+            },
+            "POST",
+            "comments",
+            json!({"body":"note","path":"file","side":"LEFT","line":8,"commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::Approve,
+            "POST",
+            "reviews",
+            json!({"event":"APPROVE","body":"note","commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::RequestChanges,
+            "POST",
+            "reviews",
+            json!({"event":"REQUEST_CHANGES","body":"note","commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::Retract,
+            "PUT",
+            "reviews/8/dismissals",
+            json!({"event":"DISMISS","message":"Review retracted by its author."}),
+        ),
+    ] {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        let client = FakeHttpClient::create(move |mut request| {
+            let expected = expected.clone();
+            let count = count.clone();
+            async move {
+                assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer test");
+                let response = match (request.method().as_str(), request.uri().path()) {
+                    ("GET", "/user") => json!({"login":"bob"}),
+                    ("GET", "/repos/octo/tools/pulls/42") => {
+                        let mut detail = pull(42);
+                        detail["created_at"] = json!("today");
+                        detail
+                    }
+                    ("GET", "/repos/octo/tools/pulls/42/reviews") => json!([
+                        {"id":8,"user":{"login":"bob"},"state":"APPROVED"},
+                        {"id":9,"user":{"login":"bob"},"state":"COMMENTED"},
+                        {"id":10,"user":{"login":"carol"},"state":"APPROVED"}]),
+                    _ => {
+                        assert_eq!(request.method(), method);
+                        assert_eq!(
+                            request.uri().path(),
+                            format!("/repos/octo/tools/pulls/42/{path}")
+                        );
+                        assert_eq!(
+                            request.extensions().get::<RedirectPolicy>(),
+                            Some(&RedirectPolicy::NoFollow)
+                        );
+                        let mut body = Vec::new();
+                        request.body_mut().read_to_end(&mut body).await?;
+                        assert_eq!(
+                            serde_json::from_slice::<serde_json::Value>(&body)?,
+                            expected
+                        );
+                        count.fetch_add(1, Ordering::SeqCst);
+                        json!({})
+                    }
+                };
+                Ok(Response::new(AsyncBody::from(response.to_string())))
+            }
+        });
+        let provider = Github::public_instance();
+        let detail =
+            block_on(provider.get_pull_request(&remote(), 42, Some("test"), client.as_ref()))?;
+        block_on(provider.submit_review(
+            &remote(),
+            &detail,
+            &action,
+            "note",
+            "test",
+            client.as_ref(),
+        ))?;
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn lists_open_by_default_and_searches_by_author_and_requested_reviewer() -> Result<()> {
     let provider = Github::public_instance();
     let host = provider.pull_requests().context("GitHub API")?;

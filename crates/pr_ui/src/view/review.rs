@@ -1,0 +1,205 @@
+use multi_buffer::{MultiBufferRow, ToPoint};
+
+use super::*;
+
+impl PullRequestView {
+    pub(super) fn compose(
+        &mut self,
+        action: ReviewAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer.is_some() || self.submitting.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| Editor::auto_height(2, 6, window, cx));
+        if !matches!(action, ReviewAction::Retract) {
+            window.focus(&input.focus_handle(cx), cx);
+        }
+        self.composer = Some((action, input));
+        self.message = None;
+        cx.notify();
+    }
+
+    fn comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(file) = self
+            .changes
+            .as_ref()
+            .and_then(|changes| changes.files.get(self.selected))
+        else {
+            return;
+        };
+        let Some(editor) = &self.editor else { return };
+        let editor = editor.read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let row = editor
+            .selections
+            .newest_anchor()
+            .head()
+            .to_point(&snapshot)
+            .row;
+        let Some(info) = snapshot.row_infos(MultiBufferRow(row)).next() else {
+            return;
+        };
+        let Some(line) = info.buffer_row else { return };
+        let side = if info.diff_status.is_some_and(|status| status.is_deleted()) {
+            DiffSide::Left
+        } else {
+            DiffSide::Right
+        };
+        self.compose(
+            ReviewAction::Comment {
+                path: file.path.clone(),
+                previous_path: file.previous_path.clone(),
+                line: line + 1,
+                side,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((action, input)), Some(changes), None) =
+            (&self.composer, &self.changes, &self.submitting)
+        else {
+            return;
+        };
+        let body = input.read(cx).text(cx);
+        if body.trim().is_empty()
+            && !matches!(action, ReviewAction::Approve | ReviewAction::Retract)
+        {
+            self.message = Some("Enter a comment before submitting.".into());
+            cx.notify();
+            return;
+        }
+        let action = action.clone();
+        let session = self.session.clone();
+        let detail = changes.detail.clone();
+        self.message = None;
+        self.submitting = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    session
+                        .host()?
+                        .submit_review(
+                            &session.target.remote,
+                            &detail,
+                            &action,
+                            &body,
+                            &session.token,
+                            session.client.as_ref(),
+                        )
+                        .await?;
+                    anyhow::Ok(Changes::load(session, detail.summary.pull_request.number).await)
+                })
+                .await;
+            if let Some(view) = this.upgrade() {
+                view.update_in(cx, |view, window, cx| {
+                    view.submitting = None;
+                    match result {
+                        Err(error) => view.message = Some(error.to_string().into()),
+                        Ok(refresh) => {
+                            view.composer = None;
+                            view.message = Some(match refresh {
+                                Ok(changes) => {
+                                    let file = view
+                                        .changes
+                                        .as_ref()
+                                        .and_then(|old| old.files.get(view.selected));
+                                    let index = changes
+                                        .files
+                                        .iter()
+                                        .position(|new| {
+                                            file.is_some_and(|old| old.path == new.path)
+                                        })
+                                        .unwrap_or_default();
+                                    view.changes = Some(changes);
+                                    view.select(index, window, cx);
+                                    "Submitted".into()
+                                }
+                                Err(error) => {
+                                    format!("Submitted, but refresh failed: {error}").into()
+                                }
+                            });
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn review_bar(&self, detail: &PullRequestDetail, cx: &Context<Self>) -> AnyElement {
+        if let Some((action, input)) = &self.composer {
+            let label: SharedString = match action {
+                ReviewAction::Comment {
+                    path, line, side, ..
+                } => format!("{}:{line} ({side:?})", path.as_unix_str()).into(),
+                ReviewAction::Reply(_) => "Reply".into(),
+                ReviewAction::Approve => "Approve (optional comment)".into(),
+                ReviewAction::RequestChanges => "Request changes".into(),
+                ReviewAction::Retract => {
+                    "Retract your latest verdict? This leaves a public dismissal message on GitHub."
+                        .into()
+                }
+            };
+            let busy = self.submitting.is_some();
+            return v_flex()
+                .gap_1()
+                .child(Label::new(label))
+                .when(!matches!(action, ReviewAction::Retract), |this| {
+                    this.child(input.clone())
+                })
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new("submit", if busy { "Submitting…" } else { "Submit" })
+                                .style(ButtonStyle::Filled)
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                                ),
+                        )
+                        .child(Button::new("cancel", "Cancel").disabled(busy).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.composer = None;
+                                this.message = None;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element();
+        }
+        h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(
+                Button::new("comment", "Comment on line")
+                    .disabled(self.editor.is_none() || self.error.is_some())
+                    .on_click(cx.listener(|this, _, window, cx| this.comment(window, cx))),
+            )
+            .when(
+                detail.summary.author.as_ref() != Some(&self.session.login)
+                    && detail.summary.state == PullRequestState::Open,
+                |this| {
+                    this.children(
+                        [
+                            ("Approve", ReviewAction::Approve),
+                            ("Request changes", ReviewAction::RequestChanges),
+                            ("Retract", ReviewAction::Retract),
+                        ]
+                        .map(|(label, action)| {
+                            Button::new(label, label).on_click(cx.listener(
+                                move |this, _, window, cx| this.compose(action.clone(), window, cx),
+                            ))
+                        }),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+}

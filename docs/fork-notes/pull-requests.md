@@ -98,3 +98,10 @@ The view groups inline comments by thread, adds files that only have comments
 and places editor blocks below the corresponding base or head lines. File-level
 and outdated threads appear above the first line, even if the file no longer
 loads. No upstream hooks changed.
+
+## PR4: Submit a review
+
+The review tab sends a single action on explicit submission. GitHub receives
+the displayed head SHA for new comments and verdicts. Retract looks up the
+signed-in user's latest active verdict and requests dismissal. Writes never
+follow redirects. `docs/src/git.md` describes the controls and permissions.

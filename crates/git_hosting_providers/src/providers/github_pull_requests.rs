@@ -19,12 +19,13 @@ use git::{
 use gpui::SharedString;
 use http_client::{
     AsyncBody, HttpClient, HttpRequestExt, RedirectPolicy, Request, StatusCode as HttpStatus,
-    http::{HeaderMap, HeaderValue, header},
+    http::{HeaderMap, HeaderValue, Method, header},
 };
 use serde::{
     Deserialize,
     de::{DeserializeOwned, IgnoredAny},
 };
+use serde_json::{Value, json};
 use url::{Host, Url};
 use urlencoding::encode;
 
@@ -180,6 +181,34 @@ impl<'a> GithubApi<'a> {
         let value = serde_json::from_slice(&bytes)
             .with_context(|| format!("Invalid GitHub response for {}", url.path()))?;
         Ok((value, parts.headers, url))
+    }
+
+    async fn write(&self, method: Method, url: Url, body: Value) -> Result<Value> {
+        self.validate_url(&url)?;
+        let request = Request::builder()
+            .method(method)
+            .uri(url.as_str())
+            .follow_redirects(RedirectPolicy::NoFollow)
+            .timeout(REQUEST_TIMEOUT)
+            .header(
+                header::AUTHORIZATION,
+                self.authorization
+                    .as_ref()
+                    .context("Connect an account first")?,
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(AsyncBody::from(serde_json::to_vec(&body)?))?;
+        let (parts, body) = self.client.send(request).await?.into_parts();
+        if !parts.status.is_success() {
+            return Err(
+                response_error(&self.host, parts.status, &parts.headers, false, body).await,
+            );
+        }
+        let bytes = read_body(body, &parts.headers, MAX_RESPONSE_BYTES).await?;
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     async fn page<T: DeserializeOwned>(
@@ -531,6 +560,89 @@ impl PullRequestHost for Github {
                 .zip(detail.deletions)
                 .map(|(added, deleted)| DiffStat { added, deleted }),
         })
+    }
+
+    async fn submit_review(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        action: &ReviewAction,
+        body: &str,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<()> {
+        ensure!(!token.trim().is_empty(), "Connect an account first");
+        let api = GithubApi::new(self, Some(token), client)?;
+        let number = detail.summary.pull_request.number;
+        let commit = detail.head_sha.to_string();
+        let (method, path, data) = match action {
+            ReviewAction::Reply(thread) => (
+                Method::POST,
+                format!("comments/{}/replies", thread.parse::<u64>()?),
+                json!({"body":body}),
+            ),
+            ReviewAction::Comment {
+                path, line, side, ..
+            } => {
+                let side = if *side == DiffSide::Left {
+                    "LEFT"
+                } else {
+                    "RIGHT"
+                };
+                (
+                    Method::POST,
+                    "comments".into(),
+                    json!({"body":body,"path":path.as_unix_str(),"line":line,"side":side,"commit_id":commit}),
+                )
+            }
+            ReviewAction::Approve | ReviewAction::RequestChanges => {
+                let event = if matches!(action, ReviewAction::Approve) {
+                    "APPROVE"
+                } else {
+                    "REQUEST_CHANGES"
+                };
+                (
+                    Method::POST,
+                    "reviews".into(),
+                    json!({"body":body,"event":event,"commit_id":commit}),
+                )
+            }
+            ReviewAction::Retract => {
+                let login = self.authenticated_login(Some(token), client).await?;
+                let mut cursor = None;
+                let mut latest = None;
+                for _ in 0..50 {
+                    let page = self
+                        .reviews(remote, number, cursor.as_ref(), Some(token), client)
+                        .await?;
+                    for review in page.items {
+                        if review.author.as_ref() == Some(&login) {
+                            match review.state {
+                                ReviewState::Approved | ReviewState::ChangesRequested => {
+                                    latest = Some(review.id)
+                                }
+                                ReviewState::Dismissed => latest = None,
+                                _ => {}
+                            }
+                        }
+                    }
+                    cursor = page.next_page;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                ensure!(cursor.is_none(), "Too many reviews");
+                let id = latest.context("You have no active verdict to retract")?;
+                (
+                    Method::PUT,
+                    format!("reviews/{id}/dismissals"),
+                    json!({"message":"Review retracted by its author.","event":"DISMISS"}),
+                )
+            }
+        };
+        let url = api.repository(remote, &format!("pulls/{number}/{path}"))?;
+        api.write(method, url, data).await?;
+        Ok(())
     }
 
     async fn merge_base(

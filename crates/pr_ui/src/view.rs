@@ -1,4 +1,5 @@
 mod comments;
+mod review;
 #[cfg(test)]
 mod tests;
 
@@ -154,6 +155,9 @@ pub(super) struct PullRequestView {
     editor: Option<Entity<Editor>>,
     error: Option<SharedString>,
     request: Task<()>,
+    composer: Option<(ReviewAction, Entity<Editor>)>,
+    submitting: Option<Task<()>>,
+    message: Option<SharedString>,
 }
 
 impl PullRequestView {
@@ -195,6 +199,9 @@ impl PullRequestView {
             editor: None,
             error: None,
             request,
+            composer: None,
+            submitting: None,
+            message: None,
         }
     }
 
@@ -282,8 +289,9 @@ impl PullRequestView {
                 }
             };
             let snapshot = buffer.read_with(cx, |buffer, cx| buffer.snapshot(cx));
+            let view = this.clone();
             let blocks = cx
-                .background_spawn(async move { comments::blocks(&snapshot, threads) })
+                .background_spawn(async move { comments::blocks(&snapshot, threads, view) })
                 .await;
             if let Some(view) = this.upgrade() {
                 view.update_in(cx, |view, window, cx| {
@@ -385,6 +393,10 @@ impl Render for PullRequestView {
                             .max_h(rems(9.))
                             .child(detail.body.clone()),
                     )
+                })
+                .child(self.review_bar(detail, cx))
+                .when_some(self.message.clone(), |this, message| {
+                    this.child(Label::new(message).color(Color::Muted))
                 }),
         )
         .child(

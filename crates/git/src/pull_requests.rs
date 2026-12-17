@@ -95,6 +95,20 @@ pub enum DiffSide {
 }
 
 #[derive(Clone, Debug)]
+pub enum ReviewAction {
+    Reply(SharedString),
+    Comment {
+        path: RepoPath,
+        previous_path: Option<RepoPath>,
+        line: u32,
+        side: DiffSide,
+    },
+    Approve,
+    RequestChanges,
+    Retract,
+}
+
+#[derive(Clone, Debug)]
 pub struct ReviewComment {
     pub id: u64,
     /// Group comments by this opaque ID and pass it back to the host for replies.
@@ -208,6 +222,16 @@ pub trait PullRequestHost: Send + Sync {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<PullRequestDetail>;
+
+    async fn submit_review(
+        &self,
+        remote: &ParsedGitRemote,
+        detail: &PullRequestDetail,
+        action: &ReviewAction,
+        body: &str,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<()>;
 
     async fn merge_base(
         &self,
