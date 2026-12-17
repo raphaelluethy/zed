@@ -130,6 +130,23 @@ fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
     }
 }
 
+fn deferred_symbol(
+    name: &str,
+    container_name: Option<&str>,
+    kind: lsp::SymbolKind,
+) -> lsp::WorkspaceSymbol {
+    lsp::WorkspaceSymbol {
+        name: name.into(),
+        kind,
+        tags: None,
+        container_name: container_name.map(Into::into),
+        location: lsp::OneOf::Right(lsp::WorkspaceLocation {
+            uri: lsp::Uri::from_file_path(path!("/root/main.rs")).expect("file URI"),
+        }),
+        data: Some(serde_json::json!(name)),
+    }
+}
+
 #[gpui::test]
 async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
     let (workspace, server, mut servers, cx) = setup_with_servers(cx, |languages| {
@@ -168,6 +185,7 @@ async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
     cx.simulate_input("example4");
     cx.executor().advance_clock(SYMBOL_DELAY);
     cx.run_until_parked();
+    assert!(previews.try_recv().is_err());
     cx.dispatch_action(picker::SetPreviewRight);
     let preview = previews.try_recv().expect("read-only preview");
     assert_eq!(preview.read_with(cx, |editor, cx| editor.text(cx)), "four");
@@ -269,6 +287,213 @@ async fn later_batches_keep_the_selected_symbol(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("enter");
         assert_opened_example(&workspace, cx);
     }
+}
+
+#[gpui::test]
+async fn deferred_symbols_with_same_name_keep_their_identity(cx: &mut TestAppContext) {
+    let (workspace, fast, mut servers, cx) = setup_with_servers(cx, |languages| {
+        languages.register_fake_lsp("Rust", symbol_server("slow"))
+    })
+    .await;
+    let slow = servers.next().await.expect("second Rust server");
+    fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![
+            deferred_symbol("new", Some("A"), lsp::SymbolKind::FUNCTION),
+            deferred_symbol("new", Some("B"), lsp::SymbolKind::FUNCTION),
+            deferred_symbol("new", Some("A"), lsp::SymbolKind::STRUCT),
+        ])))
+    });
+    let (sender, mut replies) = mpsc::unbounded();
+    slow.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        sender.unbounded_send(reply).expect("record slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Nested(vec![
+                deferred_symbol("newer", Some("C"), lsp::SymbolKind::FUNCTION),
+            ])))
+        }
+    });
+    cx.dispatch_action(Toggle);
+    let search = picker(&workspace, cx);
+    search.update_in(cx, |picker, window, cx| {
+        picker.delegate.set_tab(Tab::Symbols, window, cx);
+    });
+    cx.simulate_input("new");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    let (symbols, target_index) = search.read_with(cx, |picker, cx| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.tab, Tab::Symbols);
+        assert_eq!(delegate.match_count(), 3);
+        let source = &delegate
+            .symbols
+            .as_ref()
+            .expect("symbols picker")
+            .0
+            .read(cx)
+            .delegate;
+        let symbols = (0..source.match_count())
+            .filter_map(|index| source.symbol_for_match(index).cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(symbols.len(), 3);
+        let target_index = symbols
+            .iter()
+            .rposition(|symbol| symbol.name == "new")
+            .expect("same-named deferred symbol");
+        (symbols, target_index)
+    });
+    for symbol in &symbols {
+        assert!(symbol.range().is_none());
+        assert_eq!(symbol.name, "new");
+        assert_eq!(symbol.path, symbols[0].path);
+    }
+    for left in 0..symbols.len() {
+        for right in left + 1..symbols.len() {
+            assert!(!same_symbol(&symbols[left], &symbols[right]));
+            assert!(
+                !(PreviewTarget::Symbol(symbols[left].clone())
+                    == PreviewTarget::Symbol(symbols[right].clone()))
+            );
+        }
+    }
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(target_index, None, true, window, cx);
+    });
+    let selected = search.read_with(cx, |picker, cx| {
+        let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+            panic!("expected a selected symbol");
+        };
+        symbol
+    });
+    replies
+        .try_recv()
+        .expect("slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, cx| {
+        let Some(PreviewTarget::Symbol(symbol)) = picker.delegate.selected_target(cx) else {
+            panic!("expected a selected symbol");
+        };
+        assert!(same_symbol(&symbol, &selected));
+        assert_eq!(symbol.container_name, selected.container_name);
+        assert_eq!(symbol.kind, selected.kind);
+    });
+}
+
+#[gpui::test]
+async fn source_update_drops_stale_pinned_symbol(cx: &mut TestAppContext) {
+    let (workspace, fast, (mut first_slow, mut second_slow), cx) =
+        setup_with_servers(cx, |languages| {
+            (
+                languages.register_fake_lsp("Rust", symbol_server("slow1")),
+                languages.register_fake_lsp("Rust", symbol_server("slow2")),
+            )
+        })
+        .await;
+    let slow1 = first_slow.next().await.expect("second Rust server");
+    let slow2 = second_slow.next().await.expect("third Rust server");
+    fast.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        let symbols = (5..100)
+            .map(|index| symbol(&format!("item{index:02}"), lsp::SymbolKind::FUNCTION))
+            .collect::<Vec<_>>();
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+    });
+    let (first_sender, mut first_replies) = mpsc::unbounded();
+    slow1.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        first_sender
+            .unbounded_send(reply)
+            .expect("record first slow request");
+        async move {
+            wait.await?;
+            let symbols = (0..5)
+                .map(|index| symbol(&format!("item{index:02}"), lsp::SymbolKind::FUNCTION))
+                .collect::<Vec<_>>();
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
+        }
+    });
+    let (second_sender, mut second_replies) = mpsc::unbounded();
+    slow2.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |_, _| {
+        let (reply, wait) = oneshot::channel();
+        second_sender
+            .unbounded_send(reply)
+            .expect("record second slow request");
+        async move {
+            wait.await?;
+            Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![symbol(
+                "item0",
+                lsp::SymbolKind::FUNCTION,
+            )])))
+        }
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_input("item");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    let search = picker(&workspace, cx);
+    let target_row = search.read_with(cx, |picker, cx| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.tab, Tab::All);
+        assert_eq!(delegate.symbol_results.count, 95);
+        let symbols = &delegate.symbols.as_ref().expect("symbols picker").0;
+        delegate
+            .rows
+            .iter()
+            .position(|row| match row {
+                Row::Symbol(index) => symbols
+                    .read(cx)
+                    .delegate
+                    .symbol_for_match(*index)
+                    .is_some_and(|symbol| symbol.name == "item05"),
+                _ => false,
+            })
+            .expect("target symbol row")
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(target_row, None, true, window, cx);
+    });
+    first_replies
+        .try_recv()
+        .expect("first slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, _| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.symbol_results.count, 100);
+        assert!(!delegate.rows.contains(&Row::Symbol(GROUP_LIMIT - 1)));
+        assert!(delegate.rows.contains(&Row::Symbol(GROUP_LIMIT)));
+    });
+
+    let non_symbol_row = search.read_with(cx, |picker, _| {
+        picker
+            .delegate
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::More(..)))
+            .expect("show all row")
+    });
+    search.update_in(cx, |picker, window, cx| {
+        picker.set_selected_index(non_symbol_row, None, true, window, cx);
+    });
+    search.read_with(cx, |picker, _| {
+        assert!(picker.delegate.selected_symbol.is_none());
+        assert!(picker.delegate.has_pinned_symbol());
+    });
+    second_replies
+        .try_recv()
+        .expect("second slow request")
+        .send(())
+        .expect("reply");
+    cx.run_until_parked();
+    search.read_with(cx, |picker, _| {
+        let delegate = &picker.delegate;
+        assert_eq!(delegate.symbol_results.count, 100);
+        assert!(!delegate.has_pinned_symbol());
+        assert!(delegate.rows.contains(&Row::Symbol(GROUP_LIMIT - 1)));
+    });
 }
 
 #[gpui::test]

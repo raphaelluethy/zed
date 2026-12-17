@@ -130,9 +130,10 @@ Keeping the worker in the stream lets cancellation drop those futures without
 a separate task queue or cancellation protocol. Remote projects use upstream's
 existing RPC and compute labels on the main thread in one batch.
 
-When later batches change the ranking, keep a manual selection by path, range
-and name. In All, a selected symbol that falls below the first five takes the
-last visible symbol slot while it remains in the top 100.
+When later batches change the ranking, keep a manual selection by path, range,
+name, container, kind and source language server. In All, a selected symbol
+that falls below the first five takes the last visible symbol slot while it
+remains in the top 100.
 
 Check these upstream files when syncing:
 

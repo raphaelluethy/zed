@@ -238,7 +238,12 @@ struct SearchDelegate {
 }
 
 fn same_symbol(left: &Symbol, right: &Symbol) -> bool {
-    left.path == right.path && left.name == right.name && left.range() == right.range()
+    left.path == right.path
+        && left.name == right.name
+        && left.range() == right.range()
+        && left.container_name == right.container_name
+        && left.kind == right.kind
+        && left.source_language_server_id == right.source_language_server_id
 }
 
 impl SearchDelegate {
@@ -355,6 +360,14 @@ impl SearchDelegate {
         ]
     }
 
+    fn has_pinned_symbol(&self) -> bool {
+        self.tab == Tab::All
+            && self
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Symbol(index) if *index >= GROUP_LIMIT))
+    }
+
     fn rebuild(&mut self, cx: &App) -> usize {
         let previous = if let Some(selected) = &self.selected_symbol {
             self.symbols.as_ref().and_then(|(symbols, _)| {
@@ -454,10 +467,13 @@ impl SearchDelegate {
         }
         // Types can change even when the total number of symbols stays the same.
         let was_moved = picker.delegate.selection_moved;
-        let rebuild = previous.count != results.count
-            || picker.delegate.tab == Tab::Types
-            || (source == Tab::Symbols && picker.delegate.selected_symbol.is_some());
+        let count_changed = previous.count != results.count;
         *previous = results;
+        let rebuild = count_changed
+            || picker.delegate.tab == Tab::Types
+            || (source == Tab::Symbols
+                && (picker.delegate.selected_symbol.is_some()
+                    || picker.delegate.has_pinned_symbol()));
         if rebuild {
             picker.delegate.selected = picker.delegate.rebuild(cx);
         }
@@ -546,12 +562,7 @@ impl PickerDelegate for SearchDelegate {
             Results::default()
         };
         self.update_symbols(changed, window, cx);
-        let pinned_symbol = self.tab == Tab::All
-            && self
-                .rows
-                .iter()
-                .any(|row| matches!(row, Row::Symbol(index) if *index >= GROUP_LIMIT));
-        self.selected = if changed && self.counts() == counts && !pinned_symbol {
+        self.selected = if changed && self.counts() == counts && !self.has_pinned_symbol() {
             usize::from(self.tab == Tab::All && self.count > 0)
         } else {
             self.rebuild(cx)
