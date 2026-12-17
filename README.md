@@ -74,6 +74,7 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Use [Search Everywhere](./docs/src/finding-navigating.md#search-everywhere-search-everywhere) to find files, symbols and actions, and preview files and symbol definitions before opening them.
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - Use the [right-click menus](./docs/src/git.md#branch-and-commit-menus) in the Git Graph and Git Panel to merge, rebase, cherry-pick, revert, reset, drop a commit or delete a branch, with **Undo** for each action.
+- Drag a branch in the Git Graph to preview a rebase, or use [interactive rebase](./docs/src/git.md#interactive-rebase-interactive-rebase) to reorder, reword or squash commits.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
 - Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer). Right-click a row for actions.
 - Switch repositories, fetch or pull them all, and stage or unstage individual hunks in the [Git Panel](./docs/src/git.md#git-panel).

@@ -420,7 +420,7 @@ impl RealGitRepository {
                 // A failed abort leaves the original conflict in place. It is
                 // never a new stop, so propagate the command failure directly.
                 if flag == "--abort" {
-                    git.run_cancellable(&[operation.command(), flag]).await?;
+                    git.abort_operation(operation).await?;
                     return Ok(OperationOutcome::Completed);
                 }
                 let mut previous_pick = None;
@@ -447,7 +447,10 @@ impl RealGitRepository {
                     // After a failed or cancelled abort, both Continue and Skip can
                     // accept a rejected todo under Git's default missingCommitsCheck.
                     git.build_command_with_config(
-                        &[("rebase.missingCommitsCheck", "error")],
+                        &[
+                            ("rebase.missingCommitsCheck", "error"),
+                            ("rebase.updateRefs", "false"),
+                        ],
                         &arguments,
                     )
                 } else {
@@ -645,11 +648,14 @@ pub(super) fn decode_git_output(stdout: Vec<u8>) -> String {
 
 impl GitBinary {
     pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
-        let output = self
+        let child = self
             .build_command(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output()
-            .await?;
+            .spawn()?;
+        let output = Self::bounded_output(child).await?;
         anyhow::ensure!(
             output.status.success(),
             GitBinaryCommandError {
@@ -657,6 +663,10 @@ impl GitBinary {
                 stderr: decode_git_output(output.stderr),
                 status: output.status,
             }
+        );
+        anyhow::ensure!(
+            output.stdout.len() < MAX_DIAGNOSTIC_BYTES as usize,
+            "Git output too large"
         );
         Ok(decode_git_output(output.stdout))
     }
@@ -746,18 +756,58 @@ impl GitBinary {
         }
     }
 
+    async fn run_write(mut command: util::command::Command) -> Result<std::process::Output> {
+        // Hooks can produce unbounded output. Let Git release its locks even if the view closes.
+        let child = command
+            .env("GIT_EDITOR", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false)
+            .spawn()?;
+        Self::bounded_output(child).await
+    }
+
+    async fn bounded_output(mut child: util::command::Child) -> Result<std::process::Output> {
+        let stdout = child.stdout.take().context("Git has no stdout")?;
+        let stderr = child.stderr.take().context("Git has no stderr")?;
+        let (stdout, stderr, status) =
+            futures::try_join!(read_diagnostic(stdout), read_diagnostic(stderr), async {
+                child.status().await.context("waiting for Git")
+            },)?;
+        Ok(std::process::Output {
+            stdout,
+            stderr,
+            status,
+        })
+    }
+
+    pub(super) async fn abort_operation(&self, operation: GitOperation) -> Result<()> {
+        let command = self.build_command(&[operation.command(), "--abort"]);
+        let output = Self::run_write(command).await?;
+        anyhow::ensure!(
+            output.status.success(),
+            GitBinaryCommandError {
+                stdout: decode_git_output(output.stdout),
+                stderr: decode_git_output(output.stderr),
+                status: output.status,
+            }
+        );
+        Ok(())
+    }
+
     pub(super) async fn run_operation(
         &self,
-        mut command: util::command::Command,
+        command: util::command::Command,
         previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = command
-            .env("GIT_EDITOR", "true")
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let std::process::Output {
+            stdout,
+            stderr,
+            status,
+        } = Self::run_write(command).await?;
         let active = operation_in_progress(&self.git_directory)?;
-        if output.status.success() {
+        if status.success() {
             return Ok(if active.is_some() {
                 OperationOutcome::Stopped
             } else {
@@ -765,7 +815,7 @@ impl GitBinary {
             });
         }
         // A failed commit hook can leave the same markers as a conflict.
-        if output.status.code() == Some(1)
+        if status.code() == Some(1)
             && active.is_some()
             // Retrying the same empty pick needs Git's guidance, not another stop.
             && (previous_pick.is_none() || previous_pick != self.operation_oid("CHERRY_PICK_HEAD")?)
@@ -781,9 +831,9 @@ impl GitBinary {
             }
         }
         Err(GitBinaryCommandError {
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            status: output.status,
+            stdout: decode_git_output(stdout),
+            stderr: decode_git_output(stderr),
+            status,
         }
         .into())
     }

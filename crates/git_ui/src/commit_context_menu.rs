@@ -34,9 +34,8 @@ pub(crate) struct CommitContextMenuData {
     pub(crate) tag_names: Vec<SharedString>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitContextMenuSource {
-    GitGraph(Option<[Oid; 2]>),
+    GitGraph(Option<[Oid; 2]>, Option<Box<ContextMenuEntry>>),
     GitPanel,
 }
 
@@ -53,6 +52,7 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let from_panel = matches!(source, CommitContextMenuSource::GitPanel);
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -88,6 +88,10 @@ pub(crate) fn commit_context_menu(
                 }
             })
             .map(|menu| source.add_compare_entry(menu, repository.as_ref(), &workspace, cx))
+            .map(|menu| match source {
+                CommitContextMenuSource::GitGraph(_, Some(squash)) => menu.item(*squash),
+                _ => menu,
+            })
             .entry(
                 "Copy SHA",
                 Some(CopyCommitSha.boxed_clone()),
@@ -154,7 +158,7 @@ pub(crate) fn commit_context_menu(
                         .log_err();
                 }
             })
-            .when(source == CommitContextMenuSource::GitPanel, |menu| {
+            .when(from_panel, |menu| {
                 menu.entry("Show in Git Graph", None, move |window, cx| {
                     window.dispatch_action(
                         Box::new(crate::git_graph::OpenAtCommit {

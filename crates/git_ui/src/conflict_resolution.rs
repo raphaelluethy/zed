@@ -148,7 +148,7 @@ fn update_notification(
     }
 }
 
-fn open(
+pub(super) fn open(
     workspace: &mut Workspace,
     repository: Entity<Repository>,
     window: &mut Window,

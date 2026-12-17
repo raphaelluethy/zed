@@ -39,7 +39,7 @@ impl GitMenu {
         })
     }
 
-    pub(crate) fn for_ref(&self, menu: ContextMenu, name: &str) -> ContextMenu {
+    pub(crate) fn branch_for_ref(&self, name: &str) -> Option<&Branch> {
         // Resolve only when the submenu opens. A decoration can name both a local and a remote ref.
         let sha = self.sha.to_string();
         let mut matches = self.branches.iter().filter(|branch| {
@@ -49,9 +49,12 @@ impl GitMenu {
                     .as_ref()
                     .is_some_and(|commit| commit.sha == sha.as_str())
         });
-        if let Some(branch) = matches.next()
-            && matches.next().is_none()
-        {
+        let branch = matches.next()?;
+        matches.next().is_none().then_some(branch)
+    }
+
+    pub(crate) fn for_ref(&self, menu: ContextMenu, name: &str) -> ContextMenu {
+        if let Some(branch) = self.branch_for_ref(name) {
             self.branch_entries(menu.separator(), branch)
         } else {
             menu
@@ -140,6 +143,14 @@ impl GitMenu {
         ))
     }
 
+    pub(crate) fn disabled_remote_entry(entry: ContextMenuEntry) -> ContextMenuEntry {
+        entry
+            .disabled(true)
+            .documentation_aside(DocumentationSide::Left, |_| {
+                Label::new("Only available in local repositories.").into_any_element()
+            })
+    }
+
     pub(crate) fn recorded_entry(
         &self,
         label: impl Into<SharedString>,
@@ -148,11 +159,7 @@ impl GitMenu {
     ) -> ContextMenuEntry {
         let entry = ContextMenuEntry::new(label);
         if !self.local {
-            return entry
-                .disabled(true)
-                .documentation_aside(DocumentationSide::Left, |_| {
-                    Label::new("Only available in local repositories.").into_any_element()
-                });
+            return Self::disabled_remote_entry(entry);
         }
         let actions = self.clone();
         entry.handler(move |window, cx| {
@@ -191,6 +198,27 @@ impl GitMenu {
                 anyhow::Ok(())
             })
             .detach_and_notify_err(workspace, window, cx);
+        })
+    }
+
+    pub(crate) fn interactive_rebase(&self) -> ContextMenuEntry {
+        let entry = ContextMenuEntry::new("Interactive Rebase onto This Commit…");
+        if !self.local {
+            return Self::disabled_remote_entry(entry);
+        }
+        let repository = self.repository.clone();
+        let workspace = self.workspace.clone();
+        let sha = self.sha;
+        entry.handler(move |window, cx| {
+            let load = repository.read(cx).rebase_plan(sha.to_string(), cx);
+            crate::interactive_rebase::open(
+                &workspace,
+                &repository,
+                load,
+                crate::interactive_rebase::Mode::Interactive,
+                window,
+                cx,
+            );
         })
     }
 

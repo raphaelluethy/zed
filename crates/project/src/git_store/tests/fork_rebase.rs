@@ -8,6 +8,7 @@ fn sample_plan() -> RebasePlan {
         upstream_oid: Oid::from_bytes(&[2; 20]).expect("main"),
         head,
         head_ref: "refs/heads/topic".into(),
+        checkout: None,
         commits: Arc::from([RebaseCommit {
             sha: head,
             subject: "change".into(),

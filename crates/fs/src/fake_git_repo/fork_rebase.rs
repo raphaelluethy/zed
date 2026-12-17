@@ -31,6 +31,27 @@ impl ForkRebase for FakeGitRepository {
         })
     }
 
+    fn graph_rebase_plan(
+        &self,
+        target: Oid,
+        _dragged: Oid,
+        _branch: Option<String>,
+    ) -> BoxFuture<'_, Result<RebasePlan>> {
+        self.rebase_plan(target.to_string())
+    }
+
+    fn rebase_previewed(
+        &self,
+        plan: RebasePlan,
+        environment: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<OperationOutcome>> {
+        self.rebase_branch(
+            plan.upstream,
+            plan.head_ref.trim_start_matches("refs/heads/").to_string(),
+            environment,
+        )
+    }
+
     fn rebase_interactive(
         &self,
         plan: RebasePlan,

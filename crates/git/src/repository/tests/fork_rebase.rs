@@ -144,18 +144,114 @@ async fn rebase_branch_passes_both_revisions_to_one_command(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn graph_rebase_checks_row_ancestry_and_rejects_stale_sources(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let oid = |name| {
+        git_command_output(path, ["rev-parse", name])
+            .parse::<Oid>()
+            .expect("revision")
+    };
+    let (main, topic, base) = (oid("main"), oid("topic"), oid("main^"));
+    let plan = repository
+        .graph_rebase_plan(topic, base, None)
+        .await
+        .expect("older row");
+    assert_eq!(plan.head, main);
+    assert_eq!(plan.commits.first().map(|commit| commit.sha), Some(main));
+    for (target, dragged, branch) in [
+        (main, main, None),
+        (base, main, None),
+        (main, topic, None),
+        (main, topic, Some("refs/remotes/origin/topic".into())),
+        (main, topic, Some("refs/heads/--abort".into())),
+    ] {
+        repository
+            .graph_rebase_plan(target, dragged, branch)
+            .await
+            .expect_err("invalid drop");
+    }
+    let plan = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/topic".into()))
+        .await
+        .expect("topic");
+    git_command(path, ["branch", "-f", "topic", "main^"]);
+    let error = repository
+        .rebase_previewed(plan, operation_environment())
+        .await
+        .expect_err("moved source");
+    assert!(error.to_string().contains("stale"));
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(oid("topic"), base);
+}
+
+#[gpui::test]
+async fn graph_rebase_rejects_a_branch_named_head(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    let oid = |name| {
+        git_command_output(path, ["rev-parse", name])
+            .parse::<Oid>()
+            .expect("revision")
+    };
+    let (main, topic) = (oid("main"), oid("topic"));
+    git_command(path, ["update-ref", "refs/heads/HEAD", &topic.to_string()]);
+    let error = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/HEAD".into()))
+        .await
+        .expect_err("branch named HEAD");
+    assert!(error.to_string().contains("HEAD"), "{error:#}");
+    assert_eq!(
+        git_command_output(path, ["branch", "--show-current"]),
+        "main"
+    );
+    assert_eq!(oid("HEAD"), main);
+    assert_eq!(oid("refs/heads/HEAD"), topic);
+}
+
+#[gpui::test]
+async fn graph_rebase_refuses_to_leave_detached_commits(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    diverge_without_conflicts(path);
+    git_command(path, ["checkout", "--detach"]);
+    git_command(path, ["commit", "--allow-empty", "-m", "detached"]);
+    let detached = git_command_output(path, ["rev-parse", "HEAD"]);
+    let main = git_command_output(path, ["rev-parse", "main"])
+        .parse()
+        .expect("main");
+    let topic = git_command_output(path, ["rev-parse", "topic"])
+        .parse()
+        .expect("topic");
+    let error = repository
+        .graph_rebase_plan(main, topic, Some("refs/heads/topic".into()))
+        .await
+        .expect_err("detached HEAD");
+    assert!(error.to_string().contains("Check out a branch"));
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), detached);
+}
+
+#[gpui::test]
 async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppContext) {
     let (directory, repository) = setup_repository(cx);
     let path = directory.path();
     for subject in ["a", "b"] {
-        git_command(path, ["commit", "--allow-empty", "-m", subject]);
+        git_command(
+            path,
+            ["commit", "--allow-empty", "-m", subject, "-m", "Body"],
+        );
     }
     let git = repository.git_binary_in_worktree().expect("git");
     let oid_length = git_command_output(path, ["rev-parse", "HEAD"]).len() as u64;
     // Each record has two IDs, one subject byte, three NULs and a newline.
     let bytes = 2 * (2 * oid_length + 5);
     let plan = git
-        .rebase_plan_with_limits("HEAD~2".into(), 2, bytes)
+        .rebase_plan_with_limits("HEAD~2".into(), None, 2, bytes)
         .await
         .expect("exact limits");
     assert_eq!(plan.commits.len(), 2);
@@ -164,7 +260,7 @@ async fn plan_rejects_oversized_ranges_instead_of_truncating(cx: &mut TestAppCon
         (2, bytes - 1, RebasePlanTooLarge::Bytes { limit: bytes - 1 }),
     ] {
         let error = git
-            .rebase_plan_with_limits("HEAD~2".into(), count, size)
+            .rebase_plan_with_limits("HEAD~2".into(), None, count, size)
             .await
             .expect_err("oversized plan");
         assert_eq!(error.downcast_ref::<RebasePlanTooLarge>(), Some(&expected));
@@ -212,6 +308,64 @@ async fn reword_byte_limits_apply_before_git_starts(cx: &mut TestAppContext) {
     assert!(error.to_string().contains("Reword message for"));
     assert!(!trace.exists());
     assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_identifies_the_commit_with_an_invalid_utf8_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    let tree = git_command_output(path, ["rev-parse", "HEAD^{tree}"]);
+    let parent = git_command_output(path, ["rev-parse", "HEAD"]);
+    let mut raw_commit = format!(
+        "tree {tree}\nparent {parent}\nauthor Test <test@zed.dev> 1000000000 +0000\n\
+         committer Test <test@zed.dev> 1000000000 +0000\n\nOriginal\n\nbody "
+    )
+    .into_bytes();
+    raw_commit.extend_from_slice(b"\xff bytes\n");
+    fs::write(path.join(".git/raw-commit"), raw_commit).expect("write raw commit");
+    let sha = git_command_output(
+        path,
+        ["hash-object", "-t", "commit", "-w", ".git/raw-commit"],
+    );
+    git_command(path, ["reset", "--hard", &sha]);
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    let actions = vec![(plan.head, RebaseAction::RewordSubject("New".into()))];
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("invalid UTF-8 body");
+    assert!(
+        format!("{error:#}").contains(&format!("Commit body of {sha} is not valid UTF-8")),
+        "{error:#}"
+    );
+    assert_eq!(git_command_output(path, ["rev-parse", "HEAD"]), sha);
+}
+
+#[gpui::test]
+async fn reword_identifies_the_commit_with_an_oversized_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    fs::write(
+        path.join(".git/message"),
+        format!("Original\n\n{}", "x".repeat(1024 * 1024)),
+    )
+    .expect("write message");
+    git_command(path, ["commit", "--allow-empty", "-F", ".git/message"]);
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    let sha = plan.head;
+    let actions = vec![(sha, RebaseAction::RewordSubject("New".into()))];
+    let error = repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect_err("oversized body");
+    assert_eq!(
+        format!("{error:#}"),
+        format!("Reword message for {sha} exceeds 1048576 bytes")
+    );
+    assert_eq!(
+        git_command_output(path, ["rev-parse", "HEAD"]),
+        sha.to_string()
+    );
 }
 
 #[gpui::test]
@@ -344,6 +498,35 @@ async fn interactive_rebase_reorders_combines_drops_and_stops_for_edit(cx: &mut 
         "combine\nfirst\nfix\nlast\nsecond\ntracked"
     );
     assert!(!repository.git_dir.join("zed-rebase").exists());
+}
+
+#[gpui::test]
+async fn reword_replaces_a_wrapped_subject_and_preserves_the_body(cx: &mut TestAppContext) {
+    let (directory, repository) = setup_repository(cx);
+    let path = directory.path();
+    git_command(
+        path,
+        [
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Fix the thing\nthat broke\n\nBody\n\nDetails",
+        ],
+    );
+    let plan = repository.rebase_plan("HEAD^".into()).await.expect("plan");
+    assert_eq!(
+        plan.commits.first().expect("commit").subject.as_str(),
+        "Fix the thing that broke"
+    );
+    let actions = vec![(plan.head, RebaseAction::RewordSubject("New".into()))];
+    repository
+        .rebase_interactive(plan, actions, operation_environment())
+        .await
+        .expect("reword");
+    assert_eq!(
+        git_command_output(path, ["log", "-1", "--format=%B"]),
+        "New\n\nBody\n\nDetails"
+    );
 }
 
 #[gpui::test]

@@ -26,7 +26,8 @@ pub(super) fn add_entries(menu: ContextMenu, actions: &GitMenu) -> ContextMenu {
             format!("Rebase {branch} onto This Commit"),
             RecordedOperation::Rebase(commit.clone()),
             None,
-        ));
+        ))
+        .item(actions.interactive_rebase());
     for (label, mode) in [
         ("Soft", RestoreMode::Soft),
         ("Mixed", RestoreMode::Mixed),
