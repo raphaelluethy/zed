@@ -97,6 +97,19 @@ fn token_scope_and_enterprise_origin() -> Result<()> {
             "alice"
         );
     }
+    let gitlab = crate::Gitlab::new("GitLab", "https://gitlab.example:8443".parse()?);
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(request.uri(), "https://gitlab.example:8443/api/v4/user");
+        assert!(!request.headers().contains_key(header::AUTHORIZATION));
+        assert_eq!(request.headers()[header::ACCEPT], "application/json");
+        Ok(Response::new(AsyncBody::from(
+            r#"{"id":1,"username":"alice"}"#,
+        )))
+    });
+    assert_eq!(
+        block_on(gitlab.authenticated_login(None, client.as_ref()))?,
+        "alice"
+    );
     Ok(())
 }
 
@@ -584,6 +597,150 @@ fn pull(number: u32) -> serde_json::Value {
         "updated_at": "2026-11-12T15:23:00Z", "user": {"login": "Alice"},
         "head": {"ref": "fix", "sha": HEAD}, "base": {"ref": "main", "sha": BASE}
     })
+}
+
+#[test]
+fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
+    use futures::AsyncReadExt;
+    for (action, method, path, expected) in [
+        (
+            ReviewAction::Reply("7".into()),
+            "POST",
+            "comments/7/replies",
+            json!({"body":"note"}),
+        ),
+        (
+            ReviewAction::Comment {
+                path: RepoPath::new("file")?,
+                previous_path: None,
+                line: 8,
+                base_line: None,
+                side: DiffSide::Left,
+            },
+            "POST",
+            "comments",
+            json!({"body":"note","path":"file","side":"LEFT","line":8,"commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::Approve,
+            "POST",
+            "reviews",
+            json!({"event":"APPROVE","body":"note","commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::RequestChanges,
+            "POST",
+            "reviews",
+            json!({"event":"REQUEST_CHANGES","body":"note","commit_id":HEAD}),
+        ),
+        (
+            ReviewAction::Retract,
+            "PUT",
+            "reviews/8/dismissals",
+            json!({"event":"DISMISS","message":"Review retracted by its author."}),
+        ),
+        (
+            ReviewAction::Merge { squash: false },
+            "PUT",
+            "merge",
+            json!({"sha":HEAD,"merge_method":"merge"}),
+        ),
+        (
+            ReviewAction::Merge { squash: true },
+            "PUT",
+            "merge",
+            json!({"sha":HEAD,"merge_method":"squash"}),
+        ),
+        (ReviewAction::Close, "PATCH", "", json!({"state":"closed"})),
+        (ReviewAction::Reopen, "PATCH", "", json!({"state":"open"})),
+        (
+            ReviewAction::RequestReviewers(vec![ReviewerCandidate {
+                login: "bob".into(),
+                id: 7,
+            }]),
+            "POST",
+            "requested_reviewers",
+            json!({"reviewers":["bob"]}),
+        ),
+        (
+            ReviewAction::SetDraft(true),
+            "POST",
+            "/graphql",
+            json!("convertPullRequestToDraft"),
+        ),
+        (
+            ReviewAction::SetDraft(false),
+            "POST",
+            "/graphql",
+            json!("markPullRequestReadyForReview"),
+        ),
+    ] {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let count = writes.clone();
+        let client = FakeHttpClient::create(move |mut request| {
+            let expected = expected.clone();
+            let count = count.clone();
+            async move {
+                assert_eq!(request.headers()[header::AUTHORIZATION], "Bearer test");
+                let response = match (request.method().as_str(), request.uri().path()) {
+                    ("GET", "/user") => json!({"login":"bob"}),
+                    ("GET", "/repos/octo/tools/pulls/42") => {
+                        let mut detail = pull(42);
+                        detail["created_at"] = json!("today");
+                        detail["node_id"] = json!("PR_42");
+                        detail
+                    }
+                    ("GET", "/repos/octo/tools/pulls/42/reviews") => json!([
+                        {"id":8,"user":{"login":"bob"},"state":"APPROVED"},
+                        {"id":9,"user":{"login":"bob"},"state":"COMMENTED"},
+                        {"id":10,"user":{"login":"carol"},"state":"APPROVED"}]),
+                    _ => {
+                        assert_eq!(request.method(), method);
+                        assert_eq!(
+                            request.extensions().get::<RedirectPolicy>(),
+                            Some(&RedirectPolicy::NoFollow)
+                        );
+                        let mut body = Vec::new();
+                        request.body_mut().read_to_end(&mut body).await?;
+                        let actual = serde_json::from_slice::<serde_json::Value>(&body)?;
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if let Some(mutation) = expected.as_str() {
+                            assert_eq!(request.uri().path(), path);
+                            assert_eq!(actual["variables"]["id"], "PR_42");
+                            assert!(
+                                actual["query"]
+                                    .as_str()
+                                    .context("query")?
+                                    .contains(mutation)
+                            );
+                            json!({"data":{(mutation):{"pullRequest":{"isDraft":mutation=="convertPullRequestToDraft"}}}})
+                        } else {
+                            assert_eq!(
+                                request.uri().path(),
+                                format!("/repos/octo/tools/pulls/42/{path}").trim_end_matches('/')
+                            );
+                            assert_eq!(actual, expected);
+                            json!({"merged":true})
+                        }
+                    }
+                };
+                Ok(Response::new(AsyncBody::from(response.to_string())))
+            }
+        });
+        let provider = Github::public_instance();
+        let detail =
+            block_on(provider.get_pull_request(&remote(), 42, Some("test"), client.as_ref()))?;
+        block_on(provider.submit_review(
+            &remote(),
+            &detail,
+            &action,
+            "note",
+            "test",
+            client.as_ref(),
+        ))?;
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+    }
+    Ok(())
 }
 
 #[test]

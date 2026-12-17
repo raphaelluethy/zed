@@ -453,6 +453,7 @@ impl SearchDelegate {
             return;
         }
         // Types can change even when the total number of symbols stays the same.
+        let was_moved = picker.delegate.selection_moved;
         let rebuild = previous.count != results.count
             || picker.delegate.tab == Tab::Types
             || (source == Tab::Symbols && picker.delegate.selected_symbol.is_some());
@@ -462,6 +463,9 @@ impl SearchDelegate {
         }
         if rebuild || picker.delegate.preview_changed(cx) {
             picker.matches_updated(ScrollBehavior::RevealSelected, window, cx);
+            if rebuild && was_moved && !picker.delegate.selection_moved {
+                picker.scroll_to_item_index(0);
+            }
         } else {
             cx.notify();
         }
@@ -662,12 +666,15 @@ impl PickerDelegate for SearchDelegate {
         Some(
             h_flex()
                 .when(self.tab == Tab::All, |row| {
+                    let rem_size = window.rem_size();
                     let height = if self.symbol_results.count > 0 {
-                        3.25
+                        // Symbol names use the buffer font, which doesn't scale with rems.
+                        (rems(2.25).to_pixels(rem_size) + TextSize::Editor.pixels(cx))
+                            .max(rems(3.25).to_pixels(rem_size))
                     } else {
-                        2.
+                        rems(2.).to_pixels(rem_size)
                     };
-                    row.h(rems(height))
+                    row.h(height)
                 })
                 .overflow_hidden()
                 .child(item),

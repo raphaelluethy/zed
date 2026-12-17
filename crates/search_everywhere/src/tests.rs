@@ -8,7 +8,7 @@ use gpui::{TestAppContext, VisualTestContext};
 use language::{FakeLspAdapter, Point};
 use serde_json::json;
 use settings::KeymapFile;
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, path::Path, rc::Rc};
 use util::path;
 use workspace::{AppState, MultiWorkspace, OpenOptions};
 
@@ -609,6 +609,51 @@ async fn unmatched_query_never_creates_a_file(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.simulate_keystrokes("enter");
     assert_eq!(picker(&workspace, cx), search);
+}
+
+#[gpui::test]
+async fn losing_the_selected_row_scrolls_back_to_the_first(cx: &mut TestAppContext) {
+    let (workspace, _server, cx) = setup(cx).await;
+    let fs = workspace.read_with(cx, |workspace, cx| {
+        workspace.project().read(cx).fs().clone()
+    });
+    for (directory, count) in [("kept", 50), ("removed", 30)] {
+        let files = (0..count)
+            .map(|index| (format!("item{index}.txt"), json!("")))
+            .collect::<serde_json::Map<_, _>>();
+        fs.as_fake()
+            .insert_tree(
+                Path::new(path!("/root")).join(directory),
+                serde_json::Value::Object(files),
+            )
+            .await;
+    }
+    cx.run_until_parked();
+    cx.dispatch_action(Toggle);
+    cx.simulate_keystrokes("tab tab i t e m");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    let search = picker(&workspace, cx);
+    search.update_in(cx, |picker, window, cx| {
+        assert_eq!(picker.delegate.match_count(), 80);
+        picker.set_selected_index(79, None, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(search.read_with(cx, |picker, _| picker.logical_scroll_top_index()) > 0);
+
+    for index in 0..30 {
+        let file = Path::new(path!("/root/removed")).join(format!("item{index}.txt"));
+        fs.remove_file(&file, Default::default())
+            .await
+            .expect("remove file");
+    }
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    search.read_with(cx, |picker, _| {
+        assert_eq!(picker.delegate.match_count(), 50);
+        assert_eq!(picker.delegate.selected_index(), 0);
+        assert_eq!(picker.logical_scroll_top_index(), 0);
+    });
 }
 
 #[gpui::test]

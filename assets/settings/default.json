@@ -1155,6 +1155,10 @@
     //
     // Default: false
     "collapse_untracked_diff": false,
+    // Back up files before discarding changes in the Git Panel so Git Undo
+    // can restore them. Local repositories only. During a merge or rebase,
+    // you can discard files without conflicts. Resolve conflicts in selected files first.
+    "stash_before_discard": false,
     // Whether to show entries with tree or flat view in the panel
     //
     // Default: false

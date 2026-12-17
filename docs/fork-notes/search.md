@@ -57,6 +57,12 @@ for the first result. Editing the query, switching tabs, moving the selection
 or closing the modal cancels that wait. File Finder's create suggestion never
 counts as a result.
 
+The All tab uses one-line rows until it has symbol matches. Then every row
+grows to fit the second line for symbol locations because `uniform_list`
+measures a single row. Symbol names use the buffer font, so that height adds
+`buffer_font_size` to the padding and location line, with 3.25 rems as the
+minimum. Single-source tabs use the source's natural row height.
+
 Check these upstream files when syncing. Counts include tests:
 
 - `Cargo.toml` registers the member and workspace dependency (two lines).
@@ -76,6 +82,9 @@ Check these upstream files when syncing. Counts include tests:
   cancels a detached request without refiltering the last results. Clearing
   the visible input drops the symbols picker. `src/detached.rs` tracks the
   latest request through cancellation and clears stale results on failure.
+- `crates/picker/src/picker.rs` makes `scroll_to_item_index` public (one
+  line). When live results remove the selected row, Search Everywhere scrolls
+  back to the top without marking the selection as moved.
 - `assets/keymaps/default-linux.json` (eight lines),
   `assets/keymaps/default-macos.json` and `assets/keymaps/default-windows.json`
   (nine each) bind double `Shift` in Workspace and tab navigation inside

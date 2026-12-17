@@ -17,6 +17,12 @@ pub enum RestoreMode {
 }
 
 pub trait ForkUndo {
+    fn start_discard_session(&self) -> BoxFuture<'_, Result<Option<std::fs::File>>>;
+
+    fn backup_discard(&self, paths: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>>;
+
+    fn restore_discard(&self, backup: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>>;
+
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>>;
 
     fn check_undo_tree(
@@ -43,24 +49,31 @@ pub trait ForkUndo {
 }
 
 impl ForkUndo for RealGitRepository {
+    fn start_discard_session(&self) -> BoxFuture<'_, Result<Option<std::fs::File>>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { git?.start_discard_session().await })
+            .boxed()
+    }
+
+    fn backup_discard(&self, paths: DiscardPaths) -> BoxFuture<'_, Result<DiscardBackup>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { DiscardBackup::create(git?, paths).await })
+            .boxed()
+    }
+
+    fn restore_discard(&self, backup: Arc<DiscardBackup>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        self.executor
+            .spawn(async move { backup.restore(git?).await })
+            .boxed()
+    }
+
     fn undo_head(&self) -> BoxFuture<'_, Result<UndoHead>> {
         let git = self.git_binary_in_worktree();
         self.executor
-            .spawn(async move {
-                // `branches` loads metadata for every local and remote branch.
-                let output = git?
-                    .run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
-                    .await?;
-                let (sha, reference) = output.split_once('\n').context("Cannot identify HEAD")?;
-                anyhow::ensure!(
-                    reference == "HEAD" || reference.starts_with("refs/heads/"),
-                    "Unexpected HEAD: {reference}"
-                );
-                Ok(UndoHead {
-                    reference: reference.into(),
-                    oid: sha.parse()?,
-                })
-            })
+            .spawn(async move { git?.undo_head().await })
             .boxed()
     }
 
@@ -188,6 +201,22 @@ impl ForkUndo for RealGitRepository {
 }
 
 impl GitBinary {
+    pub(super) async fn undo_head(&self) -> Result<UndoHead> {
+        // `branches` loads metadata for every local and remote branch.
+        let output = self
+            .run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+            .await?;
+        let (sha, reference) = output.split_once('\n').context("Cannot identify HEAD")?;
+        anyhow::ensure!(
+            reference == "HEAD" || reference.starts_with("refs/heads/"),
+            "Unexpected HEAD: {reference}"
+        );
+        Ok(UndoHead {
+            reference: reference.into(),
+            oid: sha.parse()?,
+        })
+    }
+
     async fn check_undo_additions(&self, after: &str, before: &str) -> Result<()> {
         // read-tree protects ordinary untracked files but silently replaces ignored files.
         let mut child = self

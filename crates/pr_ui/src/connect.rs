@@ -4,7 +4,7 @@ use ui_input::InputField;
 use workspace::ModalView;
 use zeroize::Zeroizing;
 
-use crate::loader::{Loader, State};
+use crate::loader::{Choice, Loader, State};
 
 pub(super) struct ConnectModal {
     loader: Entity<Loader>,
@@ -36,7 +36,7 @@ impl ConnectModal {
         }
         let token = Zeroizing::new(token.trim().to_owned());
         let accepted = self.loader.update(cx, |loader, cx| {
-            loader.refresh(Some((&self.origin, token)), cx)
+            loader.refresh(Some((&self.origin, Choice::Token(token))), cx)
         });
         if !accepted {
             let loader = self.loader.read(cx);
@@ -47,7 +47,7 @@ impl ConnectModal {
             {
                 "The repository host changed. Reopen Connect for the current host."
             } else if matches!(loader.state, State::RateLimited) {
-                "GitHub’s rate limit was reached. Try again after the next refresh."
+                "Rate limit reached. Try again after the next refresh."
             } else {
                 "Open the Pull Requests panel and try again."
             };
@@ -82,7 +82,7 @@ impl Render for ConnectModal {
                 Modal::new("connect-pull-requests", None)
                     .header(
                         ModalHeader::new()
-                            .headline("Connect to GitHub")
+                            .headline("Connect an account")
                             .show_dismiss_button(true),
                     )
                     .section(

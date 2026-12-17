@@ -259,6 +259,10 @@ pub trait PickerDelegate: Sized + 'static {
     fn supports_multi_select(&self) -> bool {
         false
     }
+    /// Show checkboxes and toggle rows on plain clicks from the first click.
+    fn click_toggles_selection(&self) -> bool {
+        false
+    }
     /// Whether the item at `ix` is part of the current multi-selection.
     fn is_item_selected(&self, _ix: usize) -> bool {
         false
@@ -1145,7 +1149,9 @@ impl<D: PickerDelegate> Picker<D> {
             return;
         }
         self.set_selected_index(ix, None, false, window, cx);
-        if self.delegate.supports_multi_select() && (secondary || self.select_instead_of_open) {
+        if self.delegate.supports_multi_select()
+            && (secondary || self.select_instead_of_open || self.delegate.click_toggles_selection())
+        {
             self.select_instead_of_open = true;
             self.delegate.toggle_item_selected(ix, window, cx);
             cx.notify();
@@ -1332,7 +1338,7 @@ impl<D: PickerDelegate> Picker<D> {
         }
     }
 
-    fn scroll_to_item_index(&mut self, ix: usize) {
+    pub fn scroll_to_item_index(&mut self, ix: usize) {
         match &mut self.element_container {
             ElementContainer::List(state) => state.scroll_to_reveal_item(ix),
             ElementContainer::UniformList(scroll_handle) => {
@@ -1360,7 +1366,8 @@ impl<D: PickerDelegate> Picker<D> {
 
         let supports_multi_select = self.delegate.supports_multi_select();
         let is_multi_selected = supports_multi_select && self.delegate.is_item_selected(ix);
-        let multi_select_active = supports_multi_select && self.select_instead_of_open;
+        let multi_select_active = supports_multi_select
+            && (self.select_instead_of_open || self.delegate.click_toggles_selection());
 
         let item_with_checkbox = if multi_select_active && selectable {
             let checkbox = self
@@ -1654,6 +1661,7 @@ mod tests {
         confirmations: Vec<(usize, bool)>,
         match_update: Option<(Duration, usize)>,
         supports_multi_select: bool,
+        checklist: bool,
         selected_items: Vec<usize>,
         multi_confirmed: Rc<Cell<Option<Vec<usize>>>>,
     }
@@ -1667,6 +1675,7 @@ mod tests {
                 confirmations: Vec::new(),
                 match_update: None,
                 supports_multi_select: false,
+                checklist: false,
                 selected_items: Vec::new(),
                 multi_confirmed: Rc::new(Cell::new(None)),
             }
@@ -1747,6 +1756,10 @@ mod tests {
 
         fn supports_multi_select(&self) -> bool {
             self.supports_multi_select
+        }
+
+        fn click_toggles_selection(&self) -> bool {
+            self.checklist
         }
 
         fn is_item_selected(&self, ix: usize) -> bool {
@@ -2027,6 +2040,14 @@ mod tests {
             Some(1),
             "the mode should be off again after confirming"
         );
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.checklist = true;
+            picker.handle_click(1, false, window, cx);
+            assert!(picker.delegate.is_item_selected(1));
+            picker.handle_click(1, false, window, cx);
+            assert!(!picker.delegate.is_item_selected(1));
+        });
+        assert_eq!(confirmed_index.take(), None);
     }
 
     #[gpui::test]
