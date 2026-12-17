@@ -12,10 +12,18 @@ impl PullRequestView {
         if self.composer.is_some() || self.submitting.is_some() {
             return;
         }
-        let input = cx.new(|cx| Editor::auto_height(2, 6, window, cx));
-        if !matches!(action, ReviewAction::Retract) {
+        let input = matches!(
+            action,
+            ReviewAction::Comment { .. }
+                | ReviewAction::Reply(_)
+                | ReviewAction::Approve
+                | ReviewAction::RequestChanges
+        )
+        .then(|| {
+            let input = cx.new(|cx| Editor::auto_height(2, 6, window, cx));
             window.focus(&input.focus_handle(cx), cx);
-        }
+            input
+        });
         self.composer = Some((action, input));
         self.message = None;
         cx.notify();
@@ -65,10 +73,11 @@ impl PullRequestView {
         else {
             return;
         };
-        let body = input.read(cx).text(cx);
-        if body.trim().is_empty()
-            && !matches!(action, ReviewAction::Approve | ReviewAction::Retract)
-        {
+        let body = input
+            .as_ref()
+            .map(|input| input.read(cx).text(cx))
+            .unwrap_or_default();
+        if input.is_some() && body.trim().is_empty() && !matches!(action, ReviewAction::Approve) {
             self.message = Some("Enter a comment before submitting.".into());
             cx.notify();
             return;
@@ -141,6 +150,25 @@ impl PullRequestView {
                 ReviewAction::Reply(_) => "Reply".into(),
                 ReviewAction::Approve => "Approve (optional comment)".into(),
                 ReviewAction::RequestChanges => "Request changes".into(),
+                ReviewAction::Merge { squash: false } => {
+                    format!("Merge into {}?", detail.target_branch).into()
+                }
+                ReviewAction::Merge { squash: true } => {
+                    format!("Squash and merge into {}?", detail.target_branch).into()
+                }
+                ReviewAction::SetDraft(true) => "Convert to draft?".into(),
+                ReviewAction::SetDraft(false) => "Mark ready for review?".into(),
+                ReviewAction::Close => "Close this pull request?".into(),
+                ReviewAction::Reopen => "Reopen this pull request?".into(),
+                ReviewAction::RequestReviewers(users) => format!(
+                    "Request review from {}?",
+                    users
+                        .iter()
+                        .map(|user| user.login.as_ref())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+                .into(),
                 ReviewAction::Retract => {
                     "Retract your latest verdict? This leaves a public dismissal message on GitHub."
                         .into()
@@ -150,9 +178,7 @@ impl PullRequestView {
             return v_flex()
                 .gap_1()
                 .child(Label::new(label))
-                .when(!matches!(action, ReviewAction::Retract), |this| {
-                    this.child(input.clone())
-                })
+                .children(input.clone())
                 .child(
                     h_flex()
                         .gap_1()
@@ -200,6 +226,7 @@ impl PullRequestView {
                     )
                 },
             )
+            .child(self.author_actions(detail, cx))
             .into_any_element()
     }
 }

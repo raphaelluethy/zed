@@ -105,3 +105,13 @@ The review tab sends a single action on explicit submission. GitHub receives
 the displayed head SHA for new comments and verdicts. Retract looks up the
 signed-in user's latest active verdict and requests dismissal. Writes never
 follow redirects. `docs/src/git.md` describes the controls and permissions.
+
+## PR5: Author actions and reviewers
+
+The tab confirms every change before sending it. Merge and squash use the
+reviewed head SHA. Only draft changes use GitHub GraphQL. The reviewer picker
+adds requests without removing existing reviewers. `crates/picker/src/picker.rs`
+lets delegates opt into checkboxes and plain-click toggling (+9/−2 production
+lines, +14 test lines). Other pickers keep
+their existing click behavior. `Cargo.lock` records the picker dependency and
+`docs/src/git.md` describes the actions.

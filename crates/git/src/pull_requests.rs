@@ -64,6 +64,7 @@ pub struct PullRequestSummary {
 #[derive(Clone, Debug)]
 pub struct PullRequestDetail {
     pub summary: PullRequestSummary,
+    pub node_id: Option<SharedString>,
     pub body: SharedString,
     pub created_at: SharedString,
     pub source_branch: SharedString,
@@ -106,6 +107,19 @@ pub enum ReviewAction {
     Approve,
     RequestChanges,
     Retract,
+    Merge {
+        squash: bool,
+    },
+    SetDraft(bool),
+    Close,
+    Reopen,
+    RequestReviewers(Vec<ReviewerCandidate>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReviewerCandidate {
+    pub login: SharedString,
+    pub id: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +236,14 @@ pub trait PullRequestHost: Send + Sync {
         token: Option<&str>,
         client: &dyn HttpClient,
     ) -> Result<PullRequestDetail>;
+
+    async fn reviewer_candidates(
+        &self,
+        remote: &ParsedGitRemote,
+        cursor: Option<&PageCursor>,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<Page<ReviewerCandidate>>;
 
     async fn submit_review(
         &self,

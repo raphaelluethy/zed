@@ -370,6 +370,8 @@ Click a pull request to open a review tab. Select a file to see its read-only di
 
 To review with a token that allows writes, place the cursor on a line and choose **Comment on line**, or click **Reply** in a thread. Choose **Approve** or **Request changes** to leave a verdict. **Retract** asks GitHub to dismiss your most recent active verdict with the message “Review retracted by its author.” Repository permissions can prevent dismissal. Each action requires **Submit**.
 
+Click **Request reviewers** to select people. Click a name again to remove it from your selection. On someone else's pull request, open **More** to merge, squash, change draft status, close, or reopen. On your own pull request, these actions appear directly in the header.
+
 In the Settings Editor, go to **Panels > Pull Request Panel** to change the dock, default width or status bar button. The corresponding `settings.json` key is `pull_request_panel`.
 
 ## Git Integrations

@@ -1,5 +1,6 @@
 mod comments;
 mod review;
+mod reviewers;
 #[cfg(test)]
 mod tests;
 
@@ -155,7 +156,7 @@ pub(super) struct PullRequestView {
     editor: Option<Entity<Editor>>,
     error: Option<SharedString>,
     request: Task<()>,
-    composer: Option<(ReviewAction, Entity<Editor>)>,
+    composer: Option<(ReviewAction, Option<Entity<Editor>>)>,
     submitting: Option<Task<()>>,
     message: Option<SharedString>,
 }

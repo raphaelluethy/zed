@@ -507,6 +507,7 @@ impl PullRequestHost for Github {
         #[derive(Deserialize)]
         struct Detail {
             number: u32,
+            node_id: Option<SharedString>,
             html_url: String,
             title: SharedString,
             user: Option<User>,
@@ -546,6 +547,7 @@ impl PullRequestHost for Github {
         .summary()?;
         Ok(PullRequestDetail {
             summary,
+            node_id: detail.node_id,
             source_branch: head.r#ref,
             target_branch: detail.base.r#ref,
             head_sha,
@@ -562,6 +564,31 @@ impl PullRequestHost for Github {
         })
     }
 
+    async fn reviewer_candidates(
+        &self,
+        remote: &ParsedGitRemote,
+        cursor: Option<&PageCursor>,
+        token: &str,
+        client: &dyn HttpClient,
+    ) -> Result<Page<ReviewerCandidate>> {
+        #[derive(Deserialize)]
+        struct Collaborator {
+            login: SharedString,
+            id: u64,
+        }
+        let api = GithubApi::new(self, Some(token), client)?;
+        let url = api.repository(remote, "collaborators?per_page=100")?;
+        let (users, next_page) = api.page::<Vec<Collaborator>>(&url, cursor).await?;
+        let items = users
+            .into_iter()
+            .map(|user| ReviewerCandidate {
+                login: user.login,
+                id: user.id,
+            })
+            .collect();
+        Ok(Page { items, next_page })
+    }
+
     async fn submit_review(
         &self,
         remote: &ParsedGitRemote,
@@ -576,6 +603,53 @@ impl PullRequestHost for Github {
         let number = detail.summary.pull_request.number;
         let commit = detail.head_sha.to_string();
         let (method, path, data) = match action {
+            ReviewAction::Merge { squash } => (
+                Method::PUT,
+                "merge".into(),
+                json!({"sha":commit,"merge_method":if *squash {"squash"} else {"merge"}}),
+            ),
+            ReviewAction::Reopen | ReviewAction::Close => (
+                Method::PATCH,
+                String::new(),
+                json!({"state":if matches!(action, ReviewAction::Close) {"closed"} else {"open"}}),
+            ),
+            ReviewAction::RequestReviewers(users) => (
+                Method::POST,
+                "requested_reviewers".into(),
+                json!({"reviewers":users.iter().map(|user|&user.login).collect::<Vec<_>>()}),
+            ),
+            ReviewAction::SetDraft(draft) => {
+                let id = detail
+                    .node_id
+                    .as_ref()
+                    .context("Missing GitHub pull request ID")?;
+                let mutation = if *draft {
+                    "convertPullRequestToDraft"
+                } else {
+                    "markPullRequestReadyForReview"
+                };
+                let query = format!(
+                    "mutation($id: ID!) {{ {mutation}(input: {{pullRequestId: $id}}) {{ pullRequest {{ isDraft }} }} }}"
+                );
+                // Enterprise GraphQL is /api/graphql, outside the REST /api/v3/ prefix.
+                let mut api = api;
+                api.base = api.base.join("../")?;
+                let result = api
+                    .write(
+                        Method::POST,
+                        api.base.join("graphql")?,
+                        json!({"query":query,"variables":{"id":id}}),
+                    )
+                    .await?;
+                ensure!(
+                    result["data"][mutation]["pullRequest"]["isDraft"] == *draft,
+                    "{}",
+                    result["errors"][0]["message"]
+                        .as_str()
+                        .unwrap_or("GitHub could not update draft status")
+                );
+                return Ok(());
+            }
             ReviewAction::Reply(thread) => (
                 Method::POST,
                 format!("comments/{}/replies", thread.parse::<u64>()?),
@@ -640,8 +714,20 @@ impl PullRequestHost for Github {
                 )
             }
         };
-        let url = api.repository(remote, &format!("pulls/{number}/{path}"))?;
-        api.write(method, url, data).await?;
+        let url = api.repository(
+            remote,
+            format!("pulls/{number}/{path}").trim_end_matches('/'),
+        )?;
+        let result = api.write(method, url, data).await?;
+        if matches!(action, ReviewAction::Merge { .. }) {
+            ensure!(
+                result["merged"] == true,
+                "{}",
+                result["message"]
+                    .as_str()
+                    .unwrap_or("GitHub could not merge this pull request")
+            );
+        }
         Ok(())
     }
 

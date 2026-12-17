@@ -625,6 +625,41 @@ fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
             "reviews/8/dismissals",
             json!({"event":"DISMISS","message":"Review retracted by its author."}),
         ),
+        (
+            ReviewAction::Merge { squash: false },
+            "PUT",
+            "merge",
+            json!({"sha":HEAD,"merge_method":"merge"}),
+        ),
+        (
+            ReviewAction::Merge { squash: true },
+            "PUT",
+            "merge",
+            json!({"sha":HEAD,"merge_method":"squash"}),
+        ),
+        (ReviewAction::Close, "PATCH", "", json!({"state":"closed"})),
+        (ReviewAction::Reopen, "PATCH", "", json!({"state":"open"})),
+        (
+            ReviewAction::RequestReviewers(vec![ReviewerCandidate {
+                login: "bob".into(),
+                id: 7,
+            }]),
+            "POST",
+            "requested_reviewers",
+            json!({"reviewers":["bob"]}),
+        ),
+        (
+            ReviewAction::SetDraft(true),
+            "POST",
+            "/graphql",
+            json!("convertPullRequestToDraft"),
+        ),
+        (
+            ReviewAction::SetDraft(false),
+            "POST",
+            "/graphql",
+            json!("markPullRequestReadyForReview"),
+        ),
     ] {
         let writes = Arc::new(AtomicUsize::new(0));
         let count = writes.clone();
@@ -638,6 +673,7 @@ fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
                     ("GET", "/repos/octo/tools/pulls/42") => {
                         let mut detail = pull(42);
                         detail["created_at"] = json!("today");
+                        detail["node_id"] = json!("PR_42");
                         detail
                     }
                     ("GET", "/repos/octo/tools/pulls/42/reviews") => json!([
@@ -647,21 +683,31 @@ fn submit_reviews_and_retract_only_the_viewers_verdict() -> Result<()> {
                     _ => {
                         assert_eq!(request.method(), method);
                         assert_eq!(
-                            request.uri().path(),
-                            format!("/repos/octo/tools/pulls/42/{path}")
-                        );
-                        assert_eq!(
                             request.extensions().get::<RedirectPolicy>(),
                             Some(&RedirectPolicy::NoFollow)
                         );
                         let mut body = Vec::new();
                         request.body_mut().read_to_end(&mut body).await?;
-                        assert_eq!(
-                            serde_json::from_slice::<serde_json::Value>(&body)?,
-                            expected
-                        );
+                        let actual = serde_json::from_slice::<serde_json::Value>(&body)?;
                         count.fetch_add(1, Ordering::SeqCst);
-                        json!({})
+                        if let Some(mutation) = expected.as_str() {
+                            assert_eq!(request.uri().path(), path);
+                            assert_eq!(actual["variables"]["id"], "PR_42");
+                            assert!(
+                                actual["query"]
+                                    .as_str()
+                                    .context("query")?
+                                    .contains(mutation)
+                            );
+                            json!({"data":{(mutation):{"pullRequest":{"isDraft":mutation=="convertPullRequestToDraft"}}}})
+                        } else {
+                            assert_eq!(
+                                request.uri().path(),
+                                format!("/repos/octo/tools/pulls/42/{path}").trim_end_matches('/')
+                            );
+                            assert_eq!(actual, expected);
+                            json!({"merged":true})
+                        }
                     }
                 };
                 Ok(Response::new(AsyncBody::from(response.to_string())))
