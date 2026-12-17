@@ -1,3 +1,4 @@
+mod comments;
 #[cfg(test)]
 mod tests;
 
@@ -97,6 +98,8 @@ struct Changes {
     detail: PullRequestDetail,
     base: Oid,
     files: Vec<PullRequestFile>,
+    threads: comments::Threads,
+    comment_error: Option<SharedString>,
 }
 
 impl Changes {
@@ -119,10 +122,20 @@ impl Changes {
             files.extend(page.items);
             cursor = page.next_page;
             if cursor.is_none() {
+                let (threads, comment_error) =
+                    match comments::load(&session, number, &mut files).await {
+                        Ok(threads) => (threads, None),
+                        Err(error) => (
+                            Default::default(),
+                            Some(format!("Could not load comments: {error}").into()),
+                        ),
+                    };
                 return Ok(Self {
                     detail,
                     base,
                     files,
+                    threads,
+                    comment_error,
                 });
             }
         }
@@ -198,18 +211,20 @@ impl PullRequestView {
         let languages = self.languages.clone();
         let base = changes.base;
         let head = changes.detail.head_sha;
+        let threads = changes.threads.get(&file.path).cloned().unwrap_or_default();
         self.request = cx.spawn_in(window, async move |this, cx| {
             let result = async {
-                let before = (file.status != StatusCode::Added).then(|| {
-                    BlobStore::read(
-                        &store,
-                        &session,
-                        base,
-                        file.previous_path.as_ref().unwrap_or(&file.path),
-                        None,
-                        cx,
-                    )
-                });
+                let before = (!matches!(file.status, StatusCode::Added | StatusCode::Unmodified))
+                    .then(|| {
+                        BlobStore::read(
+                            &store,
+                            &session,
+                            base,
+                            file.previous_path.as_ref().unwrap_or(&file.path),
+                            None,
+                            cx,
+                        )
+                    });
                 let after = (file.status != StatusCode::Deleted)
                     .then(|| BlobStore::read(&store, &session, head, &file.path, file.blob_id, cx));
                 let old = match before {
@@ -232,6 +247,11 @@ impl PullRequestView {
                 });
                 let text = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
                 let diff = cx.new(|cx| BufferDiff::new(&text, language, Some(languages), cx));
+                let old = if file.status == StatusCode::Unmodified {
+                    Some(new)
+                } else {
+                    old
+                };
                 diff.update(cx, |diff, cx| diff.set_base_text(old, text, cx))
                     .await;
                 Ok::<_, anyhow::Error>(cx.new(|cx| {
@@ -242,19 +262,38 @@ impl PullRequestView {
                 }))
             }
             .await;
+            let (buffer, error) = match result {
+                Ok(buffer) => (buffer, None),
+                Err(error) if !threads.is_empty() => {
+                    let buffer = cx.new(|cx| Buffer::local("", cx));
+                    (
+                        cx.new(|cx| MultiBuffer::singleton(buffer, cx)),
+                        Some(error.to_string().into()),
+                    )
+                }
+                Err(error) => {
+                    if let Some(view) = this.upgrade() {
+                        view.update(cx, |view, cx| {
+                            view.error = Some(error.to_string().into());
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
+            };
+            let snapshot = buffer.read_with(cx, |buffer, cx| buffer.snapshot(cx));
+            let blocks = cx
+                .background_spawn(async move { comments::blocks(&snapshot, threads) })
+                .await;
             if let Some(view) = this.upgrade() {
                 view.update_in(cx, |view, window, cx| {
-                    match result {
-                        Ok(buffer) => {
-                            view.editor = Some(cx.new(|cx| {
-                                let mut editor =
-                                    Editor::new(EditorMode::full(), buffer, None, window, cx);
-                                editor.set_read_only(true);
-                                editor
-                            }))
-                        }
-                        Err(error) => view.error = Some(error.to_string().into()),
-                    }
+                    view.error = error;
+                    view.editor = Some(cx.new(|cx| {
+                        let mut editor = Editor::new(EditorMode::full(), buffer, None, window, cx);
+                        editor.set_read_only(true);
+                        editor.insert_blocks(blocks, None, cx);
+                        editor
+                    }));
                     cx.notify();
                 })
                 .ok();
@@ -296,6 +335,11 @@ impl Render for PullRequestView {
         let detail = &changes.detail;
         let author = detail.summary.author.as_deref().unwrap_or("Unknown author");
         let count = changes.files.len();
+        let changed = changes
+            .files
+            .iter()
+            .filter(|file| file.status != StatusCode::Unmodified)
+            .count();
         let view = cx.weak_entity();
         root.child(
             v_flex()
@@ -311,7 +355,7 @@ impl Render for PullRequestView {
                 )
                 .child(
                     Label::new(format!(
-                        "{author} · {} → {} · {} · {count} files",
+                        "{author} · {} → {} · {} · {changed} files",
                         detail.source_branch,
                         detail.target_branch,
                         if detail.summary.draft {
@@ -325,6 +369,13 @@ impl Render for PullRequestView {
                         }
                     ))
                     .color(Color::Muted),
+                )
+                .when_some(
+                    changes
+                        .comment_error
+                        .clone()
+                        .or_else(|| self.editor.as_ref().and(self.error.clone())),
+                    |this, error| this.child(Label::new(error).color(Color::Warning)),
                 )
                 .when(!detail.body.is_empty(), |this| {
                     this.child(
@@ -370,8 +421,17 @@ impl Render for PullRequestView {
                                         )
                                         .child(
                                             Label::new(format!(
-                                                "+{} −{}",
-                                                file.diff_stat.added, file.diff_stat.deleted
+                                                "+{} −{}{}",
+                                                file.diff_stat.added,
+                                                file.diff_stat.deleted,
+                                                changes
+                                                    .threads
+                                                    .get(&file.path)
+                                                    .map(|threads| format!(
+                                                        " · {} threads",
+                                                        threads.len()
+                                                    ))
+                                                    .unwrap_or_default()
                                             ))
                                             .size(LabelSize::Small)
                                             .color(Color::Muted),

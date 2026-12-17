@@ -21,6 +21,13 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
                 let body = match path {
                     "/user" => json!({"login":"alice"}),
                     "pulls" => json!([]),
+                    "pulls/5/comments" => json!([
+                        {"id":7,"path":"unchanged","body":"Question","created_at":"today","html_url":"https://github.com/org/app/pull/5","line":2,"side":"RIGHT"},
+                        {"id":8,"in_reply_to_id":7,"path":"unchanged","body":"Answer","created_at":"today","html_url":"https://github.com/org/app/pull/5"}
+                    ]),
+                    "contents/unchanged" => {
+                        json!({"sha":"6".repeat(40),"content":"YQpiCmMK","encoding":"base64"})
+                    }
                     "pulls/5" => {
                         json!({"number":5,"title":"Rename","state":"open","updated_at":"today","created_at":"yesterday","html_url":"https://github.com/org/app/pull/5","base":{"ref":"main","sha":"1".repeat(40)},"head":{"ref":"topic","sha":"2".repeat(40)}})
                     }
@@ -75,4 +82,17 @@ async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
         });
     }
     assert_eq!(reads.load(Ordering::SeqCst), 2);
+    view.update_in(cx, |view, window, cx| view.select(2, window, cx));
+    cx.run_until_parked();
+    let editor = view
+        .read_with(cx, |view, _| view.editor.clone())
+        .expect("unchanged file");
+    editor.update_in(cx, |editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let rows = snapshot
+            .blocks_in_range(editor::display_map::DisplayRow(0)..snapshot.max_point().row())
+            .map(|(row, _)| row.0)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, [2], "one thread immediately below line 2");
+    });
 }

@@ -1,0 +1,150 @@
+use std::collections::BTreeMap;
+
+use editor::display_map::{BlockPlacement, BlockProperties, BlockStyle};
+use multi_buffer::{Anchor, MultiBufferRow, MultiBufferSnapshot};
+
+use super::*;
+
+pub(super) type Threads = BTreeMap<RepoPath, Vec<Arc<Vec<ReviewComment>>>>;
+
+pub(super) async fn load(
+    session: &Session,
+    number: u32,
+    files: &mut Vec<PullRequestFile>,
+) -> Result<Threads> {
+    let mut cursor = None;
+    let mut grouped = BTreeMap::<SharedString, Vec<ReviewComment>>::new();
+    let mut bytes = 0;
+    for _ in 0..50 {
+        let page = session
+            .host()?
+            .review_comments(
+                &session.target.remote,
+                number,
+                cursor.as_ref(),
+                Some(&session.token),
+                session.client.as_ref(),
+            )
+            .await?;
+        for comment in page.items {
+            bytes += comment.body.len();
+            ensure!(bytes <= 16 * 1024 * 1024, "Comments exceed 16 MiB");
+            grouped
+                .entry(comment.thread_id.clone())
+                .or_default()
+                .push(comment);
+        }
+        cursor = page.next_page;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    ensure!(cursor.is_none(), "Too many comments");
+    let mut threads = Threads::new();
+    for mut thread in grouped.into_values() {
+        thread.sort_by_key(|comment| comment.id);
+        if let Some(root) = thread.first() {
+            threads
+                .entry(root.path.clone())
+                .or_default()
+                .push(Arc::new(thread));
+        }
+    }
+    for path in threads.keys() {
+        if !files.iter().any(|file| file.path == *path) {
+            files.push(PullRequestFile {
+                path: path.clone(),
+                previous_path: None,
+                status: StatusCode::Unmodified,
+                blob_id: None,
+                diff_stat: Default::default(),
+                patch: None,
+            });
+        }
+    }
+    Ok(threads)
+}
+
+pub(super) fn blocks(
+    snapshot: &MultiBufferSnapshot,
+    threads: Vec<Arc<Vec<ReviewComment>>>,
+) -> Vec<BlockProperties<Anchor>> {
+    let mut anchors = BTreeMap::new();
+    for thread in &threads {
+        if let Some(root) = thread.first()
+            && let Some(line) = root.line
+        {
+            anchors.insert((root.side == Some(DiffSide::Left), line), None);
+        }
+    }
+    // Expanded deletions carry base-buffer row numbers, not head row numbers.
+    if !anchors.is_empty() {
+        for row in snapshot.row_infos(MultiBufferRow(0)) {
+            let (Some(line), Some(display)) = (row.buffer_row, row.multibuffer_row) else {
+                continue;
+            };
+            let deleted = row.diff_status.is_some_and(|status| status.is_deleted());
+            if let Some(anchor) = anchors.get_mut(&(deleted, line + 1)) {
+                *anchor = Some(snapshot.anchor_before(language::Point::new(display.0, 0)));
+            }
+        }
+    }
+    threads
+        .into_iter()
+        .filter_map(|thread| {
+            let root = thread.first()?;
+            let anchor = root.line.and_then(|line| {
+                anchors
+                    .get(&(root.side == Some(DiffSide::Left), line))
+                    .copied()
+                    .flatten()
+            });
+            let location = match (anchor, root.line.or(root.original_line)) {
+                (None, Some(line)) => format!("Outdated · line {line}"),
+                (_, Some(line)) => format!("Line {line}"),
+                _ => "File comment".to_string(),
+            };
+            let id = root.id;
+            Some(BlockProperties {
+                placement: anchor
+                    .map(BlockPlacement::Below)
+                    .unwrap_or(BlockPlacement::Above(Anchor::Min)),
+                height: Some((thread.len() as u32 * 3 + 2).min(14)),
+                style: BlockStyle::Sticky,
+                priority: id as usize,
+                render: Arc::new(move |cx| {
+                    v_flex()
+                        .id(("thread", id))
+                        .overflow_y_scroll()
+                        .w_full()
+                        .h(cx.line_height * cx.height as f32)
+                        .bg(cx.app.theme().colors().panel_background)
+                        .px_3()
+                        .py_1()
+                        .gap_1()
+                        .child(
+                            Label::new(location.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .children(thread.iter().enumerate().map(|(index, comment)| {
+                            v_flex()
+                                .flex_none()
+                                .when(index > 0, |this| this.pl_4())
+                                .child(
+                                    Label::new(
+                                        comment
+                                            .author
+                                            .clone()
+                                            .unwrap_or_else(|| "Unknown author".into()),
+                                    )
+                                    .color(Color::Accent),
+                                )
+                                .child(comment.body.clone())
+                        }))
+                        .into_any_element()
+                }),
+            })
+        })
+        .collect()
+}

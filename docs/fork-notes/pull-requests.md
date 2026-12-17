@@ -91,3 +91,10 @@ tab caches up to 16 blobs by SHA and 64 path lookups. The view owns the tasks
 so closing the tab cancels downloads. `crates/git_hosting_providers/Cargo.toml`
 adds the workspace base64 decoder for file contents. `Cargo.lock` records
 the dependencies and `docs/src/git.md` describes the tab.
+
+## PR3b: Review threads
+
+The view groups inline comments by thread, adds files that only have comments
+and places editor blocks below the corresponding base or head lines. File-level
+and outdated threads appear above the first line, even if the file no longer
+loads. No upstream hooks changed.
