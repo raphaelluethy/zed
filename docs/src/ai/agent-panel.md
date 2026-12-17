@@ -258,6 +258,9 @@ edits that [external agents](./external-agents.md) write directly to disk and
 report through the Agent Client Protocol (ACP). **Reject** deletes a file only
 when Zed can verify that the agent created it.
 
+After you turn this on, Zed reviews only new edits it can match to project files
+on disk; other edits stay on disk without review.
+
 Review is off by default for these edits. Open the Settings Editor
 ({#kb zed::OpenSettings}), go to **AI → Agent Configuration**, and turn on
 **Review External Agent Edits**.
