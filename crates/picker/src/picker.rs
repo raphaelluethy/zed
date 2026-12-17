@@ -1261,7 +1261,8 @@ impl<D: PickerDelegate> Picker<D> {
         });
     }
 
-    fn matches_updated(
+    /// Refresh the list and preview, dropping any pending update task and its confirm replay.
+    pub fn matches_updated(
         &mut self,
         scroll_behavior: ScrollBehavior,
         window: &mut Window,

@@ -19,6 +19,8 @@ Press {#kb search_everywhere::Toggle} or run {#action search_everywhere::Toggle}
 
 The **All** tab shows up to five matches per group. Choose **Show all** to open the full group, or use {#kb search_everywhere::NextTab} and {#kb search_everywhere::PreviousTab} to switch between **All**, **Types**, **Files**, **Symbols** and **Actions** without losing your query. Press `Enter` to open a file, jump to a symbol or run an action.
 
+Choose **Preview** to read the selected file or see a symbol's definition without opening it. Use the controls next to **Preview** to place the preview below the results or to their right.
+
 Symbols require a language server that supports workspace symbol search. **Types** shows only classes, structs, interfaces and enums among the first 100 matches from **Symbols**. If a type is missing, try a more specific query.
 
 The JetBrains keymap keeps double `Shift` for the command palette. To use it for Search Everywhere instead, change the shortcut in the [Keymap Editor](./key-bindings.md#keymap-editor) or add this binding to `keymap.json`:

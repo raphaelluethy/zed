@@ -114,6 +114,40 @@ fn symbol(name: &str, kind: lsp::SymbolKind) -> lsp::SymbolInformation {
 }
 
 #[gpui::test]
+async fn preview_follows_file_and_type_selection(cx: &mut TestAppContext) {
+    let (_workspace, server, cx) = setup(cx).await;
+    server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(|_, _| async {
+        Ok(Some(lsp::WorkspaceSymbolResponse::Flat(vec![
+            symbol("example", lsp::SymbolKind::FUNCTION),
+            symbol("Example", lsp::SymbolKind::STRUCT),
+        ])))
+    });
+    let (sender, mut previews) = mpsc::unbounded();
+    let _subscription = cx.update(|_, cx| {
+        cx.observe_new(move |editor: &mut Editor, _, cx| {
+            if editor.read_only(cx) {
+                sender.unbounded_send(cx.entity()).expect("preview editor");
+            }
+        })
+    });
+    cx.dispatch_action(Toggle);
+    cx.simulate_input("example4");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    cx.dispatch_action(picker::SetPreviewRight);
+    let preview = previews.try_recv().expect("read-only preview");
+    assert_eq!(preview.read_with(cx, |editor, cx| editor.text(cx)), "four");
+    cx.simulate_keystrokes("backspace 2");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert_eq!(preview.read_with(cx, |editor, cx| editor.text(cx)), "two");
+    cx.simulate_keystrokes("backspace tab");
+    cx.executor().advance_clock(SYMBOL_DELAY);
+    cx.run_until_parked();
+    assert!(preview.read_with(cx, |editor, cx| editor.text(cx).contains("struct Example")));
+}
+
+#[gpui::test]
 async fn grouped_results_and_tab_navigation(cx: &mut TestAppContext) {
     let (workspace, server, cx) = setup(cx).await;
     let mut requests =

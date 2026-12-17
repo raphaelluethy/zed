@@ -1,3 +1,4 @@
+mod preview;
 #[cfg(test)]
 mod tests;
 
@@ -8,10 +9,11 @@ use gpui::{
     Render, Subscription, Task, WeakEntity, Window, actions,
 };
 use language::SymbolKind;
-use picker::{ErasedEditor, Picker, PickerDelegate};
+use picker::{ErasedEditor, Picker, PickerDelegate, PreviewUpdate, ScrollBehavior};
+use preview::PreviewTarget;
 use project::Project;
 use project_symbols::ProjectSymbolsDelegate;
-use std::{sync::Arc, time::Duration};
+use std::{cell::RefCell, sync::Arc, time::Duration};
 use ui::{Divider, ListItem, ListSubHeader, ToggleButtonGroup, ToggleButtonSimple, prelude::*};
 use workspace::{DismissDecision, ModalView, Workspace};
 
@@ -69,6 +71,7 @@ impl SearchEverywhere {
                     cx.new(|cx| Picker::uniform_list(files, window, cx).reopenable(false, cx));
                 let actions =
                     cx.new(|cx| Picker::uniform_list(actions, window, cx).reopenable(false, cx));
+                let preview = Arc::new(preview::SearchPreview::new(project.clone(), cx));
                 let delegate = SearchDelegate {
                     modal,
                     workspace: handle,
@@ -111,8 +114,9 @@ impl SearchEverywhere {
                     selected: 0,
                     selection_moved: false,
                     pending_confirm: None,
+                    preview_target: RefCell::default(),
                 };
-                Picker::uniform_list(delegate, window, cx)
+                Picker::uniform_list_with_preview(delegate, preview, window, cx)
                     .reopenable(false, cx)
                     .initial_width(rems(42.))
                     .show_scrollbar(true)
@@ -228,6 +232,7 @@ struct SearchDelegate {
     selected: usize,
     selection_moved: bool,
     pending_confirm: Option<bool>,
+    preview_target: RefCell<Option<PreviewTarget>>,
 }
 
 impl SearchDelegate {
@@ -380,6 +385,9 @@ impl SearchDelegate {
             Tab::Symbols => symbol_count,
             Tab::Actions => actions,
         };
+        if self.count == 0 {
+            self.preview_target.get_mut().take();
+        }
         // Enter confirms the selected row, even while another source is pending.
         // Only an empty list waits for the first result.
         let retained = previous.and_then(|row| match self.tab {
@@ -409,17 +417,16 @@ impl SearchDelegate {
         if *previous == results {
             return;
         }
-        cx.notify();
         // Types can change even when the total number of symbols stays the same.
         let rebuild = previous.count != results.count || picker.delegate.tab == Tab::Types;
         *previous = results;
         if rebuild {
-            let selected = picker.delegate.rebuild(cx);
-            if picker.delegate.selection_moved {
-                picker.set_selected_index(selected, None, true, window, cx);
-            } else {
-                picker.delegate.selected = selected;
-            }
+            picker.delegate.selected = picker.delegate.rebuild(cx);
+        }
+        if rebuild || picker.delegate.preview_changed(cx) {
+            picker.matches_updated(ScrollBehavior::RevealSelected, window, cx);
+        } else {
+            cx.notify();
         }
         if let Some(secondary) = picker.delegate.pending_confirm.take() {
             picker.delegate.confirm(secondary, window, cx);
@@ -537,6 +544,16 @@ impl PickerDelegate for SearchDelegate {
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<Self>>) {
         self.modal.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
+    }
+
+    fn try_get_preview_data_for_match(&self, cx: &App) -> Option<PreviewUpdate> {
+        let target = self.selected_target(cx)?;
+        if self.preview_target.borrow().as_ref() == Some(&target) {
+            return None;
+        }
+        let update = target.update();
+        self.preview_target.replace(Some(target));
+        Some(update)
     }
 
     fn render_editor(

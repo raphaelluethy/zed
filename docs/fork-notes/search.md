@@ -57,10 +57,6 @@ for the first result. Editing the query, switching tabs, moving the selection
 or closing the modal cancels that wait. File Finder's create suggestion never
 counts as a result.
 
-The All tab uses one-line rows until it has symbol matches. Then every row
-grows to fit the second line for symbol locations because `uniform_list`
-measures a single row. Single-source tabs use the source's natural row height.
-
 Check these upstream files when syncing. Counts include tests:
 
 - `Cargo.toml` registers the member and workspace dependency (two lines).
@@ -97,3 +93,21 @@ The detached history change reduced median open-to-first-draw time from
 unoptimized test used a fake filesystem with Zed's tracked paths (3,047
 visible files including fixtures), 419 available actions and an in-memory
 database. These timings compare the two paths, not production frame rates.
+
+## SE3: Search Everywhere preview {#se3}
+
+The visible picker uses `uniform_list_with_preview`. Variable-height rows
+slowed scrolling even at All's 21-row limit and with the same row heights.
+Keep the space for two-line symbols in All. The preview creates its editor
+on first use, loads only the selected file or symbol and cancels the previous
+load when the target changes. Actions and Show all clear the previous preview.
+
+Upstream files to check when syncing:
+
+- `crates/picker/src/picker.rs` exposes `matches_updated` so results arriving
+  after the query task finishes can reveal the selection and refresh the
+  preview without restarting the query.
+- `Cargo.lock` records `picker_preview` for `search_everywhere`. The manifest,
+  modal, tests and indexed file lookup in `crates/file_finder/src/detached.rs`
+  are fork-only.
+- `docs/src/finding-navigating.md` describes the preview controls.
