@@ -219,6 +219,60 @@ async fn discard_undo_partial_failure_keeps_backup_ref(cx: &mut TestAppContext) 
     assert_eq!(git(path, &refs).await, reference);
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn discard_stops_if_selection_changes_before_checkout(cx: &mut TestAppContext) {
+    let (directory, _project, repository) = real_repository(cx).await;
+    let path = directory.path();
+    let state = repository
+        .read_with(cx, |repository, _| repository.repository_state.clone())
+        .await
+        .expect("repository state");
+    let RepositoryState::Local(local) = state else {
+        panic!("expected local repository")
+    };
+    local.backend.set_trusted(true);
+    std::fs::write(path.join("second"), "staged").expect("second");
+    git(path, &["add", "second"]).await;
+    std::fs::write(path.join("second"), "working").expect("edit second");
+    std::fs::write(path.join("tracked"), "edited").expect("edit first");
+    std::fs::write(path.join(".gitattributes"), "tracked filter=edit-second\n").expect("filter");
+    git(
+        path,
+        &[
+            "config",
+            "filter.edit-second.smudge",
+            "printf later >> second; cat",
+        ],
+    )
+    .await;
+    let discard = RecordedOperation::Discard(DiscardPaths {
+        all: vec![repo_path("tracked")],
+        unstaged: vec![repo_path("second")],
+        ..Default::default()
+    });
+    let error = repository
+        .update(cx, |repository, cx| repository.run_recorded(discard, cx))
+        .await
+        .expect("discard job")
+        .expect_err("second file changed");
+    assert!(error.to_string().contains("second"), "{error:#}");
+    assert_eq!(
+        std::fs::read(path.join("second")).expect("read"),
+        b"workinglater"
+    );
+    let reference = git(
+        path,
+        &["for-each-ref", "--format=%(refname)", "refs/zed/discard"],
+    )
+    .await;
+    assert!(!reference.is_empty() && error.to_string().contains(&reference));
+    assert_eq!(
+        git(path, &["show", &format!("{reference}:tracked")]).await,
+        "edited"
+    );
+}
+
 #[gpui::test]
 async fn discard_failed_session_does_not_create_backup(cx: &mut TestAppContext) {
     let (directory, _project, repository) = real_repository(cx).await;

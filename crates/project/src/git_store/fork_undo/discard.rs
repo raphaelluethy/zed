@@ -137,6 +137,7 @@ pub(super) async fn run(
             let environment = Arc::new(environment);
             for (commit, entries) in [(Some("HEAD"), &paths.all), (None, &paths.unstaged)] {
                 for chunk in entries.chunks(128) {
+                    backup.check_files(chunk)?;
                     backend
                         .checkout_files(
                             commit.map(str::to_owned),
@@ -147,12 +148,14 @@ pub(super) async fn run(
                 }
             }
             for chunk in paths.added.chunks(128) {
+                backup.check_files(chunk)?;
                 backend
                     .unstage_paths(chunk.to_vec(), environment.clone())
                     .await?;
             }
             for path in paths.trash() {
                 if backup.existed(path) {
+                    backup.check_files(std::slice::from_ref(path))?;
                     fs.trash(&root.join(path.as_std_path()), RemoveOptions::default())
                         .await?;
                 }

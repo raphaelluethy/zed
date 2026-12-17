@@ -35,6 +35,29 @@ struct Blob {
 
 type Files = HashMap<RepoPath, Blob>;
 
+fn metadata_matches(path: &Path, expected: Option<&fs::Metadata>) -> Result<bool> {
+    let current = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(expected.is_none()),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    let unchanged = current.file_type() == expected.file_type()
+        && current.len() == expected.len()
+        && current.modified()? == expected.modified()?;
+    #[cfg(unix)]
+    let unchanged = {
+        use std::os::unix::fs::MetadataExt as _;
+        unchanged
+            && current.dev() == expected.dev()
+            && current.ino() == expected.ino()
+            && current.mode() == expected.mode()
+    };
+    Ok(unchanged)
+}
+
 pub struct DiscardBackup {
     git: Arc<GitBinary>,
     reference: String,
@@ -43,6 +66,7 @@ pub struct DiscardBackup {
     head: Option<UndoHead>,
     index: Files,
     before: Files,
+    metadata: HashMap<RepoPath, fs::Metadata>,
     after: Option<Files>,
     keep: AtomicBool,
 }
@@ -66,6 +90,16 @@ impl DiscardBackup {
 
     pub fn existed(&self, path: &RepoPath) -> bool {
         self.before.contains_key(path)
+    }
+
+    pub fn check_files(&self, paths: &[RepoPath]) -> Result<()> {
+        for path in paths {
+            ensure!(
+                metadata_matches(&self.git.checked_file(path)?, self.metadata.get(path))?,
+                "Cannot discard: {path:?} changed after backup"
+            );
+        }
+        Ok(())
     }
 
     pub(super) async fn create(mut git: GitBinary, paths: DiscardPaths) -> Result<Self> {
@@ -153,6 +187,10 @@ impl DiscardBackup {
             ])
             .await?;
         let oid = commit.parse()?;
+        let mut metadata = HashMap::default();
+        for path in before.keys() {
+            metadata.insert(path.clone(), fs::symlink_metadata(git.checked_file(path)?)?);
+        }
         ensure!(
             git.discard_entries(&paths, None).await? == initial_index
                 && git.working_files(&paths, false).await? == before,
@@ -173,6 +211,7 @@ impl DiscardBackup {
             head,
             index,
             before,
+            metadata,
             after: None,
             keep: AtomicBool::new(false),
         })
@@ -229,6 +268,7 @@ impl DiscardBackup {
             .executor
             .clone()
             .spawn(async move {
+                self.metadata = HashMap::default();
                 let result: Result<()> = async {
                     outcome?;
                     let after = self.git.working_files(&self.paths, false).await?;
@@ -342,24 +382,10 @@ impl DiscardBackup {
             }
             for path in self.paths.iter() {
                 let destination = git.checked_file(path)?;
-                if let Some(expected) = metadata.get(path) {
-                    let current = fs::symlink_metadata(&destination)?;
-                    let unchanged = current.file_type() == expected.file_type()
-                        && current.len() == expected.len()
-                        && current.modified()? == expected.modified()?;
-                    #[cfg(unix)]
-                    let unchanged = {
-                        use std::os::unix::fs::MetadataExt as _;
-                        unchanged
-                            && current.dev() == expected.dev()
-                            && current.ino() == expected.ino()
-                            && current.mode() == expected.mode()
-                    };
-                    ensure!(
-                        unchanged,
-                        "Cannot undo discard: {path:?} changed during undo"
-                    );
-                }
+                ensure!(
+                    metadata_matches(&destination, metadata.get(path))?,
+                    "Cannot undo discard: {path:?} changed during undo"
+                );
                 if let Some(file) = prepared.remove(path) {
                     if after.contains_key(path) {
                         file.persist(destination)?;
