@@ -167,6 +167,21 @@ fn open(
     }
 }
 
+// ConflictSet only recognizes complete blocks. A lone separator can be a
+// Markdown heading underline.
+fn marker_line(text: &language::Rope) -> Option<usize> {
+    let mut lines = text.chunks().lines();
+    let mut number = 0;
+    while let Some(line) = lines.next() {
+        number += 1;
+        if line.starts_with("<<<<<<<") || line.starts_with(">>>>>>>") || line.starts_with("|||||||")
+        {
+            return Some(number);
+        }
+    }
+    None
+}
+
 enum Preview {
     Text(SharedString),
     WholeFile(SharedString),
@@ -176,7 +191,7 @@ enum Preview {
 impl Preview {
     fn from_stages(
         stages: Result<ConflictStages>,
-    ) -> Result<(SharedString, merge_editor::Stages<Vec<u8>>), Self> {
+    ) -> Result<(SharedString, merge_editor::Stages<Vec<u8>>, bool), Self> {
         let stages = match stages {
             Ok(stages) => stages,
             Err(error) if error.is::<ConflictStagesTooLarge>() => {
@@ -210,7 +225,11 @@ impl Preview {
                 format!("Binary file   ·   {summary}").into(),
             ))
         } else if let (Some(ours), Some(theirs)) = (stages.ours, stages.theirs) {
-            Ok((summary.into(), ([ours, theirs], stages.base)))
+            Ok((
+                summary.into(),
+                ([ours, theirs], stages.base),
+                stages.uses_binary_merge,
+            ))
         } else {
             Err(Self::WholeFile(
                 format!("{summary}. Choosing the absent side deletes the file.").into(),
@@ -361,7 +380,7 @@ impl ConflictResolutionView {
         let existing = self.editors.get(&path).map(|editor| editor.buffer.clone());
         self.load = Some(cx.spawn_in(window, async move |this, cx| {
             let opened = async {
-                let (summary, stages) = Preview::from_stages(stages.await)?;
+                let (summary, stages, uses_binary_merge) = Preview::from_stages(stages.await)?;
                 let buffer = if let Some(buffer) = existing {
                     buffer
                 } else if let Some(project_path) = project_path {
@@ -374,10 +393,12 @@ impl ConflictResolutionView {
                 } else {
                     return Err(Preview::WholeFile("File outside the project.".into()));
                 };
-                let sides = buffer
-                    .read_with(cx, |buffer, cx| MergeEditor::decode(buffer, stages, cx))
+                let (sides, seed) = buffer
+                    .read_with(cx, |buffer, cx| {
+                        MergeEditor::decode(buffer, stages, uses_binary_merge, cx)
+                    })
                     .await;
-                Ok((summary, buffer, sides))
+                Ok((summary, buffer, sides, seed))
             }
             .await;
             this.update_in(cx, |this, window, cx| {
@@ -386,7 +407,7 @@ impl ConflictResolutionView {
                 }
                 this.load = None;
                 cx.notify();
-                let (summary, buffer, sides) = match opened {
+                let (summary, buffer, sides, seed) = match opened {
                     Ok(opened) => opened,
                     Err(preview) => {
                         this.preview = Some(preview);
@@ -395,6 +416,13 @@ impl ConflictResolutionView {
                 };
                 this.preview = Some(Preview::Text(summary));
                 if !this.editors.contains_key(&path) {
+                    if let Some(seed) = seed
+                        && this.writable(cx)
+                        && this.unmerged(&path, cx)
+                        && this.mutation.is_none()
+                    {
+                        seed.apply(&buffer, cx);
+                    }
                     let merge = MergeEditor::new(path.clone(), project, buffer, window, cx);
                     let editor = merge.result.clone();
                     this.editors.insert(path.clone(), merge);
@@ -511,18 +539,8 @@ impl ConflictResolutionView {
         let absolute_path = self.repository.read(cx).repo_path_to_abs_path(&path);
         let fs = self.project.read(cx).fs().clone();
         let check = cx.background_spawn(async move {
-            // ConflictSet drives the inline controls, but only recognizes complete blocks.
-            // A lone separator can be a Markdown heading underline.
-            let mut lines = snapshot.text_for_range(0..snapshot.len()).lines();
-            let mut line_number = 0usize;
-            while let Some(line) = lines.next() {
-                line_number += 1;
-                ensure!(
-                    !line.starts_with("<<<<<<<")
-                        && !line.starts_with(">>>>>>>")
-                        && !line.starts_with("|||||||"),
-                    "Remove the conflict marker on line {line_number} and save the file, or stage the file from the Git panel if the line is intentional."
-                );
+            if let Some(line_number) = marker_line(snapshot.as_rope()) {
+                anyhow::bail!("Remove the conflict marker on line {line_number} and save the file, or stage the file from the Git panel if the line is intentional.");
             }
             let metadata = fs
                 .metadata(&absolute_path)

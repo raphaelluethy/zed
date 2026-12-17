@@ -77,6 +77,7 @@ fn conflict_in_files(fs: &FakeFs, operation: GitOperation, names: &[&str]) {
                     ours: Some(b"ours".to_vec()),
                     theirs: Some(b"theirs".to_vec()),
                     is_binary: name == "c.bin",
+                    uses_binary_merge: false,
                 },
             );
         }
@@ -112,6 +113,85 @@ fn click(selector: &'static str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+async fn markerless_git_merge_seeds_clean_changes_and_conflicts_in_one_edit(
+    cx: &mut TestAppContext,
+) {
+    let (fs, project) = project(cx).await;
+    let ours = "local\nkeep\nold\nspace\ncommon change\ngap\nleft";
+    fs.insert_file(path!("/project/b.txt"), ours.as_bytes().to_vec())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state.fork_operations.conflict_stages.insert(
+            repo_path("b.txt"),
+            ConflictStages {
+                base: Some(b"old\nkeep\nold\nspace\nold\ngap\nold".to_vec()),
+                ours: Some(ours.as_bytes().to_vec()),
+                theirs: Some(b"old\nkeep\nremote\nspace\ncommon change\ngap\nright".to_vec()),
+                is_binary: false,
+                uses_binary_merge: true,
+            },
+        );
+    })
+    .expect("set stages");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    let buffer = view.read_with(&cx, |view, _| {
+        view.editors
+            .get(&repo_path("b.txt"))
+            .expect("editor")
+            .buffer
+            .clone()
+    });
+    let text = |cx: &VisualTestContext| buffer.read_with(cx, |buffer, _| buffer.text());
+    let expected = "local\nkeep\nremote\nspace\ncommon change\ngap\n<<<<<<< LOCAL\nleft\n=======\nright\n>>>>>>> REMOTE\n";
+    assert_eq!(text(&cx), expected);
+    assert_eq!(
+        fs.load(path!("/project/b.txt").as_ref())
+            .await
+            .expect("disk"),
+        ours
+    );
+    click("merge-Theirs-0", &mut cx);
+    assert_eq!(
+        text(&cx),
+        "local\nkeep\nremote\nspace\ncommon change\ngap\nright\n"
+    );
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&cx), expected);
+    cx.dispatch_action(Undo);
+    assert_eq!(text(&cx), ours);
+}
+
+#[gpui::test]
+async fn markerless_git_merge_keeps_manual_resolutions(cx: &mut TestAppContext) {
+    let (fs, project) = project(cx).await;
+    fs.insert_file(path!("/project/b.txt"), b"mine".to_vec())
+        .await;
+    conflict(&fs, GitOperation::Merge);
+    fs.with_git_state(path!("/project/.git").as_ref(), true, |state| {
+        state
+            .fork_operations
+            .conflict_stages
+            .get_mut(&repo_path("b.txt"))
+            .expect("stages")
+            .uses_binary_merge = true;
+    })
+    .expect("set -merge");
+    cx.run_until_parked();
+    let (workspace, mut cx) = window(project, cx);
+    let view = tab(&workspace, &mut cx);
+    select(&view, "b.txt", &mut cx);
+    view.read_with(&cx, |view, cx| {
+        let editor = view.editors.get(&repo_path("b.txt")).expect("editor");
+        assert_eq!(editor.result.read(cx).text(cx), "mine");
+        assert!(!view.is_dirty(cx));
+    });
+}
+
+#[gpui::test]
 async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut TestAppContext) {
     let (fs, project) = project(cx).await;
     let utf16 = |text: &str| {
@@ -132,7 +212,7 @@ async fn side_panes_use_the_result_encoding_and_normalize_line_endings(cx: &mut 
                 base: None,
                 ours: Some(utf16("café\r\n")),
                 theirs: Some(utf16("\u{feff}日本語\r\n")),
-                is_binary: false,
+                ..Default::default()
             },
         );
     })
@@ -169,7 +249,7 @@ async fn stage_highlights_follow_edits_and_base_is_optional(cx: &mut TestAppCont
                 base: Some(b"color white\nkeep\nbase\n".to_vec()),
                 ours: Some(b"color green\nextra\nkeep\nours\n".to_vec()),
                 theirs: Some(b"color blue\nkeep\ntheirs\n".to_vec()),
-                is_binary: false,
+                ..Default::default()
             },
         );
     })
@@ -663,7 +743,8 @@ async fn empty_choice_controls_stay_above_the_next_conflict(cx: &mut TestAppCont
 async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     init(cx);
     cx.executor().allow_parking();
-    let tree = util::test::TempTree::new(json!({".git": {}, "file": "base\n"}));
+    let tree =
+        util::test::TempTree::new(json!({".git": {}, "file": "base\n", "resolved": "base\n"}));
     let git = async |arguments: &[&str]| {
         let output = util::command::new_command("git")
             .current_dir(tree.path())
@@ -683,15 +764,20 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
     };
     git(&["config", "user.name", "Test"]).await;
     git(&["config", "user.email", "test@example.com"]).await;
-    git(&["add", "file"]).await;
+    git(&["add", "file", "resolved"]).await;
     git(&["commit", "-m", "base"]).await;
     git(&["checkout", "-b", "topic"]).await;
-    std::fs::write(tree.path().join("file"), "theirs\n").expect("topic file");
+    for name in ["file", "resolved"] {
+        std::fs::write(tree.path().join(name), "theirs\n").expect("topic file");
+    }
     git(&["commit", "-am", "topic"]).await;
     git(&["checkout", "main"]).await;
-    std::fs::write(tree.path().join("file"), "ours\n").expect("main file");
+    for name in ["file", "resolved"] {
+        std::fs::write(tree.path().join(name), "ours\n").expect("main file");
+    }
     git(&["commit", "-am", "main"]).await;
     git(&["merge", "topic"]).await;
+    git(&["checkout", "--ours", "--", "resolved"]).await;
 
     let project = Project::test(fs::RealFs::new(None, cx.executor()), [tree.path()], cx).await;
     let (workspace, mut cx) = window(project.clone(), cx);
@@ -706,6 +792,18 @@ async fn real_merge_from_terminal_to_continue(cx: &mut TestAppContext) {
         assert!(workspace.has_notification(&notification_id(repository.read(cx).id)))
     });
     let view = tab(&workspace, &mut cx);
+    select(&view, "resolved", &mut cx);
+    view.condition::<ItemEvent>(&cx, |view, _| view.load.is_none())
+        .await;
+    view.read_with(&cx, |view, cx| {
+        let editor = view.editors.get(&repo_path("resolved")).expect("resolved");
+        assert_eq!(editor.result.read(cx).text(cx), "ours\n");
+        assert!(!view.is_dirty(cx));
+    });
+    view.update(&mut cx, ConflictResolutionView::mark_resolved);
+    view.condition::<ItemEvent>(&cx, |view, _| view.mutation.is_none())
+        .await;
+    assert_eq!(git(&["show", ":resolved"]).await, "ours\n");
     select(&view, "file", &mut cx);
     view.condition::<ItemEvent>(&cx, |view, _| view.load.is_none())
         .await;

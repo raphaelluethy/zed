@@ -588,7 +588,7 @@ async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestA
         .expect("conflict");
     fs::write(
         path.join(".gitattributes"),
-        "tracked text eol=crlf filter=marker\n",
+        "tracked text eol=crlf filter=marker -merge\n",
     )
     .expect("set filter");
     git_command(
@@ -615,6 +615,7 @@ async fn conflict_stages_use_checkout_filters_and_cap_total_bytes(cx: &mut TestA
     assert_eq!(stages.ours.as_deref(), Some(b"main\r\n".as_slice()));
     assert_eq!(stages.theirs.as_deref(), Some(b"topic\r\n".as_slice()));
     assert!(!stages.is_binary);
+    assert!(stages.uses_binary_merge);
     for limit_bytes in [7, 21] {
         let error = repository
             .load_conflict_stages_with_limit(tracked.clone(), limit_bytes)

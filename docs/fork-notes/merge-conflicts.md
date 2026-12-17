@@ -117,6 +117,19 @@ Larger changes keep the line highlight.
 
 MC3c changes no upstream files and fixes no upstream bug.
 
+## MC4: Merge text without conflict markers
+
+Git can leave a text file marked `-merge` or `merge=binary` unchanged in the working tree.
+The stage loader checks the `merge` attribute alongside `ls-files`. On other
+paths, the tab leaves `git checkout --ours` resolutions alone.
+When Result has no unsaved changes or conflict markers and matches Ours,
+the merge editor applies clean changes and inserts markers where both sides
+changed the same lines differently. Undo reverses the entire merge in one
+step. Nothing is saved or staged automatically. A manual resolution stays
+intact, even if it differs from Ours by just one character.
+
+MC4 changes no upstream files and fixes no upstream bug.
+
 ## `git_store` follow-up: Consecutive conflicts in the same file
 
 If a rebase or cherry-pick stops on the same file in two consecutive commits,

@@ -12,6 +12,7 @@ use std::{collections::VecDeque, ops::Range, sync::Arc};
 use ui::{Checkbox, ToggleState};
 
 mod diff;
+mod merge_regions;
 mod navigation;
 use navigation::Navigation;
 
@@ -293,9 +294,11 @@ impl MergeEditor {
     pub(super) fn decode(
         buffer: &Buffer,
         (stages, base): Stages<Vec<u8>>,
+        seed_markerless: bool,
         cx: &App,
-    ) -> Task<Stages<Rope>> {
+    ) -> Task<(Stages<Rope>, Option<merge_regions::Seed>)> {
         let encoding = buffer.encoding();
+        let opening = (seed_markerless && !buffer.is_dirty()).then(|| buffer.text_snapshot());
         cx.background_spawn(async move {
             let decode = |bytes: Vec<u8>| {
                 let (text, _, _) = encoding.decode(&bytes);
@@ -307,7 +310,9 @@ impl MergeEditor {
                     Rope::from(text.as_ref())
                 }
             };
-            (stages.map(decode), base.map(decode))
+            let stages = (stages.map(decode), base.map(decode));
+            let seed = opening.and_then(|opening| merge_regions::Seed::for_git(opening, &stages));
+            (stages, seed)
         })
     }
 

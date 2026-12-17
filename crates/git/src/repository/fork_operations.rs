@@ -19,6 +19,7 @@ pub struct ConflictStages {
     /// Index stage 3 (the replayed commit during a rebase).
     pub theirs: Option<Vec<u8>>,
     pub is_binary: bool,
+    pub uses_binary_merge: bool,
 }
 
 #[derive(Debug, Error)]
@@ -489,7 +490,18 @@ impl RealGitRepository {
                 limit_bytes,
             };
             let path_argument = format!("--path={}", path.as_unix_str());
-            for (stage, object) in git.unmerged_objects(&path).await? {
+            let check_merge = ["check-attr", "-z", "merge", "--", path.as_unix_str()];
+            let (objects, attributes) = futures::join!(
+                git.unmerged_objects(&path),
+                git.run_cancellable(&check_merge)
+            );
+            stages.uses_binary_merge = attributes
+                .with_context(|| format!("git check-attr merge failed for {path:?}"))
+                .log_err()
+                .is_some_and(|output| {
+                    matches!(output.split('\0').nth(2), Some("unset" | "binary"))
+                });
+            for (stage, object) in objects? {
                 let Some(object) = object else { continue };
                 let slot = match stage {
                     1 => &mut stages.base,
