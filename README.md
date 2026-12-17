@@ -72,8 +72,10 @@ These features take their idea from [Lathe](https://github.com/paterschris/lathe
 - Let a project [recommend extensions](./docs/src/extensions/installing-extensions.md#recommending-extensions-for-a-project-recommended-extensions), which Zed offers to install when you trust it.
 - [Compare any two commits](./docs/src/git.md#compare-commits-compare-commits) from the Git Graph.
 - [Stash selected files](./docs/src/git.md#creating-stashes) from the Git Panel.
+- Browse branches, worktrees and stashes in the Git Panel's [Explorer tab](./docs/src/git.md#git-explorer-git-explorer).
 - Resolve merge, rebase, cherry-pick and revert conflicts in a dedicated tab, then **Continue**, **Abort** or, outside merges, **Skip**.
-- Review edits that external agents write to disk with **Keep** and **Reject** (off by default; set `agent.review_external_agent_edits`).
+- Pick a side for each conflict in a text file, with both versions shown next to the result.
+- [Review edits that external agents write to disk](./docs/src/ai/agent-panel.md#review-external-agent-edits-review-external-agent-edits) with **Keep** and **Reject** (off by default; turn on **Review External Agent Edits** in the Settings Editor).
 
 ![Zed screenshot](./assets/readme/screenshot.png)
 
