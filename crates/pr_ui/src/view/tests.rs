@@ -8,6 +8,64 @@ use super::*;
 use crate::tests::{connect, open, setup};
 
 #[gpui::test]
+async fn only_comment_on_diff_lines_and_context(cx: &mut TestAppContext) {
+    let client = FakeHttpClient::create(|request| async move {
+        assert_eq!(request.method(), "GET", "no comment should be posted");
+        let path = request.uri().path().trim_start_matches("/repos/org/app/");
+        let body = match path {
+            "/user" => json!({"login":"alice"}),
+            "pulls" | "pulls/5/comments" => json!([]),
+            "pulls/5" => {
+                json!({"number":5,"title":"Update","state":"open","updated_at":"today","created_at":"yesterday","html_url":"https://github.com/org/app/pull/5","base":{"ref":"main","sha":"1".repeat(40)},"head":{"ref":"topic","sha":"2".repeat(40)}})
+            }
+            path if path.starts_with("compare/") => {
+                json!({"merge_base_commit":{"sha":"3".repeat(40)}})
+            }
+            "pulls/5/files" => {
+                json!([{"filename":"numbers","sha":"4".repeat(40),"status":"modified","additions":1,"deletions":1,"patch":"@@ -12,7 +12,7 @@\n 12\n 13\n 14\n-15\n+changed\n 16\n 17\n 18"}])
+            }
+            "contents/numbers"
+                if request.uri().query()
+                    == Some("ref=3333333333333333333333333333333333333333") =>
+            {
+                json!({"sha":"5".repeat(40),"content":"MQoyCjMKNAo1CjYKNwo4CjkKMTAKMTEKMTIKMTMKMTQKMTUKMTYKMTcKMTgKMTkKMjAK","encoding":"base64"})
+            }
+            "contents/numbers" => {
+                json!({"sha":"4".repeat(40),"content":"MQoyCjMKNAo1CjYKNwo4CjkKMTAKMTEKMTIKMTMKMTQKY2hhbmdlZAoxNgoxNwoxOAoxOQoyMAo=","encoding":"base64"})
+            }
+            _ => panic!("unexpected request {path}"),
+        };
+        Ok(Response::new(AsyncBody::from(body.to_string())))
+    });
+    let (workspace, panel, cx) =
+        setup("git@github.com:org/app.git", client, Arc::default(), cx).await;
+    let loader = open(&workspace, &panel, cx);
+    connect(&panel, "sample", cx);
+    let view = workspace.update_in(cx, |workspace, window, cx| {
+        let session = loader.read(cx).session.clone().expect("connected");
+        let languages = workspace.project().read(cx).languages().clone();
+        let view = cx.new(|cx| PullRequestView::new(session, 5, languages, window, cx));
+        workspace.add_item_to_center(Box::new(view.clone()), window, cx);
+        view
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |view, window, cx| {
+        let editor = view.editor.clone().expect("loaded numbers");
+        for (row, enabled) in [(0, false), (10, false), (19, false), (11, true)] {
+            editor.update(cx, |editor, cx| {
+                let point = language::Point::new(row, 0);
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([point..point])
+                });
+            });
+            view.comment(window, cx);
+            assert_eq!(view.composer.is_some(), enabled, "display row {row}");
+        }
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 async fn review_paged_renames_and_reuse_blobs(cx: &mut TestAppContext) {
     let reads = Arc::new(AtomicUsize::default());
     let client = FakeHttpClient::create({

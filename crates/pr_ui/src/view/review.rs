@@ -29,16 +29,12 @@ impl PullRequestView {
         cx.notify();
     }
 
-    fn comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self
-            .changes
-            .as_ref()
-            .and_then(|changes| changes.files.get(self.selected))
-        else {
-            return;
-        };
-        let Some(editor) = &self.editor else { return };
-        let editor = editor.read(cx);
+    fn comment_target(&self, cx: &App) -> Option<ReviewAction> {
+        let file = self.changes.as_ref()?.files.get(self.selected)?;
+        if file.status == StatusCode::Unmodified || self.error.is_some() {
+            return None;
+        }
+        let editor = self.editor.as_ref()?.read(cx);
         let snapshot = editor.buffer().read(cx).snapshot(cx);
         let row = editor
             .selections
@@ -46,25 +42,34 @@ impl PullRequestView {
             .head()
             .to_point(&snapshot)
             .row;
-        let Some(info) = snapshot.row_infos(MultiBufferRow(row)).next() else {
-            return;
-        };
-        let Some(line) = info.buffer_row else { return };
+        // GitHub accepts inline comments on changed rows and three rows of context.
+        let end = snapshot.max_point();
+        if (row == end.row && end.column == 0)
+            || !snapshot
+                .row_infos(MultiBufferRow(row.saturating_sub(3)))
+                .take_while(|info| info.multibuffer_row.is_some_and(|line| line.0 <= row + 3))
+                .any(|info| info.diff_status.is_some())
+        {
+            return None;
+        }
+        let info = snapshot.row_infos(MultiBufferRow(row)).next()?;
         let side = if info.diff_status.is_some_and(|status| status.is_deleted()) {
             DiffSide::Left
         } else {
             DiffSide::Right
         };
-        self.compose(
-            ReviewAction::Comment {
-                path: file.path.clone(),
-                previous_path: file.previous_path.clone(),
-                line: line + 1,
-                side,
-            },
-            window,
-            cx,
-        );
+        Some(ReviewAction::Comment {
+            path: file.path.clone(),
+            previous_path: file.previous_path.clone(),
+            line: info.buffer_row? + 1,
+            side,
+        })
+    }
+
+    pub(super) fn comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(action) = self.comment_target(cx) {
+            self.compose(action, window, cx);
+        }
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,7 +213,7 @@ impl PullRequestView {
             .flex_wrap()
             .child(
                 Button::new("comment", "Comment on line")
-                    .disabled(self.editor.is_none() || self.error.is_some())
+                    .disabled(self.comment_target(cx).is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.comment(window, cx))),
             )
             .when(

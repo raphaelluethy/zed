@@ -312,12 +312,19 @@ impl PullRequestView {
             if let Some(view) = this.upgrade() {
                 view.update_in(cx, |view, window, cx| {
                     view.error = error;
-                    view.editor = Some(cx.new(|cx| {
+                    let editor = cx.new(|cx| {
                         let mut editor = Editor::new(EditorMode::full(), buffer, None, window, cx);
                         editor.set_read_only(true);
                         editor.insert_blocks(blocks, None, cx);
                         editor
-                    }));
+                    });
+                    cx.subscribe(&editor, |_, _, event, cx| {
+                        if matches!(event, editor::EditorEvent::SelectionsChanged { .. }) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    view.editor = Some(editor);
                     cx.notify();
                 })
                 .ok();
