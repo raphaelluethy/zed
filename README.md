@@ -7,6 +7,19 @@ Welcome to Zed, a high-performance, multiplayer code editor from the creators of
 
 ## What's in this fork
 
+- [Interactive code graphs](#interactive-code-graphs): agents draw clickable dependency maps, charts and tables that link to source lines.
+- [Agent tabs](#agent-tabs): move an Agent Panel thread into an editor tab.
+- [Language server and debugger tools for agents](#language-server-and-debugger-tools-for-agents): agents query symbols, references, call paths and diagnostics, and inspect paused debug sessions.
+- [Language servers](#language-servers): extension servers get type hierarchies, selection ranges, symbol IDs, library sources and inline completions.
+- [Editor and installation](#editor-and-installation): cursor thickness and animation settings, and a side-by-side **Ved** install.
+- [Pull request review](#inspired-by-lathe): review GitHub pull requests and GitLab merge requests in Zed.
+- [Git Graph and Git Panel actions](#inspired-by-lathe): compare commits, merge, rebase, cherry-pick, revert, reset and drop commits with **Undo**, plus interactive rebase.
+- [Git Explorer and Git Activity](#inspired-by-lathe): browse branches, worktrees and stashes, and track running Git operations.
+- [Merge conflict editor](#inspired-by-lathe): resolve conflicts in a dedicated tab with word-level diffs and an optional base pane.
+- [Search Everywhere](#inspired-by-lathe): find files, symbols and actions from one picker with previews.
+- [Extension controls](#inspired-by-lathe): disable extensions, set auto-update per extension and let projects recommend extensions.
+- [External agent edit review](#inspired-by-lathe): **Keep** or **Reject** edits that external agents write to disk.
+
 ### Interactive code graphs
 
 Ask “Map the dependencies behind this feature and link each step to its source.” The built-in Ask and Write profiles and compatible ACP agents share the `render_code_graph` tool.
