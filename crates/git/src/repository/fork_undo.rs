@@ -151,7 +151,7 @@ impl ForkUndo for RealGitRepository {
                 let expected = expected.to_string();
                 ensure_revision_is_not_an_option(&target)?;
                 ensure_revision_is_not_an_option(&expected)?;
-                git?.run(&[
+                git?.run_mutation_bounded(&[
                     "update-ref",
                     "--no-deref",
                     "-m",
@@ -193,7 +193,8 @@ impl ForkUndo for RealGitRepository {
                     // A ref transaction hook can create a collision after the preflight.
                     git.check_undo_additions(&after, &before).await?;
                 }
-                git.run(&["read-tree", "-m", flag, &after, &before]).await?;
+                git.run_mutation_bounded(&["read-tree", "-m", flag, &after, &before])
+                    .await?;
                 Ok(())
             })
             .boxed()
@@ -204,7 +205,7 @@ impl GitBinary {
     pub(super) async fn undo_head(&self) -> Result<UndoHead> {
         // `branches` loads metadata for every local and remote branch.
         let output = self
-            .run(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+            .run_bounded(&["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
             .await?;
         let (sha, reference) = output.split_once('\n').context("Cannot identify HEAD")?;
         anyhow::ensure!(
@@ -301,12 +302,14 @@ impl GitBinary {
     }
 
     async fn undo_path_mode(&self, revision: &str, path: &Path) -> Result<String> {
-        let output = self
-            .build_command(&["--literal-pathspecs", "ls-tree", "-z", revision, "--"])
-            .arg(path)
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output = Self::output_bounded(
+            self.build_command(&["--literal-pathspecs", "ls-tree", "-z", revision, "--"])
+                .arg(path)
+                .kill_on_drop(true),
+            path.as_os_str().len() as u64 + 96,
+            fork_operations::MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         anyhow::ensure!(output.status.success(), "Cannot inspect {}", path.display());
         Ok(String::from_utf8_lossy(&output.stdout)
             .split_ascii_whitespace()

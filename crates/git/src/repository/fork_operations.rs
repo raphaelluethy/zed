@@ -2,7 +2,27 @@ use super::*;
 
 const MAX_RANGE_DIFF_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONFLICT_STAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_DIAGNOSTIC_BYTES: u64 = 64 * 1024;
+pub(super) const MAX_OID_BYTES: u64 = SHA256_HEX_LENGTH as u64 + 2;
+const MAX_SUMMARY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Error)]
+#[error("Git output is too large ({limit} byte limit)")]
+pub(super) struct OutputTooLarge {
+    pub(super) limit: u64,
+}
+
+pub(super) fn read_file_bounded(path: &Path, limit: u64) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read as _};
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::new(ErrorKind::InvalidData, OutputTooLarge { limit }));
+    }
+    String::from_utf8(bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConflictResolution {
@@ -317,11 +337,19 @@ impl ForkGitOperations for RealGitRepository {
                 if let Some((stage, flag)) = side
                     && objects.iter().any(|(number, _)| *number == stage)
                 {
-                    git.run(&["--literal-pathspecs", "checkout", flag, "--", path])
+                    git.run_mutation_bounded(&[
+                        "--literal-pathspecs",
+                        "checkout",
+                        flag,
+                        "--",
+                        path,
+                    ])
+                    .await?;
+                    git.run_mutation_bounded(&["--literal-pathspecs", "add", "--", path])
                         .await?;
-                    git.run(&["--literal-pathspecs", "add", "--", path]).await?;
                 } else {
-                    git.run(&["--literal-pathspecs", "rm", "--", path]).await?;
+                    git.run_mutation_bounded(&["--literal-pathspecs", "rm", "--", path])
+                        .await?;
                 }
                 Ok(())
             })
@@ -337,11 +365,14 @@ impl ForkGitOperations for RealGitRepository {
         self.executor
             .spawn(async move {
                 ensure_revision_is_not_an_option(&commit)?;
-                let output = git?
-                    .build_command(&["reset", "--hard", &commit, "--"])
-                    .envs(environment.iter())
-                    .output()
-                    .await?;
+                let output = GitBinary::output_bounded(
+                    git?.build_command(&["reset", "--hard", &commit, "--"])
+                        .envs(environment.iter())
+                        .kill_on_drop(false),
+                    MAX_SUMMARY_BYTES,
+                    MAX_DIAGNOSTIC_BYTES,
+                )
+                .await?;
                 anyhow::ensure!(
                     output.status.success(),
                     "Failed to reset:\n{}",
@@ -361,11 +392,14 @@ impl ForkGitOperations for RealGitRepository {
         self.executor
             .spawn(async move {
                 ensure_revision_is_not_an_option(&commit)?;
-                let output = git?
-                    .build_command(&["checkout", "--detach", &commit, "--"])
-                    .envs(environment.iter())
-                    .output()
-                    .await?;
+                let output = GitBinary::output_bounded(
+                    git?.build_command(&["checkout", "--detach", &commit, "--"])
+                        .envs(environment.iter())
+                        .kill_on_drop(false),
+                    MAX_SUMMARY_BYTES,
+                    MAX_DIAGNOSTIC_BYTES,
+                )
+                .await?;
                 anyhow::ensure!(
                     output.status.success(),
                     "Failed to check out commit:\n{}",
@@ -403,7 +437,8 @@ impl RealGitRepository {
                 // A failed abort leaves the original conflict in place. It is
                 // never a new stop, so propagate the command failure directly.
                 if flag == "--abort" {
-                    git.run_cancellable(&[operation.command(), flag]).await?;
+                    git.run_mutation_bounded(&[operation.command(), flag])
+                        .await?;
                     return Ok(OperationOutcome::Completed);
                 }
                 let mut previous_pick = None;
@@ -484,10 +519,7 @@ impl RealGitRepository {
         self.executor.spawn(async move {
             let git = git?;
             let mut stages = ConflictStages::default();
-            let mut budget = BlobBudget {
-                total_bytes: 0,
-                limit_bytes,
-            };
+            let mut remaining = limit_bytes;
             let path_argument = format!("--path={}", path.as_unix_str());
             for (stage, object) in git.unmerged_objects(&path).await? {
                 let Some(object) = object else { continue };
@@ -501,12 +533,13 @@ impl RealGitRepository {
                 ensure_revision_is_not_an_option(&oid)?;
                 // Git may materialize the entire input before running a smudge
                 // filter, and the filter can expand it beyond the stored size.
-                let output = git
-                    .build_command(&["cat-file", "-s", &oid])
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output()
-                    .await?;
+                let output = GitBinary::output_bounded(
+                    git.build_command(&["cat-file", "-s", &oid])
+                        .kill_on_drop(true),
+                    22,
+                    MAX_DIAGNOSTIC_BYTES,
+                )
+                .await?;
                 anyhow::ensure!(
                     output.status.success(),
                     "git cat-file -s failed for {path:?} ({}): {}",
@@ -514,7 +547,6 @@ impl RealGitRepository {
                     String::from_utf8_lossy(&output.stderr)
                 );
                 let size = std::str::from_utf8(&output.stdout)?.trim().parse::<u64>()?;
-                let remaining = limit_bytes - budget.total_bytes;
                 anyhow::ensure!(
                     size <= remaining,
                     ConflictStagesTooLarge { path, limit_bytes }
@@ -524,35 +556,31 @@ impl RealGitRepository {
                 } else {
                     git.build_command(&["cat-file", "blob", &oid])
                 };
-                let mut child = command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .kill_on_drop(true)
-                    .spawn()?;
-                let stdout = child.stdout.take().context("git cat-file has no stdout")?;
-                let stderr = child.stderr.take().context("git cat-file has no stderr")?;
-                let mut bytes = Vec::new();
-                let read_stage = async {
-                    stdout.take(remaining + 1).read_to_end(&mut bytes).await?;
-                    anyhow::ensure!(
-                        budget.charge(bytes.len()),
+                let output = GitBinary::output_bounded(
+                    command.kill_on_drop(true),
+                    remaining,
+                    MAX_DIAGNOSTIC_BYTES,
+                )
+                .await
+                .map_err(|error| {
+                    if error.is::<OutputTooLarge>() {
                         ConflictStagesTooLarge {
                             path: path.clone(),
-                            limit_bytes
+                            limit_bytes,
                         }
-                    );
-                    anyhow::Ok(())
-                };
-                let (_, diagnostic, status) =
-                    futures::try_join!(read_stage, read_diagnostic(stderr), async {
-                        child.status().await.context("waiting for git cat-file")
-                    })?;
+                        .into()
+                    } else {
+                        error
+                    }
+                })?;
                 anyhow::ensure!(
-                    status.success(),
-                    "git cat-file failed for {path:?} ({status}): {}",
-                    String::from_utf8_lossy(&diagnostic)
+                    output.status.success(),
+                    "git cat-file failed for {path:?} ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
                 );
+                let bytes = output.stdout;
+                remaining -= bytes.len() as u64;
                 let (bom, content) = decode_byte_header(&bytes);
                 stages.is_binary |= content == ByteContent::Binary
                     || (bom.is_none()
@@ -574,8 +602,8 @@ impl RealGitRepository {
         self.executor.spawn(async move {
             ensure_revision_is_not_an_option(&base)?;
             ensure_revision_is_not_an_option(&head)?;
-            let output = git
-                .build_command(&[
+            let output = GitBinary::output_bounded(
+                git.build_command(&[
                     "diff-tree",
                     "-r",
                     "--raw",
@@ -586,10 +614,12 @@ impl RealGitRepository {
                     &head,
                     "--",
                 ])
-                .kill_on_drop(true)
-                .output()
-                .await
-                .context("starting git diff-tree process")?;
+                .kill_on_drop(true),
+                MAX_RANGE_DIFF_BYTES,
+                MAX_DIAGNOSTIC_BYTES,
+            )
+            .await
+            .context("reading git diff-tree output")?;
             anyhow::ensure!(
                 output.status.success(),
                 "git diff-tree failed: {}",
@@ -606,10 +636,11 @@ impl RealGitRepository {
 
 pub(super) async fn read_diagnostic(
     mut stderr: impl futures::io::AsyncRead + Unpin,
+    limit: u64,
 ) -> Result<Vec<u8>> {
     let mut diagnostic = Vec::new();
     (&mut stderr)
-        .take(MAX_DIAGNOSTIC_BYTES)
+        .take(limit)
         .read_to_end(&mut diagnostic)
         .await?;
     // A child can block on a full stderr pipe before it finishes writing stdout.
@@ -623,12 +654,92 @@ pub(super) fn decode_git_output(stdout: Vec<u8>) -> String {
 }
 
 impl GitBinary {
-    pub(super) async fn run_cancellable(&self, arguments: &[&str]) -> Result<String> {
-        let output = self
-            .build_command(arguments)
-            .kill_on_drop(true)
-            .output()
-            .await?;
+    pub(super) async fn output_bounded(
+        command: &mut util::command::Command,
+        max_stdout: u64,
+        max_stderr: u64,
+    ) -> Result<Output> {
+        Self::output_with_input(command, None, max_stdout, max_stderr).await
+    }
+
+    pub(super) async fn output_with_input(
+        command: &mut util::command::Command,
+        input: Option<&[u8]>,
+        max_stdout: u64,
+        max_stderr: u64,
+    ) -> Result<Output> {
+        let mut child = command
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().context("Git has no stdout")?;
+        let stderr = child.stderr.take().context("Git has no stderr")?;
+        let write_input = async move {
+            if let Some(input) = input {
+                stdin.context("Git has no stdin")?.write_all(input).await?;
+            }
+            anyhow::Ok(())
+        };
+        let read_output = async {
+            let mut bytes = Vec::new();
+            stdout.take(max_stdout + 1).read_to_end(&mut bytes).await?;
+            anyhow::ensure!(
+                bytes.len() as u64 <= max_stdout,
+                OutputTooLarge { limit: max_stdout }
+            );
+            anyhow::Ok(bytes)
+        };
+        let wait = async {
+            let (status, written) = futures::join!(child.status(), write_input);
+            let status = status.context("waiting for Git")?;
+            // Git can close stdin early on failure. Preserve its diagnostic over a broken pipe.
+            if status.success() {
+                written?;
+            }
+            anyhow::Ok(status)
+        };
+        let (stdout, stderr, status) =
+            futures::try_join!(read_output, read_diagnostic(stderr, max_stderr), wait)?;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    pub(super) async fn run_bounded(&self, arguments: &[impl AsRef<OsStr>]) -> Result<String> {
+        let mut stdout = Self::run_raw_bounded(
+            self.build_command(arguments).kill_on_drop(true),
+            MAX_SUMMARY_BYTES,
+        )
+        .await?;
+        if stdout.ends_with('\n') {
+            stdout.pop();
+        }
+        Ok(stdout)
+    }
+
+    pub(super) async fn run_mutation_bounded(&self, arguments: &[impl AsRef<OsStr>]) -> Result<()> {
+        // SIGKILL bypasses Git's lockfile cleanup in the real repository.
+        Self::run_raw_bounded(
+            self.build_command(arguments).kill_on_drop(false),
+            MAX_SUMMARY_BYTES,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn run_raw_bounded(
+        command: &mut util::command::Command,
+        limit: u64,
+    ) -> Result<String> {
+        let output = Self::output_bounded(command, limit, MAX_DIAGNOSTIC_BYTES).await?;
         anyhow::ensure!(
             output.status.success(),
             GitBinaryCommandError {
@@ -637,14 +748,14 @@ impl GitBinary {
                 status: output.status,
             }
         );
-        Ok(decode_git_output(output.stdout))
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     // A gitlink occupies a stage but has no blob to load.
     async fn unmerged_objects(&self, path: &RepoPath) -> Result<SmallVec<[(u8, Option<Oid>); 3]>> {
         anyhow::ensure!(!path.is_empty(), "Expected a file path");
-        let output = self
-            .build_command(&[
+        let output = Self::output_bounded(
+            self.build_command(&[
                 "--literal-pathspecs",
                 "ls-files",
                 "--unmerged",
@@ -652,9 +763,12 @@ impl GitBinary {
                 "--",
                 path.as_unix_str(),
             ])
-            .kill_on_drop(true)
-            .output()
-            .await?;
+            .kill_on_drop(true),
+            // A file/directory conflict also lists unmerged descendants of this path.
+            MAX_SUMMARY_BYTES,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         anyhow::ensure!(
             output.status.success(),
             "git ls-files failed: {}",
@@ -682,7 +796,7 @@ impl GitBinary {
     }
 
     fn operation_oid(&self, path: &str) -> Result<Option<Oid>> {
-        match std::fs::read_to_string(self.git_directory.join(path)) {
+        match read_file_bounded(&self.git_directory.join(path), MAX_OID_BYTES) {
             Ok(head) => Ok(Some(Oid::from_str(head.trim())?)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("reading {path}")),
@@ -696,7 +810,7 @@ impl GitBinary {
             .operation_oid("sequencer/abort-safety")?
             .context("Cannot verify the last completed Git step")?;
         let head = self
-            .run_cancellable(&["rev-parse", "HEAD"])
+            .run_bounded(&["rev-parse", "HEAD"])
             .await?
             .trim()
             .parse::<Oid>()?;
@@ -730,11 +844,12 @@ impl GitBinary {
         mut command: util::command::Command,
         previous_pick: Option<Oid>,
     ) -> Result<OperationOutcome> {
-        let output = command
-            .env("GIT_EDITOR", "true")
-            .kill_on_drop(true)
-            .output()
-            .await?;
+        let output = Self::output_bounded(
+            command.env("GIT_EDITOR", "true").kill_on_drop(false),
+            MAX_RANGE_DIFF_BYTES,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await?;
         let active = operation_in_progress(&self.git_directory)?;
         if output.status.success() {
             return Ok(if active.is_some() {

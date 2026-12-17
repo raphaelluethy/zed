@@ -1,4 +1,7 @@
-use super::fork_operations::{decode_git_output, operation_in_progress, read_diagnostic};
+use super::fork_operations::{
+    MAX_DIAGNOSTIC_BYTES, MAX_OID_BYTES, OutputTooLarge, decode_git_output, operation_in_progress,
+    read_file_bounded,
+};
 use super::*;
 use std::fmt::Write as _;
 use std::fs;
@@ -229,11 +232,11 @@ impl ForkRebase for RealGitRepository {
                     && todo.with_added_extension("started").try_exists()?
                     && merge_state.try_exists()?
                     && !merge_state.join("done").try_exists()?
-                    && fs::read_to_string(merge_state.join("onto"))
+                    && read_file_bounded(&merge_state.join("onto"), MAX_OID_BYTES)
                         .log_err()
                         .is_some_and(|onto| onto.trim_end() == upstream)
                 {
-                    if let Err(error) = git.run_cancellable(&["rebase", "--abort"]).await {
+                    if let Err(error) = git.run_mutation_bounded(&["rebase", "--abort"]).await {
                         return result.context(format!("Abort failed: {error:#}")).context(
                             "Git rejected the rebase plan and Zed could not abort it. \
                              Abort the rebase before doing anything else. \
@@ -323,7 +326,7 @@ impl GitBinary {
         ensure_revision_is_not_an_option(upstream)?;
         // A branch switch or an upstream advance can leave the commit list unchanged.
         let tips = self
-            .run_cancellable(&[
+            .run_bounded(&[
                 "rev-parse",
                 "--revs-only",
                 "HEAD",
@@ -351,8 +354,8 @@ impl GitBinary {
         let (head, upstream_oid, head_ref) = self.rebase_tips(&upstream).await?;
         let range = format!("{upstream_oid}..{head}");
         ensure_revision_is_not_an_option(&range)?;
-        let mut child = self
-            .build_command(&[
+        let output = Self::output_bounded(
+            self.build_command(&[
                 "rev-list",
                 "--reverse",
                 "--topo-order",
@@ -362,32 +365,25 @@ impl GitBinary {
                 &range,
                 "--",
             ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child.stdout.take().context("git rev-list has no stdout")?;
-        let stderr = child.stderr.take().context("git rev-list has no stderr")?;
-        let read_plan = async {
-            let mut bytes = Vec::new();
-            stdout.take(max_bytes + 1).read_to_end(&mut bytes).await?;
-            anyhow::ensure!(
-                bytes.len() as u64 <= max_bytes,
-                RebasePlanTooLarge::Bytes { limit: max_bytes }
-            );
-            anyhow::Ok(bytes)
-        };
-        let (bytes, diagnostic, status) =
-            futures::try_join!(read_plan, read_diagnostic(stderr), async {
-                child.status().await.context("waiting for git rev-list")
-            })?;
+            .kill_on_drop(true),
+            max_bytes,
+            MAX_DIAGNOSTIC_BYTES,
+        )
+        .await
+        .map_err(|error| {
+            if error.is::<OutputTooLarge>() {
+                RebasePlanTooLarge::Bytes { limit: max_bytes }.into()
+            } else {
+                error
+            }
+        })?;
         anyhow::ensure!(
-            status.success(),
-            "git rev-list failed ({status}): {}",
-            String::from_utf8_lossy(&diagnostic)
+            output.status.success(),
+            "git rev-list failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        let output = decode_git_output(bytes);
+        let output = decode_git_output(output.stdout);
         let mut commits = Vec::new();
         for record in output.split_terminator("\0\n") {
             anyhow::ensure!(
