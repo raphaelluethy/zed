@@ -7830,9 +7830,7 @@ fn network_grants_nothing(network: &SandboxNetPolicy) -> bool {
 /// row per granted path.
 fn sandbox_fs_rows(fs: &SandboxFsDisplay) -> Vec<SandboxRow> {
     match fs {
-        SandboxFsDisplay::Unrestricted => vec![SandboxRow::message(
-            "All paths except protected Git metadata",
-        )],
+        SandboxFsDisplay::Unrestricted => vec![SandboxRow::unrestricted_writes()],
         SandboxFsDisplay::Restricted(entries) if entries.is_empty() => {
             vec![SandboxRow::message("None")]
         }
@@ -10954,7 +10952,7 @@ impl ThreadView {
 
         let write_section = has_write.then(|| {
             let summary = if details.allow_fs_write_all {
-                "unrestricted except Git metadata".to_string()
+                format!("unrestricted except {}", agent::SANDBOX_WRITE_EXCEPTIONS)
             } else {
                 format!(
                     "{} {}",
@@ -13421,10 +13419,9 @@ impl ThreadView {
     fn render_zed_payment_required_error(&self, cx: &mut Context<Self>) -> Callout {
         const ERROR_MESSAGE: &str =
             "You reached your free usage limit. Upgrade to Zed Pro for more prompts.";
-        const DELTA_PLAN_ERROR_MESSAGE: &str =
-            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed.";
+        const PLAN_WITHOUT_HOSTED_MODELS_ERROR_MESSAGE: &str = "Your organization's plan doesn't have access to Zed's hosted models. Create a new organization to subscribe to a plan that does.";
 
-        let is_on_delta_plan = matches!(
+        let is_on_zed_trial_or_pay_as_you_go = matches!(
             self.thread
                 .read(cx)
                 .project()
@@ -13432,11 +13429,11 @@ impl ThreadView {
                 .user_store()
                 .read(cx)
                 .plan(),
-            Some(cloud_api_types::Plan::DeltaTrial | cloud_api_types::Plan::DeltaPayAsYouGo)
+            Some(cloud_api_types::Plan::ZedTrial | cloud_api_types::Plan::ZedPayAsYouGo)
         );
-        let (message, action) = if is_on_delta_plan {
+        let (message, action) = if is_on_zed_trial_or_pay_as_you_go {
             (
-                DELTA_PLAN_ERROR_MESSAGE,
+                PLAN_WITHOUT_HOSTED_MODELS_ERROR_MESSAGE,
                 Button::new("manage_subscription", "Manage Subscription")
                     .label_size(LabelSize::Small)
                     .style(ButtonStyle::Tinted(ui::TintColor::Accent))
